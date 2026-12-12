@@ -47,14 +47,19 @@ test('Hermes search accepts the displayed provider/model identifier', async t =>
   h.registrations.get('palette:models-info').data.run();
   await until(() => h.document.body.textContent.includes('Fixture X'));
   const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  const rows = () => elements(dialog).filter(node => hasClass(node, 'ms-row'));
   await input(field(dialog, 'Search models and providers'), 'p/x');
   await flush();
-  const rows = elements(dialog).filter(node => hasClass(node, 'ms-row'));
-  assert.equal(rows.length, 1, 'Pasting the visible identifier must retain exactly its model');
-  assert.ok(rows[0].textContent.includes('p/x'));
+  // until() polls setImmediate ticks only — too short for the real 150ms debounce; poll the real clock first.
+  for (let i = 0; i < 200; i++) { if (rows().length === 1 && rows()[0].textContent.includes('p/x')) break; await new Promise(r => setTimeout(r, 10)); }
+  await until(() => rows().length === 1 && rows()[0].textContent.includes('p/x'));
+  assert.equal(rows().length, 1, 'Pasting the visible identifier must retain exactly its model');
+  assert.ok(rows()[0].textContent.includes('p/x'));
   await input(field(dialog, 'Search models and providers'), 'p/not-present');
   await flush();
-  assert.equal(elements(dialog).filter(node => hasClass(node, 'ms-row')).length, 0);
+  for (let i = 0; i < 200; i++) { if (rows().length === 0) break; await new Promise(r => setTimeout(r, 10)); }
+  await until(() => rows().length === 0);
+  assert.equal(rows().length, 0);
 });
 
 test('installed acceptance requires working search and clicks only a visible matching row', async t => {

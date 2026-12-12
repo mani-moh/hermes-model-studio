@@ -47,8 +47,9 @@ def detect_endpoint(metadata):
     return next(iter(found)) if len(found) == 1 else None
 
 
-def configured_protocol(entry, model, provider=None):
-    model_config = models_dict(entry).get(model, {})
+def configured_protocol(entry, model, provider=None, *, model_config=None):
+    if model_config is None:
+        model_config = models_dict(entry).get(model, {})
     selected = protocol(model_config.get("api_mode") or model_config.get("transport"))
     if selected:
         return selected
@@ -70,7 +71,7 @@ def endpoint_info(host, identity, entry, model, *, workspace=None, state=None):
     mode = state.get("studio:model-endpoints:v1", {}).get(ref, "auto")
     if mode not in ("auto", "provider-default", "responses", "chat-completions"):
         raise StudioError("corrupt_state", "Studio endpoint preferences are corrupt.")
-    configured = configured_protocol(entry, model, identity)
+    configured = configured_protocol(entry, model, identity, model_config=models_dict(entry).get(model, {}))
     detected = detect_endpoint(host.cached_metadata(identity, model, workspace=workspace, state=state, entry=entry))
     provider = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
     effective = None if provider is None else provider if mode == "provider-default" else protocol(mode) or configured or detected or provider
@@ -154,9 +155,11 @@ def _effort(config):
     return raw.get("effort") if isinstance(raw, dict) else raw
 
 
-def _model_settings(source, model, variant=None):
+def _model_settings(source, model, variant=None, *, models=None):
     entry = source[1]
-    model_config = variant_settings(models_dict(entry).get(model, {}), variant)
+    if models is None:
+        models = models_dict(entry)
+    model_config = variant_settings(models.get(model, {}), variant)
     if entry.get("studio_unsupported") or model_config.get("studio_unsupported"):
         raise StudioError("unsupported_parameter", "Imported provider settings cannot be represented by this Hermes route. Review them before generation.")
     request = {**copy.deepcopy(entry.get("studio_request", {})), **copy.deepcopy(model_config.get("studio_request", {}))}
@@ -263,12 +266,13 @@ def install_routing(ctx=None, *, host=None, modules=None):
             source = _matching_source(host, params.get("requested_provider"), config, params.get("explicit_base_url"), result.get("base_url"), workspace)
             if source is None:
                 return result
-            request, body, headers = _model_settings(source, model, _effort(config))
+            effort = _effort(config)
+            request, body, headers = _model_settings(source, model, effort, models=models_dict(source[1]))
             _validate_responses_request(mode, request)
             result = {**result, **({"api_mode": mode} if mode else {})}
             if request or body:
                 overrides = _merge_request(result.get("request_overrides", {}), request, body, {})
-                result["request_overrides"] = _responses_request(overrides, _effort(config)) if mode == "codex_responses" else overrides
+                result["request_overrides"] = _responses_request(overrides, effort) if mode == "codex_responses" else overrides
             if headers:
                 result["extra_headers"] = {**result.get("extra_headers", {}), **headers}
             return result
@@ -293,8 +297,9 @@ def install_routing(ctx=None, *, host=None, modules=None):
             requested_async = params.get("async_mode", False)
             if mode:
                 bound.arguments["api_mode"] = mode
+            source_models = models_dict(source[1]) if source else None
             if source:
-                request, body, headers = _model_settings(source, params.get("model"), _effort(config))
+                request, body, headers = _model_settings(source, params.get("model"), _effort(config), models=source_models)
                 _validate_responses_request(mode, request)
                 if hasattr(aux, "_to_async_client"):
                     bound.arguments["async_mode"] = False
@@ -303,7 +308,7 @@ def install_routing(ctx=None, *, host=None, modules=None):
             if source and client is not None:
                 if mode:
                     client = _force_auxiliary_wire(aux, client, model, mode, params.get("raw_codex", False))
-                request, body, headers = _model_settings(source, model, _effort(config))
+                request, body, headers = _model_settings(source, model, _effort(config), models=models_dict(source[1]) if params.get("model") != model else source_models)
                 # Hermes caches clients; route-specific wrappers must never alter a cached instance.
                 if hasattr(client, "chat"):
                     client = copy.copy(client)

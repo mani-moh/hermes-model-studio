@@ -313,33 +313,45 @@ export function rankModels<T extends EnrichedModel>(
   benchmark = DEFAULT_BENCHMARK,
   scoreOrder: "high" | "low" = "high",
 ): Array<T & { readonly rank: number | null; readonly rankTotal: number }> {
-  const groups = new Map<string, Map<string, number>>();
-  const groupKey = (aa?: AAModelRecord) => JSON.stringify([aa?.version, aa?.trustedAccess === true]);
+  // Group by (version, trustedAccess) without JSON keys; sort each group once and binary-search the rank.
+  const groups = new Map<string | null | undefined, Map<boolean, Map<string, number>>>();
   for (const model of models) {
     const aa = model.analysis;
     const score = aa?.evaluations?.[benchmark];
     if (!aa?.version || !finite(score)) continue;
-    const key = groupKey(aa);
-    let group = groups.get(key);
-    if (!group) {
-      group = new Map();
-      groups.set(key, group);
-    }
+    let byTrusted = groups.get(aa.version);
+    if (!byTrusted) groups.set(aa.version, (byTrusted = new Map()));
+    const trustedKey = aa.trustedAccess === true;
+    let group = byTrusted.get(trustedKey);
+    if (!group) byTrusted.set(trustedKey, (group = new Map()));
     group.set(aa.id, score);
   }
+  const sortedGroups = new Map<string | null | undefined, Map<boolean, number[]>>();
+  for (const [version, byTrusted] of groups) {
+    const sortedByTrusted = new Map<boolean, number[]>();
+    for (const [trusted, group] of byTrusted) {
+      sortedByTrusted.set(trusted, [...group.values()].sort(scoreOrder === "low" ? (a, b) => a - b : (a, b) => b - a));
+    }
+    sortedGroups.set(version, sortedByTrusted);
+  }
+  const groupFor = (aa?: AAModelRecord) => sortedGroups.get(aa?.version)?.get(aa?.trustedAccess === true);
   return models.map((model) => {
     const aa = model.analysis;
-    const group = groups.get(groupKey(aa));
+    const sorted = groupFor(aa);
     const score = aa?.evaluations?.[benchmark];
     let rank: number | null = null;
-    if (group && finite(score)) {
-      let better = 0;
-      for (const other of group.values()) {
-        if (scoreOrder === "low" ? other < score : other > score) better++;
+    if (sorted && finite(score)) {
+      // Prefix length of strictly-better scores: rank with ties (competition ranking, as before).
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (scoreOrder === "low" ? sorted[mid] < score : sorted[mid] > score) lo = mid + 1;
+        else hi = mid;
       }
-      rank = 1 + better;
+      rank = 1 + lo;
     }
-    return { ...model, rank, rankTotal: group?.size ?? 0 };
+    return { ...model, rank, rankTotal: groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0 };
   });
 }
 
@@ -387,11 +399,57 @@ export function filterModels<T extends EnrichedModel>(
     return finite(value) && finite(numBound) && (min ? value >= numBound : value <= numBound);
   };
 
-  const rows = models.filter((model) => {
+  const sortForDecorate = filters.sort || "name";
+  const decoratedSortValue = (model: T, value: ModelMetrics): string | number | null | undefined => {
+    switch (sortForDecorate) {
+      case "provider":
+        return model.provider ?? model.providerID;
+      case "input":
+      case "output":
+        return model.price?.currency === currency ? model.price[sortForDecorate] : null;
+      case "context":
+        return model.limit?.context;
+      case "score":
+        return value.score;
+      case "speed":
+        return model.analysis?.speed;
+      case "latency":
+        return model.analysis?.latency;
+      case "release":
+        return model.analysis?.releaseDate;
+      case "aaCost":
+        return model.analysis?.costPerTask;
+      case "taskCost":
+      case "costPerPoint":
+        return value[sortForDecorate];
+      default:
+        return model.name ?? model.id;
+    }
+  };
+  // Decorate once: filter + sort reuse these instead of recomputing per comparison.
+  const rows = models
+    .map((model) => {
+      const cap = capabilities(model);
+      const value = metrics(model, { ...workload, currency }, benchmark);
+      const sortValue = decoratedSortValue(model, value);
+      return {
+        model,
+        cap,
+        value,
+        ref: modelRef(model),
+        sortValue,
+        missing: sortValue == null || (typeof sortValue === "number" && !finite(sortValue)),
+        nameKey: String(model.name ?? model.id),
+        versionKey: String(model.analysis?.version ?? ""),
+        trusted: Boolean(model.analysis?.trustedAccess),
+      };
+    })
+    .filter((row) => {
+    const model = row.model;
     const aa = model.analysis;
-    const cap = capabilities(model);
-    const value = metrics(model, { ...workload, currency }, benchmark);
-    const ref = modelRef(model);
+    const cap = row.cap;
+    const value = row.value;
+    const ref = row.ref;
 
     if (terms.length > 0) {
       const text = `${model.name} ${model.id} ${model.providerID}/${model.id} ${model.provider} ${aa?.creator ?? ""}`.toLowerCase();
@@ -442,60 +500,30 @@ export function filterModels<T extends EnrichedModel>(
     ["speed", "context", "release"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
   const descending = filters.sortDirection ? filters.sortDirection === "desc" : defaultDesc;
 
-  const sortValue = (model: T): string | number | null | undefined => {
-    const value = metrics(model, { ...workload, currency }, benchmark);
-    switch (sort) {
-      case "provider":
-        return model.provider ?? model.providerID;
-      case "input":
-      case "output":
-        return model.price?.currency === currency ? model.price[sort] : null;
-      case "context":
-        return model.limit?.context;
-      case "score":
-        return value.score;
-      case "speed":
-        return model.analysis?.speed;
-      case "latency":
-        return model.analysis?.latency;
-      case "release":
-        return model.analysis?.releaseDate;
-      case "aaCost":
-        return model.analysis?.costPerTask;
-      case "taskCost":
-      case "costPerPoint":
-        return value[sort];
-      default:
-        return model.name ?? model.id;
-    }
-  };
-
-  return rows.sort((a, b) => {
-    const av = sortValue(a);
-    const bv = sortValue(b);
-    const missing = (v: unknown) => v == null || (typeof v === "number" && !finite(v));
-    if (missing(av) !== missing(bv)) return missing(av) ? 1 : -1;
+  const isScoreGroupSort = sort === "score" || sort === "costPerPoint";
+  rows.sort((a, b) => {
+    if (a.missing !== b.missing) return a.missing ? 1 : -1;
     // Different score versions are separate groups, never a shared leaderboard.
-    if (["score", "costPerPoint"].includes(sort) && a.analysis?.version !== b.analysis?.version) {
-      return collator.compare(String(b.analysis?.version ?? ""), String(a.analysis?.version ?? ""));
+    if (isScoreGroupSort && a.model.analysis?.version !== b.model.analysis?.version) {
+      return collator.compare(b.versionKey, a.versionKey);
     }
-    if (
-      ["score", "costPerPoint"].includes(sort) &&
-      Boolean(a.analysis?.trustedAccess) !== Boolean(b.analysis?.trustedAccess)
-    ) {
-      return a.analysis?.trustedAccess ? 1 : -1;
+    if (isScoreGroupSort && a.trusted !== b.trusted) {
+      return a.trusted ? 1 : -1;
     }
-    const result = missing(av)
+    const av = a.sortValue;
+    const bv = b.sortValue;
+    const result = a.missing
       ? 0
       : typeof av === "number" && typeof bv === "number"
         ? av - bv
         : collator.compare(String(av), String(bv));
     return (
       (descending ? -result : result) ||
-      collator.compare(String(a.name ?? a.id), String(b.name ?? b.id)) ||
-      collator.compare(a.providerID, b.providerID)
+      collator.compare(a.nameKey, b.nameKey) ||
+      collator.compare(a.model.providerID, b.model.providerID)
     );
   });
+  return rows.map((row) => row.model);
 }
 
 export function toCSV(

@@ -423,13 +423,14 @@ class HermesHost:
         main = doc.get("model", {})
         default_provider = main.get("provider", "") if isinstance(main, dict) else ""
         default_model = main.get("default", "") if isinstance(main, dict) else main
-        settings = self.store().read().get("studio:settings:v1", {})
+        state = self.store().read()
+        settings = state.get("studio:settings:v1", {})
         overrides = settings.get("providerDiscoverOverrides", {})
         rows = []
         global_entries = self.providers(config=doc)
         for identity, source in entries.items():
             entry = source["entry"]
-            dynamic = self.cached_discovery(identity, workspace=source.get("workspace"))
+            dynamic = self.cached_discovery(identity, workspace=source.get("workspace"), state=state)
             explicit = bool(models_dict(entry)) and not entry.get("models_discovered")
             override = overrides.get(identity)
             discovery = override if isinstance(override, bool) else entry.get("discover_models", not explicit)

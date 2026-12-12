@@ -48,19 +48,19 @@ export async function selectModelInComposer(options: {
       const list = Array.isArray(native)
         ? (native as Array<{ id: string; providerID: string; variants?: Array<{ id: string }> }>)
         : [];
-      const refs = await Promise.all(
-        list.map(async (item) => ({
+      // Hash only exact (providerID, id) candidates — never every model when the cheap match misses.
+      // Duplicates with the same ids but different variants stay disambiguated by the selection key.
+      const exactCandidates = list.filter((item) => item.providerID === model.providerID && item.id === model.id);
+      const hashed = await Promise.all(
+        exactCandidates.map(async (item) => ({
           key: await computeSelectionKey(item),
           id: item.id,
           providerID: item.providerID,
           variants: item.variants ?? [],
         })),
       );
-      // Prefer exact selectionKey match, then fall back to exact (providerID, id) match
-      // so background variant/metadata refreshes never break switching.
       trusted =
-        refs.find((item) => item.key === model.selectionKey) ??
-        refs.find((item) => item.providerID === model.providerID && item.id === model.id);
+        hashed.find((item) => item.key === model.selectionKey) ?? hashed[0];
     } catch {
       // Transient model.list() failure: try direct composer selection below.
       trusted = {

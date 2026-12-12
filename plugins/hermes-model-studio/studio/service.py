@@ -19,6 +19,7 @@ from .validation import VERIFICATION_BINDING, validate, validate_request
 from .cancellation import RequestToken, cancel_request
 
 _CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet"}
+_READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog"}
 
 
 class StudioService:
@@ -101,6 +102,26 @@ class StudioService:
                         pass
 
     def _core(self, method, input, *, cancel, prepare=None, **kwargs):
+        if method in _READONLY_CORE and prepare is None:
+            snapshot = self.host.store().read()
+            output = self.core.run({"method": method, "input": input, "state": snapshot, **kwargs}, cancel=cancel)
+            if output["state"] == snapshot:
+                return output["result"]
+            # Core unexpectedly mutated state; fall through to locked merge with the fresh transaction.
+            def merge(current):
+                for key in snapshot.keys() | output["state"].keys():
+                    if snapshot.get(key) == output["state"].get(key):
+                        continue
+                    if key in snapshot and current.get(key) != snapshot[key]:
+                        continue
+                    if key not in snapshot and key in current:
+                        continue
+                    if key in output["state"]:
+                        current[key] = output["state"][key]
+                    else:
+                        current.pop(key, None)
+                return output["result"]
+            return self.host.store().transaction(merge)
         if method in ("analysis", "connectAnalysis"):
             snapshot = self.host.store().read()
             output = self.core.run({"method": method, "input": input, "state": snapshot, **kwargs}, cancel=cancel)
@@ -307,7 +328,8 @@ class StudioService:
 
     def _catalog(self, *, session_id, workspace):
         config = self.host.config()
-        entries = self.host.providers(session_id=session_id, workspace=workspace)
+        state = self.host.store().read()
+        entries = self.host.providers(session_id=session_id, workspace=workspace, state=state)
         providers, models = {}, {}
         if self.host._backend is None:
             from hermes_cli.inventory import build_models_payload, load_picker_context
@@ -326,18 +348,19 @@ class StudioService:
             entry = source["entry"]
             provider_protocol = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
             providers[identity] = {"id": identity, "name": entry.get("name") or source["key"], **({"protocol": provider_protocol, "package": "@opencode/ai/providers/openai-compatible"} if provider_protocol else {})}
-            cached = self.host.cached_discovery(identity, workspace=source.get("workspace"))
-            native = {model["id"]: model for model in cached.get("nativeModels", [])} if cached.get("baseURL") == entry_url(entry) and cached.get("identity") == self.host.discovery_identity(entry) else {}
+            cached = self.host.cached_discovery(identity, workspace=source.get("workspace"), state=state)
+            native_identity_ok = bool(cached) and cached.get("baseURL") == entry_url(entry) and cached.get("identity") == self.host.discovery_identity(entry)
+            native = {model["id"]: model for model in cached.get("nativeModels", [])} if native_identity_ok else {}
             configured_models = models_dict(entry)
             inventory_models = {model: {} for provider, model in models if provider == identity}
             for model, model_config in (inventory_models | configured_models).items():
                 existing = models.get((identity, model), {})
-                metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), entry=entry)
+                metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), state=state, entry=entry)
                 native_model = native.get(model, {})
                 cost = model_config.get("studio_cost", model_config.get("cost", native_model.get("cost") or existing.get("cost", [])))
                 if isinstance(cost, dict):
                     cost = [cost]
-                models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
+                models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity, model_config=model_config), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
         return list(models.values()), list(providers.values())
 
     def _generate(self, input, *, session_id, workspace, cancel):

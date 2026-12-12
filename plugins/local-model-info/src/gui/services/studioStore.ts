@@ -342,13 +342,6 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     setCatalogLoading(true);
     setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
     try {
-      if (!catalog() && !catalogOnly) {
-        const initial = (await client.catalog({ catalogOnly: true }, { ...locationOpt, signal })) as CatalogResponse;
-        if (signal.aborted || seq !== catalogSeq) return;
-        setCatalog(initial);
-        const available = new Set(initial.models.map(modelRef));
-        setCompared((prev) => prev.filter((ref) => available.has(ref)));
-      }
       const updated = (await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal })) as CatalogResponse;
       if (signal.aborted || seq !== catalogSeq) return;
       setCatalog(updated);

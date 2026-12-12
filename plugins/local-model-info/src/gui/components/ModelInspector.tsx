@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef } from "../../shared/explorer.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
@@ -22,7 +22,7 @@ export function ModelInspector(props: {
   const [selecting, setSelecting] = createSignal(false);
   const [savingEndpoint, setSavingEndpoint] = createSignal(false);
   const [endpointError, setEndpointError] = createSignal("");
-  const endpoint = () => props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint ?? props.model.endpoint;
+  const endpoint = createMemo(() => props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint ?? props.model.endpoint);
   const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : "Unknown";
 
   const ref = () => modelRef(props.model);
@@ -47,9 +47,9 @@ export function ModelInspector(props: {
   const workload = () => props.store.workload();
   const currency = () => filters().currency || "USD";
   const benchmark = () => filters().benchmark || DEFAULT_BENCHMARK;
-  const val = () => metrics(props.model, { ...workload(), currency: currency() }, benchmark());
-  const intel = () => metrics(props.model);
-  const caps = () => capabilities(props.model);
+  const val = createMemo(() => metrics(props.model, { ...workload(), currency: currency() }, benchmark()));
+  const intel = createMemo(() => metrics(props.model));
+  const caps = createMemo(() => capabilities(props.model));
   const providerMeta = () => props.store.catalog()?.providers.find((p) => p.id === props.model.providerID);
 
   async function handleUseModel() {

@@ -9,8 +9,13 @@ import threading
 import time
 from pathlib import Path
 
+import copy
+
 from .errors import StudioError
 from .storage import MAX_STATE_BYTES, json_bytes, parse_json
+
+_NODE_CACHE = {}
+_CONTRACT_CACHE = {}
 
 
 def process_env():
@@ -111,6 +116,9 @@ def run_json_process(argv, job, *, timeout=60, cancel=None, max_output=MAX_STATE
 def node_executable(ctx=None):
     configured = ctx.get_config("node", "") if ctx is not None else ""
     configured = configured or os.environ.get("HERMES_MODEL_STUDIO_NODE", "")
+    cache_key = configured or "<auto>"
+    if cache_key in _NODE_CACHE:
+        return _NODE_CACHE[cache_key]
     candidates = [configured] if configured else [shutil.which("node")]
     if not configured:
         candidates += sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin/node"), reverse=True)
@@ -123,6 +131,7 @@ def node_executable(ctx=None):
         try:
             version = subprocess.run([resolved, "--version"], env=process_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True).stdout.decode("ascii").strip()
             if version.startswith("v") and int(version[1:].split(".")[0]) >= 20:
+                _NODE_CACHE[cache_key] = resolved
                 return resolved
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             pass
@@ -136,13 +145,29 @@ class NodeCore:
         self.directory = Path(directory) if directory else Path(__file__).resolve().parents[1] / "dist"
 
     def contract(self):
+        path = self.directory / "contract.json"
         try:
-            contract = parse_json((self.directory / "contract.json").read_bytes())
+            info = path.stat()
+            key = (str(path), info.st_mtime_ns, info.st_size)
+        except OSError:
+            try:
+                contract = parse_json(path.read_bytes())
+            except (OSError, ValueError):
+                raise StudioError("runtime_unavailable", "Model Studio contract is missing or invalid. Reinstall the complete plugin package.") from None
+            if not isinstance(contract, dict):
+                raise StudioError("runtime_unavailable", "Model Studio contract is missing or invalid. Reinstall the complete plugin package.")
+            return contract
+        if key in _CONTRACT_CACHE:
+            return copy.deepcopy(_CONTRACT_CACHE[key])
+        try:
+            contract = parse_json(path.read_bytes())
             if not isinstance(contract, dict):
                 raise ValueError()
-            return contract
         except (OSError, ValueError):
             raise StudioError("runtime_unavailable", "Model Studio contract is missing or invalid. Reinstall the complete plugin package.") from None
+        _CONTRACT_CACHE.clear()
+        _CONTRACT_CACHE[key] = copy.deepcopy(contract)
+        return contract
 
     def run(self, job, *, cancel=None):
         node = self.executable or node_executable(self.ctx)

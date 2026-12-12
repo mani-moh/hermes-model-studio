@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import type { EnrichedModel, ExplorerFilters } from "../../shared/types.js";
@@ -236,8 +236,47 @@ export function ModelsTab(props: {
   }
 
   const activeComposerModel = () => props.screen.composer.model();
-  const mismatchCount = () =>
-    Object.values(props.store.verifications).filter((r) => r.mismatch === "mismatch").length;
+  const mismatchCount = createMemo(() =>
+    Object.values(props.store.verifications).filter((r) => r.mismatch === "mismatch").length,
+  );
+  const aaMatchedCount = createMemo(() => props.store.rankedModels().filter((m) => m.analysis).length);
+
+  // Debounce the search box (150ms) so typing doesn't refilter on every keystroke.
+  const [searchInput, setSearchInput] = createSignal(filters().query ?? "");
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingSearch: string | undefined;
+  createEffect(() => {
+    // External resets (clear button / presets) sync in; skip while a debounce is pending.
+    if (pendingSearch === undefined) setSearchInput(filters().query ?? "");
+  });
+  onCleanup(() => {
+    if (searchTimer) clearTimeout(searchTimer);
+  });
+  function onSearchInput(value: string) {
+    setSearchInput(value);
+    pendingSearch = value;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      pendingSearch = undefined;
+      patchFilter({ query: value });
+    }, 150);
+  }
+
+  // Coalesce scroll bursts to one DOM read/write per frame.
+  let scrollRaf: number | undefined;
+  function onScroll(e: Event & { readonly currentTarget: HTMLDivElement }) {
+    const apply = () => {
+      scrollRaf = undefined;
+      setScrollTop(e.currentTarget.scrollTop);
+      setViewportHeight(e.currentTarget.clientHeight || 560);
+    };
+    if (scrollRaf != null) return;
+    if (typeof requestAnimationFrame === "function") scrollRaf = requestAnimationFrame(apply);
+    else apply();
+  }
+  onCleanup(() => {
+    if (scrollRaf != null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRaf);
+  });
 
   return (
     <div class="ms-models-layout" onKeyDown={handleTableKeyDown}>
@@ -585,8 +624,8 @@ export function ModelsTab(props: {
               class="ms-input"
               aria-label="Search models and providers"
               placeholder="Search model, provider, ID or creator… (/)"
-              value={filters().query ?? ""}
-              onInput={(e) => patchFilter({ query: e.currentTarget.value })}
+              value={searchInput()}
+              onInput={(e) => onSearchInput(e.currentTarget.value)}
             />
             <Show when={filters().query}>
               <button
@@ -627,7 +666,7 @@ export function ModelsTab(props: {
           <span>
             Showing <strong>{models().length.toLocaleString()}</strong> of{" "}
             {(props.store.catalog()?.models.length ?? 0).toLocaleString()} models ·{" "}
-            {props.store.rankedModels().filter((m) => m.analysis).length.toLocaleString()} AA matched
+            {aaMatchedCount().toLocaleString()} AA matched
           </span>
           <span>{props.store.catalogStatus()}</span>
           <span role="status" class="ms-sr-only">
@@ -641,10 +680,7 @@ export function ModelsTab(props: {
           tabindex="0"
           role="region"
           aria-labelledby="ms-models-caption"
-          onScroll={(e) => {
-            setScrollTop(e.currentTarget.scrollTop);
-            setViewportHeight(e.currentTarget.clientHeight || 560);
-          }}
+          onScroll={onScroll}
         >
           <table class="ms-table" aria-rowcount={models().length}>
             <caption id="ms-models-caption" class="ms-sr-only">

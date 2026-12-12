@@ -6,11 +6,16 @@ import json
 import os
 import stat
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 MAX_STATE_BYTES = 32 * 1024 * 1024
+
+# shortcut: stat-keyed (ino, mtime_ns, size) read cache shared across ProfileStore instances; a non-cooperating in-place rewrite preserving all three could serve stale briefly.
+_CACHE_LOCK = threading.Lock()
+_CACHE = {}
 
 
 class StoreError(RuntimeError):
@@ -87,6 +92,28 @@ class ProfileStore:
         self.directory = Path(directory)
         self.path = self.directory / filename
         self.lock_timeout = lock_timeout
+        self._factory_key = (str(self.directory), filename)
+
+    @staticmethod
+    def _key_for(path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return (str(path), None, None, None)
+        return (os.path.normcase(str(path)), info.st_ino, info.st_mtime_ns, info.st_size)
+
+    @staticmethod
+    def _set_cache(key, state, raw):
+        with _CACHE_LOCK:
+            _CACHE[key] = (copy.deepcopy(state), raw)
+
+    def _cached_read(self):
+        key = self._key_for(self.path)
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit is not None:
+                return copy.deepcopy(hit[0]), hit[1], key
+        return None, None, key
 
     def _read(self):
         try:
@@ -107,13 +134,23 @@ class ProfileStore:
             raise StoreError("corrupt_state")
         return state, raw
 
+    def _read_cached(self):
+        state, raw, key = self._cached_read()
+        if state is not None:
+            return state, raw
+        state, raw = self._read()
+        if self._key_for(self.path) == key:
+            self._set_cache(key, state, raw)
+        return state, raw
+
     def read(self):
         with file_lock(self.directory / (self.path.name + ".lock"), self.lock_timeout):
-            return self._read()[0]
+            state, raw = self._read_cached()
+            return copy.deepcopy(state)
 
     def transaction(self, callback):
         with file_lock(self.directory / (self.path.name + ".lock"), self.lock_timeout):
-            state, original = self._read()
+            state, original = self._read_cached()
             before = copy.deepcopy(state)
             result = callback(state)
             if state == before:
@@ -138,4 +175,5 @@ class ProfileStore:
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
+            self._set_cache(self._key_for(self.path), state, raw)
             return result
