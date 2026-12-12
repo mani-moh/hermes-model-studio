@@ -1,6 +1,6 @@
 # Hermes Model Studio installation
 
-Version 1.1.0 is an experimental development build, tracked in [delivery issue #1](https://github.com/mani-moh/opencode-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/opencode-model-studio/pull/2). It is not a supported Hermes release: its current routing adapter overrides core runtime functions, which Hermes' plugin contract forbids. A successful import or Plugin Doctor result does not establish admission compatibility. Use [HERMES_VERIFICATION.md](HERMES_VERIFICATION.md) for the remaining acceptance failures.
+Version 1.1.0 is an experimental development build, tracked in [delivery issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). It is not a supported Hermes release: its current routing adapter overrides core runtime functions, which Hermes' plugin contract forbids. A successful import or Plugin Doctor result does not establish admission compatibility. Use [HERMES_VERIFICATION.md](HERMES_VERIFICATION.md) for the remaining acceptance failures.
 
 ## Runtime and build
 
@@ -37,6 +37,8 @@ python -m unittest discover -s tests -p 'test_hermes_*.py'
 The native output lives in `plugins/hermes-model-studio`: Python sources, `dist/core.mjs`, `dist/contract.json`, and `desktop/plugin.js`. The frontend uses shared Studio components in native Hermes contributions. The default build and native package do not build or include the unsupported OpenCode embed.
 
 Use matching frontend/backend builds for the development version: manual checks now capture their route through the native `verificationBegin` call and send a binding on each probe. An older backend cannot validate that binding; the frontend fails before generation instead of saving evidence against an untracked route.
+
+The latest source checks at `c27cb8b` do not establish that every installed copy matches source. The independent installed check could hit-test the Webapp entry but could not open Studio; endpoint editability, actual light-theme rendering and native Desktop acceptance remain open. Earlier successful dark-theme checks apply only to their observed build. A native Desktop follow-up is pending; consult the verification record before treating any installation as accepted.
 
 ## Staging and recovery
 

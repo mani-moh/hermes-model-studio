@@ -2,7 +2,7 @@
 
 Browse models, manage providers, compare metadata, choose API endpoints, and run manual behavioral model checks in **Hermes Desktop and Webapp**.
 
-**v1.1.0 is an unpublished experimental development version.** The actual-chat routing adapter still fails Hermes' no-core-overrides admission check. See [installation](docs/INSTALL_HERMES.md), [verification and blockers](docs/HERMES_VERIFICATION.md), [delivery issue #1](https://github.com/mani-moh/opencode-model-studio/issues/1), and [draft PR #2](https://github.com/mani-moh/opencode-model-studio/pull/2).
+**v1.1.0 is an unpublished experimental development version.** The actual-chat routing adapter still fails Hermes' no-core-overrides admission check. See [installation](docs/INSTALL_HERMES.md), [verification and blockers](docs/HERMES_VERIFICATION.md), [delivery issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1), and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2).
 
 ## Features
 
@@ -29,6 +29,8 @@ python -B tests/hermes-integration-migration.py
 ```
 
 The default build produces the native Hermes core, contract and frontend. Shared source remains under `plugins/local-model-info`; shared regression filenames retain historical prefixes. Native CI covers Linux and Windows. Real acceptance requires official Doctor/admission checks and usable UI on Hermes Desktop and Webapp.
+
+At source revision `c27cb8b`, the latest native/shared run passed 125 tests. Installed acceptance remains blocked/pending; earlier installed hashes do not certify that revision. The separate local legacy context hotfix is a scoped exception, not renewed OpenCode support. See the [evidence record](docs/HERMES_VERIFICATION.md) for provenance and limits.
 
 From committed, reviewed source, stage an unpublished native archive with `node scripts/package-release.mjs <output-directory>`. Verify `SHA256SUMS` and extracted `release.json` hashes. Do not publish while Hermes acceptance gates remain open.
 

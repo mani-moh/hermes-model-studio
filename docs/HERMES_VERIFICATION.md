@@ -1,6 +1,44 @@
 # Hermes port verification — v1.1.0
 
-## Hermes-first repair, 2026-12-12
+## Current source and acceptance status, 2026-12-12
+
+**v1.1.0 remains experimental and unpublished; PR #2 remains draft.** Source evidence below is scoped to `c27cb8b`. No push, publication, migration or scheduled-writer handoff is established by this documentation update. Published v1.0.0 remains immutable. Current tracking is [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2); the repository rename preserved their identity and release history. Their latest remote state was not rechecked during this stage.
+
+### Local implementation and independent review
+
+- Displayed `provider/model` identifiers are searchable. User-defined inventory rows map to an existing configured `custom:<key>` provider, with exact catalog membership required before endpoint selection or generation. Sparse cached discovery retains inventory prices/capabilities; unknown models and unconfigured identities are rejected. The final focused service run passed 19 tests.
+- Installed-search acceptance now first requires an existing table with zero rows for a nonexistent query, then finds and hit-tests the exact matching row. An inert-input regression failed before the fix and passes afterward; wrong-first-row and covered-row cases remain covered. The scoped Phase 3 re-review is PASS / ADDRESSED. This tests the acceptance logic locally, not the installed UI.
+- The composer verification menu chooses available viewport space, caps its height and closes on outside scroll/resize. Local browser checks with the real rebuilt frontend and a synthetic host confirmed top/bottom placement, containment, internal scrolling and control hit tests with zero generation calls. A native-build regression rejects invocation of the legacy embed builder. Both independent review findings are addressed; actual light-theme/Desktop evidence remains open.
+
+| Latest check | Result and scope |
+| --- | --- |
+| Native/shared Node suite at `c27cb8b` | **125 passed**, zero failures/skips; includes inert search, viewport, native-build boundary, extracted-package smoke/hash and exhausted-output-budget regressions |
+| Native build, TypeScript check, acceptance-script syntax | Passed in the final Phase 3 round |
+| Python backend suite | 64 passed, 4 real-host skips after the final backend repair at `1d94606`; not repeated for the later script-only fix |
+| Migration fixtures | 20 passed at `1d94606`; no real migration |
+| Validation-only native package at `1d94606` | All 37 manifest hashes, standalone core, malformed worker rejection and service import passed; temporary archive removed, never installed or published |
+
+These results come from the Phase 3 and review-fix reports. They supersede earlier local test counts, without refreshing historical installed evidence. No provider inference was performed by these checks.
+
+### Independent installed result and cleanup
+
+The independent installed verdict is **BLOCKED / NOT ACCEPTED**. The signed-in hosted Webapp rendered with a connected agent. The Model Studio entry had visible bounds and passed center hit-testing, but a real pointer attempt did not open its dialog. CSP blocked script evaluation; no bypass was attempted. Search acceptance, endpoint editability for `custom:xingchic/gpt-6.1-sol`, and actual light-theme rendering remain unverified. Windows native Desktop was not running at that observation. A separate native Desktop follow-up report is still pending at this documentation checkpoint; it is not a pass.
+
+The Windows frontend matched the then-local frontend SHA-256 `fdafa5a831991797cf8243cf079d1a17fa66cecbebf9f118cff47f6c3ba5a881`. Later local rebuilds supersede that source artifact; no claim is made that latest source is installed everywhere. SSH failed before remote execution with connection refused, so current AWS artifact equality, remote route checks and remote cleanup remain unverified. Earlier successful installed dark contrast and reachable-control checks below apply only to their observed build.
+
+Subsequent local cleanup removed 60 explicitly identified diagnostic files and the two emptied diagnostic directories. The diagnostic recovery configuration was first copied and hash-verified outside those directories. Installation/recovery/reference directories and the context-hotfix baseline were retained. Configuration diagnostic references, former task tunnel PID and local listener were absent; the installed frontend hash was unchanged by cleanup. The remote cleanup retry also failed before execution. This supersedes only the earlier local-leftovers observation, not the installed acceptance verdict.
+
+### Scoped urgent context correction
+
+The shared discovery fix inherits only missing limits from a terminal `:free` model's base metadata, preserves explicit route/remote limits, and bounds inherited budgets, including zero remaining output. Base metadata is an **estimate**, not free-route capacity evidence. Independent scoped review passed; 18 focused endpoint tests passed. A Hermes consumer still treats zero output as absent when merging catalog metadata; that limitation is outside the positive-output urgent fix.
+
+An authorized local legacy hotfix was built from immutable v1.0.0 source plus only reviewed `discovery.ts` from `b974170`, tested in isolation and installed with an intact backup. The installed bundle SHA-256 is `c205c6cfe44f81a0b0f3f3d1b89cf715fa365735a1bcde9b8e1cd3403c8e3c01`; this local override does not change published v1.0.0 assets or restore product support for OpenCode.
+
+After the user-reported server restart, controller and worker API observations confirmed the free-route registry entry at context/input/output **1,050,000 / 922,000 / 128,000**. The user had independently selected parent model `xingchic/gpt-6.1-sol`, variant `max`; its effective window remained **922,000**, compaction trigger **783,700**, and its whole-model fingerprint was unchanged. No configuration or model selection was changed by the agent, and the agent did not request the restart.
+
+The final context-install report confirms all 324 experimental-provider IDs and non-limit fingerprints were preserved; three entries, including the target, changed limits only. Across four providers, 45 existing terminal-`:free` entries changed limits only. Global inventory changed from 3,726 to 3,752 after restart/fresh discovery (31 added, five removed), with unrelated metadata updates also observed. These differences are not established effects of the fallback patch; whole-registry equality is not claimed. No inference established actual provider capacity or enforcement. The exact original bundle remains at `%LOCALAPPDATA%/Temp/opencode/astra-context-v1.0.0-baseline-20261212/live-original-plugin-35cc00449caca2a0.mjs`, SHA-256 `35cc00449caca2a0e34b2136490b45996377b235fc5cb0ab995e982417ad5407`. Any rollback must verify both installed and backup hashes first and preserve subsequent unrelated changes; no rollback was performed.
+
+## Historical Hermes-first repair observations
 
 Hermes Desktop and hosted Webapp are the active targets. OpenCode integrations are retained as unsupported legacy mode; their embed Refresh is no longer a Hermes release gate. Historical OpenCode evidence below does not certify Hermes.
 
@@ -8,9 +46,15 @@ The reported color defect was reproduced on the signed-in Hermes Webapp: its dia
 
 The shell and manual-check popover now portal outside hidden/clipping host containers. Installed pointer checks have confirmed the seven header controls and Close, Run both, CCFP, and Open Studio are reachable. No inference was invoked. This fixes visible controls; it does not resolve routing admission or complete installed acceptance.
 
-The v1.1.0 implementation has automated evidence, but installed Desktop/Webapp acceptance and supported-plugin compatibility have failed their current acceptance gates. The AWS backend is installed/enabled, and the matching frontend is installed in Windows Desktop. A rollback copy was made before installation. No v1.1.0 release has been published; the scheduled provider writer has not been repointed.
+At the earlier repair checkpoint, the displayed-identifier search fix and an initial inventory repair were copied to AWS and Windows, and the gateway restart returned `active`. The 18-service-test observation predates the final sparse-cache repair and 19-test run above. It does not establish deployment of that later backend change.
 
-## Current delivery blockers
+At that earlier checkpoint, the native/shared suite had 106 passes and Python had 63 passes plus four real-host skips; migration fixtures had 20 passes. Native build/typecheck and extracted-package checks passed. The temporary tunnel stopped carrying traffic, the page became blank during restart/reload, and SSH later became unreachable. The initial endpoint editability repair was installed but had no final live catalog acceptance. These observations are historical; later local tests do not establish installed acceptance.
+
+Repository identity is now `mani-moh/hermes-model-studio`, retaining issue #1, draft PR #2, and published v1.0.0. Current tracking lives at [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). Older sections below are historical baseline evidence and predate the repair; their installed hashes and pending observations describe that earlier revision, not the new frontend.
+
+At that checkpoint, the AWS backend was installed/enabled and the matching frontend copied to Windows with a rollback copy. These are point-in-time installation statements, not current source-equality claims. No v1.1.0 release was published and the scheduled provider writer was not repointed.
+
+## Historical delivery blockers
 
 - A complete official `hermes plugins validate` run against the installed `9341a6b` package fails the **no core override** check: `aux.resolve_provider_client` and the two `install_runtime` calls in `studio/routing.py`. The documented contract forbids these rebindings, even when disposal restores them. Desktop-surface checks pass. The security scan reports caution for two generated JavaScript `inline_shell_exec` matches and warns about private Python imports. These warnings remain review items, not a clean admission result.
 - The earlier Windows Desktop test reached a connection error while refreshing the remote gateway's WebSocket ticket. A fresh installed-surface check is pending. The updater has now ended and the control socket responds. A fresh browser reaches the Nous Portal sign-in page through the public Webapp URL; authenticated plugin acceptance remains unverified.
@@ -18,9 +62,9 @@ The v1.1.0 implementation has automated evidence, but installed Desktop/Webapp a
 - OpenCode now loads the repository embed from a stable installed directory. A live check preserves login and reloads the page but still displays a Refresh failure. Logs show the earlier client rejecting `show`/`reload` as missing methods. Inspection of the installed OpenCode 2.5.1 source reveals that IPC clients retain their first method set by token id across GUI reloads. A fresh controls token and a failing-then-passing cached-client regression address that case; a new live check is pending.
 - The free desktop test agent initially inspected Firefox Webapp, not native Hermes Desktop (none was running). Market discovers Model Studio v1.1.0 as Agent + Desktop, but the frontend switch is Off. Composer/dialog/docking observations from that disabled Webapp do not certify native Desktop. Enabling the frontend and a native-app check remain acceptance work.
 
-These blockers are tracked in [issue #1](https://github.com/mani-moh/opencode-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/opencode-model-studio/pull/2). Source changes are pushed; the PR remains draft and v1.0.0 remains immutable.
+These historical blockers were tracked in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). The current repair status above supersedes the old installed observations; the PR remains draft and v1.0.0 remains immutable.
 
-## Delivery repair evidence
+## Historical delivery repair evidence
 
 - Fresh checks after the final review fixes: 166/166 Node tests, 62 local Python passes with four real-host skips, 20/20 migration tests, both builds, both TypeScript checks, and runtime dependency audit with zero findings.
 - Initial GitHub CI exposed a Linux build failure: Node attempted to parse esbuild's native executable. The build now uses esbuild's portable JavaScript API. Final implementation `9341a6ba08507a9244407073e5c84e5b85414085` passes [Linux and Windows push CI](https://github.com/mani-moh/opencode-model-studio/actions/runs/48874416633) and [PR CI](https://github.com/mani-moh/opencode-model-studio/actions/runs/48874423529).
@@ -30,9 +74,9 @@ These blockers are tracked in [issue #1](https://github.com/mani-moh/opencode-mo
 - On current AWS source `750c82d8c6ea29fe0d431cd71d4baef86692eb64`, the final installed package passes the official Plugin Doctor (real discovery/import/registration, two tools), and all four real-host resolver/registration/variant/Responses-builder tests pass without inference. These checks do not establish live frontend acceptance or override the admission failure.
 - The validator's two generated JavaScript `inline_shell_exec` matches were inspected: both are template strings used to filter provider/history search text (`desktop/plugin.js:9337` and `:9752` in the final build), not execution calls. The scanner output is retained without suppression; the private-import and core-override compatibility findings remain unresolved.
 
-## Installed development artifacts
+## Historical installed development artifacts
 
-Implementation revision `9341a6ba08507a9244407073e5c84e5b85414085` is installed on AWS and Windows. Both extracted archives passed all 66 file hashes and native core/worker/import smoke checks. These are unpublished development artifacts:
+Implementation revision `9341a6ba08507a9244407073e5c84e5b85414085` was installed on AWS and Windows at this historical checkpoint. Both extracted archives passed all 66 file hashes and native core/worker/import smoke checks. These are unpublished development artifacts, not hashes for latest source:
 
 | Archive | SHA-256 |
 | --- | --- |
@@ -43,7 +87,11 @@ The matching Desktop/Webapp frontend hash is `1a81b3742c6f5297d3ce90261ce6d6e2a2
 
 ## Public routing contract investigation
 
-The updated source at `750c82d8c6ea29fe0d431cd71d4baef86692eb64` still lacks a public resolution hook that covers this port's named custom routes and auxiliary clients together:
+The source review on 2026-12-12 compared public upstream `f3325ca7cb4d83de562638e01afdd47b3063e464` with the recorded host `750c82d8c6ea29fe0d431cd71d4baef86692eb64`. It did not establish a supported boundary covering this port's entire route contract. The named-custom runtime, auxiliary resolution and middleware findings remain admission blockers; public upstream review does not establish the host was upgraded to that revision.
+
+Pinned upstream evidence: [runtime resolution ladder](https://github.com/NousResearch/hermes-agent/blob/f3325ca7cb4d83de562638e01afdd47b3063e464/hermes_cli/runtime_provider.py#L1358), [named-custom extras](https://github.com/NousResearch/hermes-agent/blob/f3325ca7cb4d83de562638e01afdd47b3063e464/hermes_cli/runtime_provider_custom.py#L808), [auxiliary profile clients](https://github.com/NousResearch/hermes-agent/blob/f3325ca7cb4d83de562638e01afdd47b3063e464/agent/auxiliary_client.py#L4984), and [middleware exception handling](https://github.com/NousResearch/hermes-agent/blob/f3325ca7cb4d83de562638e01afdd47b3063e464/hermes_cli/middleware.py#L206). `strict_client` propagates registered-profile client errors; it does not cover the preceding named-custom path. It therefore does not remove the admission blocker.
+
+The recorded host investigation found:
 
 - `ProviderProfile.api_mode_for_model` is public, but the named-custom resolver returns its configured runtime before generic profile resolution; `_apply_custom_provider_extras` copies capabilities, headers and request overrides without invoking that hook. Registering a generic profile alone would not preserve the existing named route identity and precedence.
 - `llm_request` runs after the host has chosen its transport and built that transport's arguments. `llm_execution` receives a continuation bound to the existing agent and transport (`agent/turn_api_call.py:93`); changing request kwargs does not change those bindings. Implementing an entire alternate client there would also need streaming, interruption, retry and response adaptation.
@@ -52,7 +100,7 @@ The updated source at `750c82d8c6ea29fe0d431cd71d4baef86692eb64` still lacks a p
 
 The supported next step needs a host hook before client/transport selection, carrying the exact profile, workspace, named provider, model, effort and effective runtime, with a fail-closed validation outcome and equivalent auxiliary coverage. Until that exists, the compatibility adapter remains experimental and the admission failure blocks a supported v1.1.0 release. No core lint is suppressed and no provider identities are rewritten to hide this limitation.
 
-## Evidence
+## Historical baseline evidence
 
 | Check | Result | Coverage |
 | --- | --- | --- |
@@ -67,7 +115,7 @@ The supported next step needs a host hook before client/transport selection, car
 
 Pinned checks use a temporary Hermes profile and fake provider clients. They call the real resolver and request builders without sending inference. The verification test replaces the redundant upstream endpoint-body lookup because importing its agent initializer provisions a separate profile runtime; Studio's own effective body/header handling is exercised by the test.
 
-## Review fixes
+## Historical baseline review fixes
 
 Each issue below was reproduced with a failing regression before its fix:
 
