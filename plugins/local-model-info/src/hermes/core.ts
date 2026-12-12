@@ -65,6 +65,8 @@ export function resolveEndpoint(input: JsonRecord, preferences: JsonRecord = {})
 }
 
 const internalSchemas: Record<string, JsonRecord> = {
+  // Internal resolution accepts rich inputs (providerPackage/metadata/...) that
+  // the server-side caller supplies; the public RPC schema is the strict subset.
   endpointResolve: { type: "object", required: ["providerID", "modelID"] },
   discover: { type: "object", required: ["baseURL"], properties: { baseURL: { type: "string", maxLength: 2048 }, apiKey: { type: "string", maxLength: 8192 }, headers: { type: "object" } } },
   preferencesGet: { type: "object", additionalProperties: false },
@@ -73,7 +75,12 @@ const internalSchemas: Record<string, JsonRecord> = {
 
 export async function runStudioCore(job: CoreJob): Promise<{ result: any; state: JsonRecord }> {
   if (!record(job) || typeof job.method !== "string") invalid();
-  const schema = (StudioRpc.methods as JsonRecord)[job.method]?.input ?? internalSchemas[job.method];
+  // endpointResolve is internal-only: validate against the permissive internal
+  // schema when invoked directly, not the strict public RPC subset (which would
+  // reject the rich resolution inputs the server passes, e.g. metadata).
+  const schema = job.method === "endpointResolve"
+    ? internalSchemas[job.method]
+    : (StudioRpc.methods as JsonRecord)[job.method]?.input ?? internalSchemas[job.method];
   if (!schema) invalid();
   validateStudioInput(job.input, schema);
   const state: JsonRecord = structuredClone(job.state ?? {});
@@ -127,9 +134,9 @@ export async function runStudioCore(job: CoreJob): Promise<{ result: any; state:
     }
     case "catalog": {
       const settings = await store.getSettings();
-      const preferences = await store.getModelEndpoints();
       const providers = new Map((job.providers ?? []).map(provider => [provider.id, provider]));
       result = {
+        // Per-row endpoint resolved lazily via endpointResolve (inspector only).
         models: (job.models ?? []).filter(model => model.enabled !== false).map(model => {
           const provider = providers.get(model.providerID) ?? {};
           const draft = { ...model, variants: (model.variants ?? []).map((variant: any) => typeof variant === "string" ? { id: variant } : variant) };
@@ -139,8 +146,6 @@ export async function runStudioCore(job: CoreJob): Promise<{ result: any; state:
           return { ...row,
             price: { ...row.price, source: row.price.source.replace("OpenCode", "Hermes") },
             limit: { ...row.limit, contextSource: row.limit.contextSource.replace("OpenCode", "Hermes"), outputSource: row.limit.outputSource.replace("OpenCode", "Hermes") },
-            endpoint: resolveEndpoint({ providerID: model.providerID, modelID: model.id, providerProtocol: provider.protocol,
-              providerPackage: provider.package, configuredProtocol: model.configuredProtocol, configuredPackage: model.package, metadata }, preferences),
           };
         }),
         providers: [...providers.values()].map(provider => ({ id: provider.id, name: provider.name ?? provider.id,

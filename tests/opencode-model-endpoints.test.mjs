@@ -180,8 +180,11 @@ test('endpoint switching changes one model, restores configured/default protocol
   assert.deepEqual({ ...remaining, variants: original.variants }, original);
   assert.equal(h.models()[1].package, RESPONSES);
   const catalog = await h.service.getCatalog({ catalogOnly: true });
-  assert.equal(catalog.models[0].endpoint.mode, 'responses');
-  assert.equal(catalog.models[0].endpoint.effective, 'responses');
+  // Catalog rows no longer ship endpoint info; it resolves lazily per model.
+  assert.equal(catalog.models[0].endpoint, undefined);
+  const resolved = await h.service.resolveModelEndpoint({ providerID: 'example', modelID: 'first' });
+  assert.equal(resolved.mode, 'responses');
+  assert.equal(resolved.effective, 'responses');
   assert.equal(JSON.stringify(catalog).includes('local-secret'), false);
   await h.service.setModelEndpoint({ providerID: 'example', modelID: 'second', mode: 'provider-default' });
   assert.equal(h.models()[1].package, CHAT);
@@ -229,7 +232,8 @@ test('automatic endpoint hints use matching cached discovery only and preserve e
     assert.equal(h.models()[0].package, expected, 'stale endpoint hints cannot affect a new provider origin');
     assert.equal(h.models()[1].package, RESPONSES, 'automatic mode preserves explicitly configured model package');
     const catalog = await h.service.getCatalog({ catalogOnly: true });
-    assert.equal(catalog.models.find(m => m.id === 'second').endpoint.source, 'configured');
+    assert.equal(catalog.models.find(m => m.id === 'second').endpoint, undefined);
+    assert.equal((await h.service.resolveModelEndpoint({ providerID: 'example', modelID: 'second' })).source, 'configured');
     await h.service.dispose();
   }
 });

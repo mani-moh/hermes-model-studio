@@ -22,8 +22,16 @@ export interface CatalogModel {
   readonly price: ModelPrice;
   readonly limit: ModelLimit;
   readonly variants: readonly string[];
-  readonly capabilities: Record<string, unknown>;
-  readonly catalogPrices: readonly Record<string, unknown>[];
+  // Compact capability projection: only the fields explorer.capabilities() reads
+  // (tools/reasoning booleans + image input signal). Raw provider blobs stay server-side.
+  readonly capabilities: {
+    readonly tools?: boolean;
+    readonly reasoning?: boolean;
+    readonly image?: boolean;
+  };
+  // Deprecated wire field; dropped from payloads (price is derived upstream).
+  // Kept optional for type compat with legacy fixtures/consumers.
+  readonly catalogPrices?: readonly Record<string, unknown>[];
   readonly metadata: Record<string, unknown> | null;
   readonly selectionKey: string;
 }
@@ -52,18 +60,20 @@ export interface AAModelRecord {
   readonly version: string | null;
   readonly evaluations: Record<string, number | null>;
   readonly costPerTask: number | null;
-  readonly benchmarkCosts: Record<string, unknown> | null;
-  readonly pricing: Record<string, unknown> | null;
+  // Legacy raw blocks, no longer shipped (GUI derives cost/speed from the
+  // scalar fields below). Kept optional for type compat with fixtures.
+  readonly benchmarkCosts?: Record<string, unknown> | null;
+  readonly pricing?: Record<string, unknown> | null;
   readonly speed: number | null;
   readonly latency: number | null;
-  readonly firstAnswer: number | null;
-  readonly performanceSource: string;
-  readonly performance: Record<string, unknown> | null;
+  readonly firstAnswer?: number | null;
+  readonly performanceSource?: string;
+  readonly performance?: Record<string, unknown> | null;
   readonly releaseDate: string | null;
   readonly reasoning: boolean;
   readonly openWeights: boolean;
   readonly trustedAccess: boolean;
-  readonly modalities: Record<string, unknown> | null;
+  readonly modalities?: Record<string, unknown> | null;
   readonly context: number | null;
   readonly openrouterID: string | null;
 }

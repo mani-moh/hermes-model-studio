@@ -181,7 +181,7 @@ export function StudioDialog(props: {
           </button>
           <button
             type="button"
-            class="ms-btn ms-btn-sm"
+            class="ms-btn ms-btn-sm ms-dock-toggle"
             onClick={() => {
               closeStudio();
               props.ctx.layout.open(`${props.ctx.id}:studio`, props.session);

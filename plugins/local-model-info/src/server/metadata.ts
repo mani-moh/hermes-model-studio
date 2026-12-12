@@ -25,7 +25,10 @@ export function sanitize<T>(
     return text as T;
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 100).map((item) => sanitize(item, secrets, depth + 1, budget)) as T;
+    return value.slice(0, 100).map((item) => {
+      if (budget.nodes < 0 || budget.chars <= 0) return item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : sanitize(item, secrets, depth + 1, budget);
+      return sanitize(item, secrets, depth + 1, budget);
+    }) as T;
   }
   if (value && typeof value === "object") {
     return Object.fromEntries(
@@ -92,6 +95,19 @@ const metadataAllowlist = [
   "supported_endpoint_types",
   "endpoints",
 ] as const;
+
+// Project raw provider capabilities to exactly what explorer.capabilities() reads:
+// tools/reasoning booleans and an image-input signal (object flag or array member).
+function slimCapabilities(caps: Record<string, unknown> | undefined): { tools?: boolean; reasoning?: boolean; image?: boolean } {
+  if (!caps) return {};
+  const out: { tools?: boolean; reasoning?: boolean; image?: boolean } = {};
+  if (caps.tools === true) out.tools = true;
+  if (caps.reasoning === true) out.reasoning = true;
+  const input = caps.input as Record<string, unknown> | unknown[] | undefined;
+  const image = Array.isArray(input) ? input.includes("image") : input?.image === true;
+  if (image) out.image = true;
+  return out;
+}
 
 function slimMetadata(remote: RawRemoteModel | undefined): Record<string, unknown> | null {
   if (!remote) return null;
@@ -170,8 +186,10 @@ export function normalizeModel(
         outputSource: outputLimit === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
       },
       variants: variantIds,
-      capabilities: model.capabilities ?? {},
-      catalogPrices: (model.cost ?? []) as Record<string, unknown>[],
+      // Only the signals explorer.capabilities() reads ship; raw caps stay server-side.
+      capabilities: slimCapabilities(model.capabilities),
+      // catalogPrices intentionally omitted: row.price already carries the
+      // extracted input/output/currency (see interface note in shared/types.ts).
       metadata: slimMetadata(remote) as Record<string, unknown> | null,
       selectionKey: "",
     },

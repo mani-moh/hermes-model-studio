@@ -48,11 +48,14 @@ export async function selectModelInComposer(options: {
       const list = Array.isArray(native)
         ? (native as Array<{ id: string; providerID: string; variants?: Array<{ id: string }> }>)
         : [];
-      // Hash only exact (providerID, id) candidates — never every model when the cheap match misses.
+      // Hash only exact (providerID, id) candidates — never every model when the cheap match hits.
+      // Display IDs can be redacted (providerID '[redacted]') while selectionKey was hashed from the
+      // true IDs, so hash the full list as a fallback only when no exact candidate exists.
       // Duplicates with the same ids but different variants stay disambiguated by the selection key.
       const exactCandidates = list.filter((item) => item.providerID === model.providerID && item.id === model.id);
+      const candidates = exactCandidates.length ? exactCandidates : list;
       const hashed = await Promise.all(
-        exactCandidates.map(async (item) => ({
+        candidates.map(async (item) => ({
           key: await computeSelectionKey(item),
           id: item.id,
           providerID: item.providerID,
@@ -60,7 +63,8 @@ export async function selectModelInComposer(options: {
         })),
       );
       trusted =
-        hashed.find((item) => item.key === model.selectionKey) ?? hashed[0];
+        hashed.find((item) => item.key === model.selectionKey) ??
+        (exactCandidates.length ? hashed[0] : undefined);
     } catch {
       // Transient model.list() failure: try direct composer selection below.
       trusted = {

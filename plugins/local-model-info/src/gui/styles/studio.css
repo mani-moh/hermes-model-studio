@@ -1193,6 +1193,10 @@ dialog.ms-studio-dialog summary:hover {
     display: none;
   }
 
+  .ms-dock-toggle {
+    display: none;
+  }
+
   .ms-tab {
     padding: 10px 10px;
   }

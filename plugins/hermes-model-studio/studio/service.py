@@ -20,8 +20,8 @@ from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
 from .validation import VERIFICATION_BINDING, validate, validate_request
 from .cancellation import RequestToken, cancel_request
 
-_CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet"}
-_READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog"}
+_CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet", "endpointResolve"}
+_READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog", "endpointResolve"}
 
 
 class StudioService:
@@ -186,6 +186,30 @@ class StudioService:
                 known = any(model["providerID"] == input["providerID"] and model["id"] == input["modelID"] for model in catalog)
             if not known or not endpoint_info(self.host, input["providerID"], source["entry"], input["modelID"], workspace=workspace)["editable"]:
                 raise StudioError("invalid", "Endpoint switching requires a configured OpenAI-compatible model.")
+        if method == "endpointResolve":
+            entries = self.host.providers(session_id=session_id, workspace=workspace)
+            source = entries.get(input["providerID"])
+            entry = source["entry"] if source is not None else None
+            known = entry is not None and input["modelID"] in models_dict(entry)
+            if entry is not None and not known:
+                catalog, _ = self._catalog(session_id=session_id, workspace=workspace)
+                known = any(model["providerID"] == input["providerID"] and model["id"] == input["modelID"] for model in catalog)
+            enriched = dict(input)
+            if known and protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions"):
+                # Server-side enrichment for core's rich-input resolveEndpoint
+                # (mirrors OpenCode resolveModelEndpoint): provider protocol from
+                # the configured entry, per-model protocol, cached metadata.
+                # Ungoverned/unknown rows stay bare so core returns editable:false.
+                enriched["providerProtocol"] = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
+                enriched["providerPackage"] = "@opencode/ai/providers/openai-compatible"
+                configured = configured_protocol(entry, input["modelID"], input["providerID"], model_config=models_dict(entry).get(input["modelID"], {}))
+                if configured:
+                    enriched["configuredProtocol"] = configured
+                    enriched["configuredPackage"] = "@opencode/ai/providers/openai-compatible/responses" if configured == "responses" else "@opencode/ai/providers/openai-compatible"
+                metadata = self.host.cached_metadata(input["providerID"], input["modelID"], workspace=workspace, entry=entry)
+                if isinstance(metadata, dict):
+                    enriched["metadata"] = metadata
+            return self._core(method, enriched, cancel=cancel)
         if method == "verificationImport":
             input["records"] = {ref: {**entry, "provenance": {"host": "opencode"}} for ref, entry in input["records"].items() if isinstance(entry, dict)}
         if method in ("verificationSave", "verificationList"):

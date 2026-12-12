@@ -374,6 +374,9 @@ const plugin = {
       providerRefresh(input: { providerID?: string; clearCache?: boolean }, context?: { signal?: AbortSignal }) {
         return service.refresh(input, { caller: "user", signal: context?.signal });
       },
+      async endpointResolve(input: { providerID: string; modelID: string }) {
+        return service.resolveModelEndpoint(input);
+      },
       async modelEndpointSet(input: { providerID: string; modelID: string; mode: import("../shared/endpoints.js").ModelEndpointMode }) {
         const result = await service.setModelEndpoint(input);
         if (result.ok) emitRpcEvent?.("modelEndpointUpdated", { providerID: input.providerID, modelID: input.modelID });

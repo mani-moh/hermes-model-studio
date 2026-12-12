@@ -257,10 +257,10 @@ export function ProvidersTab(props: {
             <thead>
               <tr>
                 <th scope="col" style={{ width: "23%" }}>Provider</th>
-                <th scope="col">Base URL</th>
+                <th scope="col" class="ms-col-hide-sm">Base URL</th>
                 <th scope="col" style={{ width: "92px" }}>Discovery</th>
                 <th scope="col" data-num="true" style={{ width: "68px" }}>Models</th>
-                <th scope="col" style={{ width: "168px" }}>Status</th>
+                <th scope="col" class="ms-col-hide-sm" style={{ width: "168px" }}>Status</th>
                 <th scope="col" style={{ width: "205px", "text-align": "right" }}>Actions</th>
               </tr>
             </thead>
@@ -298,7 +298,7 @@ export function ProvidersTab(props: {
                             </span>
                           </div>
                         </td>
-                        <td style={{ "font-family": "var(--ms-font-mono)", "font-size": "11.5px", color: "var(--ms-muted)" }} title={p.baseURL}>
+                        <td class="ms-col-hide-sm" style={{ "font-family": "var(--ms-font-mono)", "font-size": "11.5px", color: "var(--ms-muted)" }} title={p.baseURL}>
                           {p.baseURL || "—"}
                         </td>
                         <td>
@@ -315,7 +315,7 @@ export function ProvidersTab(props: {
                           </span>
                         </td>
                         <td data-num="true">{p.modelCount.toLocaleString()}</td>
-                        <td>
+                        <td class="ms-col-hide-sm">
                           <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
                             <span
                               style={{
@@ -439,6 +439,7 @@ export function ProvidersTab(props: {
               <span>Base URL (OpenAI-compatible /v1)</span>
               <input
                 type="url"
+                inputmode="url"
                 class="ms-input"
                 required
                 placeholder="https://api.example.com/v1"

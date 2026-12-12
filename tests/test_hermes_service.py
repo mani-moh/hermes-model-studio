@@ -79,11 +79,12 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(len(catalog["models"]), 1, catalog)
             model = catalog["models"][0]
             self.assertEqual(model["providerID"], "custom:mixed")
-            self.assertTrue(model["endpoint"]["editable"])
+            self.assertTrue(self.service.call("endpointResolve", {"providerID": model["providerID"], "modelID": model["id"]})["editable"])
             self.assertEqual(model["limit"]["context"], 64000)
             self.assertEqual(model["price"]["input"], 2)
             self.assertEqual(model["price"]["output"], 4)
-            self.assertEqual(model["capabilities"]["reasoning_efforts"], ["high"])
+            # Slim contract: raw caps stay server-side; efforts ship as variants (asserted below).
+            self.assertNotIn("reasoning_efforts", model["capabilities"])
             self.assertIn("high", model["variants"])
             started = self.service.call("verificationBegin", {"model": {"providerID": "custom:mixed", "id": "inventory-only"}})
             self.assertTrue(started["ok"], started)
@@ -92,12 +93,13 @@ class ServiceTests(unittest.TestCase):
             cached_model = self.service.call("catalog", {})["models"][0]
             self.assertEqual(cached_model["price"]["input"], 2)
             self.assertEqual(cached_model["price"]["output"], 4)
-            self.assertEqual(cached_model["capabilities"]["reasoning_efforts"], ["high"])
+            self.assertNotIn("reasoning_efforts", cached_model["capabilities"])
+            self.assertIn("high", cached_model["variants"])
             # Slim contract: only allowlisted discovery fields reach the catalog payload.
             self.assertEqual(cached_model["metadata"], {"tool_call": True})
             saved = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "inventory-only", "mode": "responses"})
             self.assertTrue(saved["ok"], saved)
-            self.assertEqual(self.service.call("catalog", {})["models"][0]["endpoint"]["effective"], "responses")
+            self.assertEqual(self.service.call("endpointResolve", {"providerID": "custom:mixed", "modelID": "inventory-only"})["effective"], "responses")
             with patch.object(self.service, "_catalog", return_value=([{"providerID": "custom:mixed", "id": "inventory-only"}], [])), patch.dict(sys.modules, {"hermes_cli": None}):
                 with self.assertRaises(ModuleNotFoundError):
                     self.service._generate({"model": {"providerID": "custom:mixed", "id": "inventory-only"}}, session_id=None, workspace=None, cancel=threading.Event())
@@ -121,7 +123,7 @@ class ServiceTests(unittest.TestCase):
                     catalog = self.service.call("catalog", {})
                     model = next(row for row in catalog["models"] if row["id"] == "inventory-only")
                     self.assertEqual(model["providerID"], expected)
-                    self.assertEqual(model["endpoint"]["editable"], expected == "custom:mixed")
+                    self.assertEqual(self.service.call("endpointResolve", {"providerID": model["providerID"], "modelID": model["id"]})["editable"], expected == "custom:mixed")
                     rejected = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "inventory-only", "mode": "responses"})
                     self.assertEqual(rejected["ok"], expected == "custom:mixed")
         self.assertEqual(self.backend.writes, 0)

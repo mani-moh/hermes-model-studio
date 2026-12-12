@@ -1,4 +1,4 @@
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { metrics, modelRef } from "../../shared/explorer.js";
 import { selectModelInComposer } from "../services/selection.js";
@@ -15,11 +15,18 @@ export function SidePanel(props: {
   const [query, setQuery] = createSignal("");
   const store = getStudioStore(props.session);
 
-  onMount(() => {
-    void store.loadCatalog(false);
-    void store.loadAnalysis(false);
-    void store.loadProviders();
-    void store.loadVerifications();
+  // Load each surface when its subtab first shows (models need catalog+AA+verifications).
+  createEffect(() => {
+    const tab = subTab();
+    if (tab === "models") {
+      void store.loadCatalog(false);
+      void store.loadAnalysis(false);
+      void store.loadVerifications();
+    } else if (tab === "providers") {
+      void store.loadProviders();
+    } else {
+      void store.loadVerifications();
+    }
   });
 
   const miniModels = () => {

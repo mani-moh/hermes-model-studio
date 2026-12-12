@@ -358,17 +358,24 @@ export function rankModels<T extends EnrichedModel>(
 export function capabilities(model: {
   readonly metadata?: Record<string, unknown> | null;
   readonly analysis?: AAModelRecord;
-  readonly capabilities?: Record<string, unknown>;
+  readonly capabilities?: {
+    readonly tools?: boolean;
+    readonly reasoning?: boolean;
+    readonly image?: boolean;
+    // Legacy raw shape (fixtures/tests constructing rows by hand): still honored.
+    readonly input?: Record<string, unknown> | unknown[];
+  };
 }) {
   const raw = (model.metadata ?? {}) as Record<string, unknown>;
   const aa = model.analysis;
-  const caps = (model.capabilities ?? {}) as Record<string, unknown>;
+  const caps = (model.capabilities ?? {}) as NonNullable<typeof model.capabilities>;
   const has = (value: unknown, item: string) => Array.isArray(value) && value.includes(item);
   const inputCaps = caps.input as Record<string, unknown> | unknown[] | undefined;
   const arch = raw.architecture as Record<string, unknown> | undefined;
   return {
     tools: caps.tools === true || raw.tool_call === true || has(raw.supported_parameters, "tools"),
     image:
+      caps.image === true ||
       (!Array.isArray(inputCaps) && inputCaps?.image === true) ||
       has(inputCaps, "image") ||
       has(arch?.input_modalities, "image"),

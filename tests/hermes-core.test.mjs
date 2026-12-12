@@ -53,7 +53,9 @@ test('Hermes catalog keeps native ids, costs and variants and redacts credential
   assert.equal(result.models[0].id, 'gpt-test');
   assert.equal(result.models[0].price.input, 2);
   assert.deepEqual(result.models[0].variants, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'custom']);
-  assert.equal(result.models[0].endpoint.effective, 'responses');
+  // Endpoint info is resolved lazily (endpointResolve above), not shipped per row.
+  assert.equal(result.models[0].endpoint, undefined);
+  assert.equal('catalogPrices' in result.models[0], false);
   assert.equal(result.models[0].selectionKey.length, 64);
   assert.equal(result.models[0].limit.context, 64000);
   assert.equal(JSON.stringify(result).includes('private-header-value'), false);

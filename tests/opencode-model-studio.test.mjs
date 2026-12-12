@@ -407,6 +407,10 @@ test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*dialog\.ms-studio-dialog\s*\{[^}]*width:\s*100vw;[^}]*height:\s*100dvh;[^}]*border-radius:\s*0;/);
   // Header pill is hidden at phone width
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-active-pill\s*\{[^}]*display:\s*none;/);
+  // Dock toggle is meaningless in the fullscreen phone dialog
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-dock-toggle\s*\{[^}]*display:\s*none;/);
+  // Narrow-container columns (Providers Base URL/Status) hide th and td alike
+  assert.match(css, /@container \(width < 700px\)[\s\S]*\.ms-col-hide-sm\s*\{[^}]*display:\s*none;/);
   // Tables drop their desktop min-widths at phone width
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-table[^{]*\{[^}]*min-width:\s*0;/);
   // Filter rail overlay width caps at phone widths (container, serves docked panel too)

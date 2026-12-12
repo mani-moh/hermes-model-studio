@@ -97,11 +97,12 @@ export function createHermesHost(ctx: PluginContext) {
           void ctx.rest("/cancel", { method: "POST", body: params, timeoutMs: 10_000 }).catch(() => {});
         }
       };
-      const call = async (method: StudioMethod, input: unknown = {}, options?: CallOptions): Promise<any> => {
-        assertActive();
-        if (!Object.hasOwn(StudioRpc.methods, method) && !["preferencesGet", "preferencesUpdate", "verificationBegin"].includes(method)) throw new Error("Unknown Model Studio operation.");
-        if (options?.location && options.location.directory !== captured.workspace) throw new Error("Model Studio workspace changed.");
-        if (options?.signal?.aborted) throw abortError();
+      // Dedupe concurrent identical read-only calls (same method+input, no
+      // signal/verification): e.g. catalog+analysis fired on open by both
+      // StudioDialog and the store. Mutations and signaled calls pass through.
+      const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve"]);
+      const inFlight = new Map<string, Promise<any>>();
+      const invoke = async (method: StudioMethod, input: unknown = {}, options?: CallOptions): Promise<any> => {
         const requestID = crypto.randomUUID();
         const timeoutMs = method === "generateText" ? 240_000 : 120_000;
         const body = { method, input, session_id: captured.sessionID, request_id: requestID,
@@ -128,6 +129,25 @@ export function createHermesHost(ctx: PluginContext) {
           pending.delete(requestID);
           options?.signal?.removeEventListener("abort", abort);
         }
+      };
+      const call = async (method: StudioMethod, input: unknown = {}, options?: CallOptions): Promise<any> => {
+        assertActive();
+        if (!Object.hasOwn(StudioRpc.methods, method) && !["preferencesGet", "preferencesUpdate", "verificationBegin"].includes(method)) throw new Error("Unknown Model Studio operation.");
+        if (options?.location && options.location.directory !== captured.workspace) throw new Error("Model Studio workspace changed.");
+        if (options?.signal?.aborted) throw abortError();
+        if (READONLY.has(method) && !options?.signal && !options?.verification) {
+          let key = "";
+          try { key = JSON.stringify([method, input ?? {}]); } catch { key = ""; }
+          if (key) {
+            const existing = inFlight.get(key);
+            if (existing) return existing;
+            const shared = invoke(method, input, options);
+            inFlight.set(key, shared);
+            shared.then(() => inFlight.delete(key), () => inFlight.delete(key)).catch(() => {});
+            return shared;
+          }
+        }
+        return invoke(method, input, options);
       };
       const rpc = Object.fromEntries(Object.keys(StudioRpc.methods).map(method =>
         [method, (input: unknown, options?: CallOptions) => call(method as StudioMethod, input, options)]));

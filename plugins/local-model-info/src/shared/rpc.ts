@@ -76,6 +76,20 @@ export const StudioRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    // Lazy per-model endpoint resolution: the inspector asks for one model
+    // instead of the catalog shipping endpoint info for every row.
+    endpointResolve: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          modelID: { type: "string", minLength: 1, maxLength: 1024 },
+        },
+        required: ["providerID", "modelID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
     providersList: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" },

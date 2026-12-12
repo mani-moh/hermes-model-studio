@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import type { EnrichedModel, ExplorerFilters } from "../../shared/types.js";
@@ -98,6 +98,10 @@ export function ModelsTab(props: {
     }
     return [...set].sort();
   });
+
+  // Verification badges render on first paint here; load records when this tab mounts
+  // (previously eager in the store). Subsequent updates arrive via push events.
+  onMount(() => { void props.store.loadVerifications(); });
 
   // Reset scroll ONLY when search/filter/sort criteria change — NEVER when verifications or metadata arrive.
   createEffect(() => {

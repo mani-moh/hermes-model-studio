@@ -38,20 +38,14 @@ export function normalizeAA(body: unknown): AAModelRecord[] {
             .map(([key, value]) => [key, numeric(value, true)]),
         ),
         costPerTask: numeric(costBlock?.cost_per_task?.total_cost),
-        benchmarkCosts: (costBlock ?? null) as Record<string, unknown> | null,
-        pricing: (model.pricing as Record<string, unknown> | undefined) ?? null,
+        // Raw benchmarkCosts/pricing/performance blocks are not shipped: the GUI
+        // derives cost/speed from the scalar fields below (see AAModelRecord).
         speed: numeric(v3 ? v3.mean_output_tokens_per_second : legacy?.median_output_tokens_per_second),
         latency: numeric(v3 ? v3.mean_time_to_first_token_seconds : legacy?.median_time_to_first_token_seconds),
-        firstAnswer: numeric(
-          v3 ? v3.mean_time_to_first_answer_token_seconds : legacy?.median_time_to_first_answer_token_seconds,
-        ),
-        performanceSource: v3 ? "Performance v3 mean" : "Legacy median",
-        performance: (v3 ?? legacy ?? null) as Record<string, unknown> | null,
         releaseDate: typeof model.release_date === "string" ? model.release_date : null,
         reasoning: model.reasoning_model === true,
         openWeights: licensing?.is_open_weights === true,
         trustedAccess: model.trusted_access === true,
-        modalities: (model.modalities as Record<string, unknown> | undefined) ?? null,
         context: numeric(model.context_window_tokens),
         openrouterID: typeof model.openrouter_api_id === "string" ? model.openrouter_api_id : null,
       };

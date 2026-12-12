@@ -152,6 +152,10 @@ function createStudioHarness(options = {}) {
     verificationList: async () => ({ records: {} }),
     styleBankList: async () => ({ templates: [] }),
     connectAnalysis: async () => ({ connected: true }),
+    endpointResolve: async ({ providerID, modelID }) => {
+      const model = data.models.find(m => m.providerID === providerID && m.id === modelID);
+      return model?.endpoint ?? null;
+    },
     modelEndpointSet: async ({ providerID, modelID, mode }) => {
       const model = data.models.find(m => m.providerID === providerID && m.id === modelID);
       model.endpoint = { ...model.endpoint, mode, effective: mode === 'auto' ? model.endpoint.detected : mode === 'provider-default' ? 'chat-completions' : mode, source: mode === 'auto' ? 'metadata' : 'manual' };

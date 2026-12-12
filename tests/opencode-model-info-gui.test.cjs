@@ -640,9 +640,12 @@ test('native command and Studio pill route to the session, render text safely an
 test('search filters model rows and selection refuses a different routed session', async t => {
   const h = studio(t); await h.open();
   await input(field(h.root, 'Search models and providers'), 'missing');
+  // until() polls setImmediate ticks only — too short for the real 150ms debounce; poll the real clock first.
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 0) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 0);
   assert.match(h.root.textContent, /No models match/);
   await input(field(h.root, 'Search models and providers'), 'PROVIDER');
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 1) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 1);
   h.changeSession();
   await click(button(modelRows(h)[0], 'Use'));
@@ -809,6 +812,8 @@ test('filter rail toggles and provider/capability filters update results without
   await click(button(h.root, 'Close filters'));
   assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
   await input(field(h.root, 'Search models and providers'), 'Tools');
+  // until() polls setImmediate ticks only — too short for the real 150ms debounce; poll the real clock first.
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 1) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 1);
   await click(button(h.root, 'Show filters'));
   await click(button(h.root, 'Clear search'));
@@ -896,8 +901,9 @@ test('endpoint preference saves only the inspected model and refreshes metadata 
   await until(() => !endpoint.disabled);
   assert.equal(endpoint.value, 'responses');
   assert.match(drawer.textContent, /Current: Responses · Your choice/);
-  assert.deepEqual(h.calls.slice(before).map(c => c.name), ['modelEndpointSet', 'catalog']);
-  assert.deepEqual(h.calls.at(-1).input, { refresh: false, catalogOnly: true });
+  // Lazy endpoint resolution re-reads the saved preference after the catalog refresh.
+  assert.deepEqual(h.calls.slice(before).map(c => c.name), ['modelEndpointSet', 'catalog', 'endpointResolve']);
+  assert.deepEqual(h.calls.at(-2).input, { refresh: false, catalogOnly: true });
   assert.equal(h.toasts.at(-1).title, 'Model endpoint saved');
   assert.equal(h.selections.length, 0, 'endpoint save must not select or generate with the model');
 });

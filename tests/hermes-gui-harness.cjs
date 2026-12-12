@@ -76,6 +76,7 @@ async function createHermesHarness(options = {}) {
     verificationClear: async () => { for (const ref of Object.keys(records)) delete records[ref]; return { ok: true }; },
     verificationSave: async ({ ref, entry }) => { records[ref] = plain(entry); return { ok: true }; },
     modelEndpointSet: async ({ mode }) => { data.models[0].endpoint.mode = mode; return { ok: true }; },
+    endpointResolve: async () => plain(data.models[0].endpoint),
     generateText: async () => assert.fail('Native GUI development must never call a live model'),
     ...options.rpc,
   };

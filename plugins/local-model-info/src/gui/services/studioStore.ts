@@ -10,7 +10,7 @@ import {
   rankModels,
 } from "../../shared/explorer.js";
 import { StudioRpc } from "../../shared/rpc.js";
-import type { ModelEndpointMode } from "../../shared/endpoints.js";
+import type { ModelEndpointInfo, ModelEndpointMode } from "../../shared/endpoints.js";
 import type {
   AAResponse,
   CatalogModel,
@@ -122,6 +122,7 @@ export interface StudioClientState {
   removeProvider: (input: { readonly providerID: string; readonly scope?: ConfigScope }) => Promise<ProviderRemoveResult>;
   refreshProviders: (providerID?: string) => Promise<ProviderRefreshResult>;
   setModelEndpoint: (model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) => Promise<void>;
+  resolveEndpoint: (model: Pick<CatalogModel, "id" | "providerID">) => Promise<ModelEndpointInfo | null>;
   dispose: () => void;
 }
 
@@ -740,7 +741,27 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function setModelEndpoint(model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) {
     const result = await client.modelEndpointSet({ providerID: model.providerID, modelID: model.id, mode }, locationOpt);
     if (!result?.ok) throw new Error(result?.message || "Could not update the model endpoint.");
+    endpointCache.delete(JSON.stringify([model.providerID, model.id]));
     await loadCatalog(false, true);
+  }
+
+  // Lazy one-model endpoint resolution (catalog no longer ships it per row).
+  const endpointCache = new Map<string, Promise<ModelEndpointInfo | null>>();
+  async function resolveEndpoint(model: Pick<CatalogModel, "id" | "providerID">): Promise<ModelEndpointInfo | null> {
+    const key = JSON.stringify([model.providerID, model.id]);
+    const hit = endpointCache.get(key);
+    if (hit) return hit;
+    const pending = (async () => {
+      try {
+        const res = await client.endpointResolve?.({ providerID: model.providerID, modelID: model.id }, locationOpt);
+        return (res && typeof res === "object") ? res as ModelEndpointInfo : null;
+      } catch {
+        endpointCache.delete(key);
+        return null;
+      }
+    })();
+    endpointCache.set(key, pending);
+    return pending;
   }
 
   // Subscribe to server RPC push events when supported by client
@@ -757,10 +778,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     // ignore in minimal mocks
   }
 
-  // Hydrate initial store state eagerly
+  // Settings are tiny widgets read on open. Verifications/style bank load lazily:
+  // ModelsTab badges read them once their surface is shown; VerificationTab and
+  // style-check call sites load on demand (see parts below).
   void loadSettings();
-  void loadVerifications();
-  void loadStyleBank();
 
   const state: StudioClientState = {
     catalog,
@@ -806,6 +827,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     removeProvider,
     refreshProviders,
     setModelEndpoint,
+    resolveEndpoint,
     dispose() {
       if (verificationLifetime.signal.aborted) return;
       verificationLifetime.abort();

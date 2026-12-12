@@ -22,7 +22,17 @@ export function ModelInspector(props: {
   const [selecting, setSelecting] = createSignal(false);
   const [savingEndpoint, setSavingEndpoint] = createSignal(false);
   const [endpointError, setEndpointError] = createSignal("");
-  const endpoint = createMemo(() => props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint ?? props.model.endpoint);
+  // Catalog rows no longer ship endpoint info; resolve lazily (memoized in store).
+  // Falls back to a freshly-fetched catalog row (post-save refresh) when present.
+  const [resolvedEndpoint, setResolvedEndpoint] = createSignal<import("../../shared/endpoints.js").ModelEndpointInfo | null>(null);
+  createEffect(() => {
+    const m = props.model;
+    let live = true;
+    void props.store.resolveEndpoint(m).then((info) => { if (live && info) setResolvedEndpoint(info); });
+    return () => { live = false; };
+  });
+  const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
+    props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
   const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : "Unknown";
 
   const ref = () => modelRef(props.model);

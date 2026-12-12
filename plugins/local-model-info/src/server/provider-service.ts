@@ -256,6 +256,23 @@ export function createProviderService(
     };
   }
 
+  // Lazy single-model resolution for the inspector; mirrors the former per-row payload.
+  async function resolveModelEndpoint(input: { providerID: string; modelID: string }): Promise<ModelEndpointInfo> {
+    const fallback: ModelEndpointInfo = { mode: "auto", effective: null, detected: null, source: "provider", editable: false };
+    if (!input || typeof input.providerID !== "string" || typeof input.modelID !== "string" || !input.providerID || !input.modelID) return fallback;
+    try {
+      const [{ data: models }, { data: providers }] = await Promise.all([
+        host.model?.list() ?? { data: [] }, host.provider?.list() ?? { data: [] },
+      ]);
+      const model = models.find((item: RawModelLike) => item.providerID === input.providerID && item.id === input.modelID);
+      const provider = providers.find((item: any) => item.id === input.providerID);
+      if (!model || !provider) return fallback;
+      return endpointInfo(model, provider.package);
+    } catch {
+      return fallback;
+    }
+  }
+
   async function setModelEndpoint(input: { providerID: string; modelID: string; mode: ModelEndpointMode }) {
     if (!input || validateProviderId(input.providerID) || typeof input.modelID !== "string" ||
       !input.modelID || input.modelID.length > 1024 || !isEndpointMode(input.mode)) {
@@ -1642,17 +1659,18 @@ export function createProviderService(
     }
 
     const providerByID = new Map(providers.map((p: any) => [p.id as string, p]));
+    // Per-row endpoint info is resolved lazily by the inspector (endpointResolve);
+    // shipping it for every row cost ~110B × N on every catalog fetch.
     const rows = models
       .filter((m: RawModelLike) => m.enabled !== false)
-      .map((model: RawModelLike) => ({
-        ...normalizeModel(
+      .map((model: RawModelLike) =>
+        normalizeModel(
           model,
           (providerByID.get(model.providerID) ?? {}) as { name?: string },
           results.get(model.providerID)?.models?.get(model.id),
           secretList,
         ),
-        endpoint: endpointInfo(model, providerByID.get(model.providerID)?.package),
-      }));
+      );
 
     let usage: unknown = null;
     try {
@@ -1739,6 +1757,7 @@ export function createProviderService(
     getCatalog,
     syncSettingsCache,
     setModelEndpoint,
+    resolveModelEndpoint,
     syncModelEndpoints: (overrides: Record<string, ModelEndpointMode>) => { cachedModelEndpoints = overrides; },
     reloadHost: () => reloadHost(lifetime.signal),
     start() {
