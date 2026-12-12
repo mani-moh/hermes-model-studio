@@ -238,13 +238,16 @@ class StudioService:
 
     def _discover(self, input, source, *, cancel):
         from .host import base_url, origin, has_request_headers
-        url = base_url(input.get("baseURL") or (entry_url(source["entry"]) if source else None))
+        original = entry_url(source["entry"]) if source else None
+        if source is not None and self.host._backend is None:
+            from hermes_cli.config import _expand_env_vars
+            original = _expand_env_vars(original)
+        url = base_url(input.get("baseURL") or original)
         key = input.get("apiKey", "")
         if key and (not isinstance(key, str) or len(key) > 8192 or any(character in key for character in ("\r", "\n", "\0")) or key.startswith("«redacted") or key == "***"):
             raise StudioError("invalid", "Enter a complete provider credential.")
         headers = {}
         if source is not None:
-            original = entry_url(source["entry"])
             if origin(original) != origin(url):
                 if has_request_headers(source["entry"]) or not key:
                     raise StudioError("approval_required", "Changing this provider origin requires credential and header review.")

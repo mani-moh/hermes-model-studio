@@ -1,6 +1,8 @@
 import concurrent.futures
 import copy
 import json
+import os
+import re
 import sys
 import tempfile
 import threading
@@ -174,6 +176,53 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn("old-model", self.backend.doc["providers"]["mixed"]["models"])
         entry = self.backend.doc["providers"]["mixed"]
         self.assertIsNone(self.host.cached_metadata("custom:mixed", "old-model", entry=entry))
+
+    def test_native_discovery_expands_url_without_rewriting_raw_provider(self):
+        def expand(value):
+            if isinstance(value, dict):
+                return {key: expand(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [expand(item) for item in value]
+            if isinstance(value, str):
+                return re.sub(r"\$\{(?:env:)?([^}]+)\}", lambda match: os.environ.get(match[1], match[0]), value)
+            return value
+        config = types.ModuleType("hermes_cli.config")
+        config._expand_env_vars = expand
+        raw = {"api": "${env:STUDIO_TEST_URL}", "api_key": "${STUDIO_TEST_KEY}", "extra_headers": {"X-Test": "${env:STUDIO_TEST_HEADER}"}, "unknown": "${STUDIO_TEST_KEY}", "discover_models": True, "models": {"one": {}}}
+        self.host._backend = None
+        self.host._secret_lookup = lambda name: ""
+        jobs = []
+        def discover(job, **kwargs):
+            self.assertEqual(job["method"], "discover")
+            jobs.append(copy.deepcopy(job))
+            return {"result": {"nativeModels": [{"id": "two"}], "rawById": {}}}
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.config": config}), patch.dict(os.environ, {"STUDIO_TEST_URL": "https://example.test/v1", "STUDIO_TEST_KEY": "synthetic-key", "STUDIO_TEST_HEADER": "synthetic-header"}), patch.object(self.host, "backend", return_value=self.backend), patch.object(self.host, "_write", side_effect=lambda updates: self.backend.write_changes(self.directory, types.SimpleNamespace(set=updates, unset=()))), patch.object(self.service.core, "run", side_effect=discover):
+            for method, payload in (
+                ("providerRefresh", {"providerID": "mixed"}),
+                ("providerSave", {"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True}),
+            ):
+                with self.subTest(method=method):
+                    self.backend.doc["providers"]["mixed"] = copy.deepcopy(raw)
+                    result = self.service.call(method, payload)
+                    if method == "providerRefresh":
+                        self.assertEqual(result.get("failures"), 0, result)
+                        self.assertEqual(result["totalModels"], 1)
+                    else:
+                        self.assertTrue(result.get("ok"), result)
+                    self.assertEqual(jobs[-1]["input"]["baseURL"], "https://example.test/v1")
+                    self.assertEqual(self.backend.doc["providers"]["mixed"], {**raw, "models": {"one": {}, "two": {}}})
+            count = len(jobs)
+            rejected = self.service.call("providerSave", {"providerID": "mixed", "baseURL": "https://other.test/v1", "apiKey": "replacement-synthetic", "overwrite": True})
+            self.assertEqual(rejected.get("code"), "approval_required", rejected)
+            self.assertEqual(len(jobs), count)
+            def interleave(job, **kwargs):
+                result = discover(job, **kwargs)
+                self.backend.doc["providers"]["mixed"]["unknown"] = "concurrent-change"
+                return result
+            with patch.object(self.service.core, "run", side_effect=interleave):
+                stale = self.service.call("providerSave", {"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True})
+            self.assertEqual(stale.get("code"), "conflict", stale)
+            self.assertEqual(self.backend.doc["providers"]["mixed"]["unknown"], "concurrent-change")
 
     def test_imported_verification_cannot_appear_as_native_route_verification(self):
         ref = '["custom:mixed","one"]'
