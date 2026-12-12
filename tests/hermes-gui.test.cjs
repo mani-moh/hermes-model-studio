@@ -3,6 +3,26 @@ const { test } = require('node:test');
 const { createHermesHarness, plain, flush } = require('./hermes-gui-harness.cjs');
 const { elements, button, field, click, input, until, hasClass } = require('./model-studio-harness.cjs');
 
+test('Webapp dialogs escape the hidden title-bar slot and are removed on disposal', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  const shell = h.mount('titleBar.right', 'studio');
+  shell.node.hidden = true;
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => elements(h.document).some(node => hasClass(node, 'ms-studio-dialog')));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  for (let parent = dialog.parentNode; parent; parent = parent.parentNode) {
+    assert.notEqual(parent, shell.node, 'A modal inside the hidden Webapp title bar cannot be seen or clicked');
+  }
+  await click(button(dialog, 'Close Model Studio'));
+  assert.ok(!elements(h.document).some(node => hasClass(node, 'ms-studio-dialog')));
+  h.dispose();
+  assert.ok(!elements(h.document).some(node => hasClass(node, 'ms-hermes-shell')));
+});
+
 test('Hermes RPC and cancellation retain the captured source, profile, chat and request id', async t => {
   let finish;
   const h = await createHermesHarness({ rpc: { catalog: () => new Promise(resolve => { finish = resolve; }) } });
@@ -70,8 +90,8 @@ test('native registrations mount the existing dialog, inspector, settings, side 
   await until(() => h.calls.some(call => call.method === 'model.options'));
   await flush();
   h.registrations.get('palette:models-info').data.run();
-  await until(() => elements(shell.node).some(node => hasClass(node, 'ms-studio-dialog')));
-  const dialog = elements(shell.node).find(node => hasClass(node, 'ms-studio-dialog'));
+  await until(() => elements(h.document).some(node => hasClass(node, 'ms-studio-dialog')));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
   await until(() => dialog.textContent.includes('Fixture X'));
   assert.equal(elements(dialog).filter(node => node.getAttribute('role') === 'tab').length, 3);
   await click(button(dialog, 'Favorite Fixture X'));
@@ -99,8 +119,12 @@ test('native registrations mount the existing dialog, inspector, settings, side 
   const composer = h.mount('composer.top', 'studio');
   await until(() => composer.node.textContent.includes('Check model'));
   await click(button(composer.node, 'Check model'));
-  assert.ok(elements(composer.node).some(node => hasClass(node, 'ms-popover')));
-  assert.ok(composer.node.textContent.includes('Run both'));
+  const popover = elements(h.document).find(node => hasClass(node, 'ms-popover'));
+  assert.ok(popover);
+  for (let parent = popover.parentNode; parent; parent = parent.parentNode) {
+    assert.notEqual(parent, composer.node, 'Verification actions must escape the clipped composer');
+  }
+  assert.ok(popover.textContent.includes('Run both'));
   assert.equal(elements(h.document).filter(node => node.localName === 'iframe').length, 0);
   assert.equal(h.calls.filter(call => call.params?.method === 'generateText').length, 0);
 });
@@ -124,7 +148,7 @@ test('disabling native Studio disposes roots, host subscriptions and pending bac
   await until(() => h.calls.some(call => call.method === 'model.options'));
   await flush();
   h.registrations.get('palette:models-info').data.run();
-  await until(() => shell.node.textContent.includes('Fixture X'));
+  await until(() => h.document.body.textContent.includes('Fixture X'));
   assert.ok(h.listeners > 0);
   h.dispose();
   assert.equal(h.listeners, 0);
@@ -155,13 +179,13 @@ test('refused model changes leave the shared Studio dialog open until a later ac
   await until(() => h.calls.some(call => call.method === 'model.options'));
   await flush();
   h.registrations.get('palette:models-info').data.run();
-  await until(() => shell.node.textContent.includes('Fixture X'));
-  await click(button(shell.node, 'Use'));
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  await click(button(h.document.body, 'Use'));
   await until(() => answer);
-  assert.ok(shell.node.textContent.includes('Fixture X'), 'Async switch must not close the picker optimistically');
+  assert.ok(h.document.body.textContent.includes('Fixture X'), 'Async switch must not close the picker optimistically');
   answer({ ok: false, message: 'Model refused' });
   await flush();
-  assert.ok(shell.node.textContent.includes('Fixture X'), 'Refused switch must leave the picker open');
+  assert.ok(h.document.body.textContent.includes('Fixture X'), 'Refused switch must leave the picker open');
   assert.ok(h.notices.some(item => item.kind === 'error'));
 });
 
@@ -173,11 +197,11 @@ test('declining Hermes expensive-model confirmation keeps the picker open withou
   await until(() => h.calls.some(call => call.method === 'model.options'));
   await flush();
   h.registrations.get('palette:models-info').data.run();
-  await until(() => shell.node.textContent.includes('Fixture X'));
-  await click(button(shell.node, 'Use'));
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  await click(button(h.document.body, 'Use'));
   await until(() => h.confirms.length === 1);
   await flush();
-  assert.ok(shell.node.textContent.includes('Fixture X'));
+  assert.ok(h.document.body.textContent.includes('Fixture X'));
   assert.equal(h.notices.filter(item => item.kind === 'error').length, 0);
   assert.equal(h.calls.filter(item => item.method === 'config.set').length, 1);
 });
@@ -348,12 +372,12 @@ test('native Settings confirms history removal and cancellation preserves saved 
   const settings = h.mountReact(h.settingsPages.get('model-studio').render());
   await until(() => !button(settings.node, 'Clear history').disabled);
   await click(button(settings.node, 'Clear history'));
-  await until(() => shell.node.textContent.includes('Clear verification history?'));
-  await click(button(shell.node, 'Cancel'));
+  await until(() => h.document.body.textContent.includes('Clear verification history?'));
+  await click(button(h.document.body, 'Cancel'));
   assert.equal(Object.keys(h.records).length, 1);
   assert.equal(h.calls.filter(call => call.params?.method === 'verificationClear').length, 0);
   await click(button(settings.node, 'Clear history'));
-  await click(button(shell.node, 'Clear all'));
+  await click(button(h.document.body, 'Clear all'));
   await until(() => Object.keys(h.records).length === 0);
   assert.equal(h.calls.filter(call => call.params?.method === 'verificationClear').length, 1);
 });

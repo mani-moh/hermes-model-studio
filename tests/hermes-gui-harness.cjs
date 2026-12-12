@@ -128,7 +128,7 @@ async function createHermesHarness(options = {}) {
   const react = { createElement: (type, props, ...children) => ({ type, props: { ...props, ...(children.length ? { children } : {}) } }),
     useRef: value => ({ current: value }), useEffect: effect => { reactEffects.push(effect); } };
   const saved = new Map();
-  const sandbox = vm.createContext({ document, window: { document }, console, AbortController, AbortSignal, crypto: webcrypto,
+  const sandbox = vm.createContext({ document, window: { document }, HTMLHeadElement: class HTMLHeadElement {}, console, AbortController, AbortSignal, crypto: webcrypto,
     TextEncoder, TextDecoder, Response, Blob, URL, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval, clearInterval, queueMicrotask,
     fetch: options.fetch ?? (() => assert.fail('Hermes GUI tests must not download or call providers')),
     localStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) } });

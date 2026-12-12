@@ -74,6 +74,8 @@ function createDocument() {
     replaceChild(node, previous) { this.insertBefore(node, previous); this.removeChild(previous); return previous; }
     replaceChildren(...nodes) { for (const child of [...this.childNodes]) this.removeChild(child); this.append(...nodes); }
     remove() { this.parentNode?.removeChild(this); }
+    contains(node) { for (let current = node; current; current = current.parentNode) if (current === this) return true; return false; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
     cloneNode(deep) {
       const copy = new Node(this.localName, this.nodeType, this.data);
       for (const [name, value] of Object.entries(this.attributes)) copy.setAttribute(name, value);

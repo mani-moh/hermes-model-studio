@@ -1,5 +1,5 @@
 import { Show, createEffect, createRoot, createSignal, onCleanup, onMount, untrack } from "solid-js";
-import { render } from "solid-js/web";
+import { Portal, render } from "solid-js/web";
 import type { Context } from "@opencode/plugin/gui";
 import { host, pluginSettingsHref, writeClipboardText, type PluginContext } from "@hermes/plugin-sdk";
 import { CheckModelPopover } from "../gui/components/CheckModelPopover.js";
@@ -130,12 +130,15 @@ export function createHermesStudio(plugin: PluginContext) {
 export type HermesStudio = ReturnType<typeof createHermesStudio>;
 
 export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
-  return studio.track(render(() => <>
+  // Webapp keeps title-bar contributions in a hidden container.
+  return studio.track(render(() => <Portal><div class="ms-hermes-shell">
     <style>{studioCss}{`
       .ms-root, dialog.ms-studio-dialog {
-        --ms-bg: var(--ui-bg-primary, light-dark(#fff, #141619));
-        --ms-bg-elevated: var(--ui-bg-secondary, light-dark(#f7f8fa, #1b1e23));
-        --ms-bg-layer: var(--ui-bg-tertiary, light-dark(#eef0f4, #242830));
+        color-scheme: inherit;
+        /* Hermes primary/secondary fills are translucent overlays, not panel surfaces. */
+        --ms-bg: var(--ui-bg-elevated, light-dark(#fff, #141619));
+        --ms-bg-elevated: var(--ui-bg-elevated, light-dark(#f7f8fa, #1b1e23));
+        --ms-bg-layer: var(--ui-bg-editor, light-dark(#eef0f4, #242830));
         --ms-border: var(--ui-stroke-tertiary, light-dark(#d4d4d8, #3f3f46));
         --ms-border-strong: var(--ui-stroke-secondary, light-dark(#a1a1aa, #52525b));
         --ms-text: var(--ui-text-primary, light-dark(#111827, #f3f4f6));
@@ -143,14 +146,14 @@ export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
         --ms-faint: var(--ui-text-quaternary, light-dark(#6b7280, #a1a1aa));
       }
       .ms-hermes-composer { position: relative; display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
-      .ms-hermes-check { position: absolute; left: 0; top: 100%; z-index: 100; border: 1px solid var(--ms-border); border-radius: 10px; background: var(--ms-bg); box-shadow: 0 12px 32px #0005; }
+      .ms-hermes-check { position: fixed; z-index: 100; max-width: calc(100vw - 16px); max-height: 60vh; overflow: auto; border: 1px solid var(--ms-border); border-radius: 10px; background: var(--ms-bg); box-shadow: 0 12px 32px #0005; }
       .ms-hermes-confirm { max-width: min(90vw, 480px); padding: 20px; border: 1px solid var(--ms-border); border-radius: 12px; color: var(--ms-text); background: var(--ms-bg); }
       .ms-hermes-confirm::backdrop { background: #0008; }
     `}</style>
     <Show when={studio.dialog()} keyed>{dialog => <StudioDialog ctx={studio.context(dialog.target)} session={dialog.target.session}
       screen={dialog.target.screen} initialTab={dialog.tab} hostDialog={{ close: studio.close } as any} />}</Show>
     <Show when={studio.confirmation()} keyed>{request => <Confirmation request={request} />}</Show>
-  </>, element));
+  </div></Portal>, element));
 }
 
 function Confirmation(props: { request: ConfirmRequest }) {
@@ -179,6 +182,7 @@ export function mountHermesSurface(element: HTMLElement, studio: HermesStudio, s
 
 function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
   const [expanded, setExpanded] = createSignal(false);
+  const [anchor, setAnchor] = createSignal({ left: 8, top: 0 });
   const state = props.studio.store(props.target);
   const active = () => props.target.screen.composer.model();
   const ref = () => active() && JSON.stringify([active()!.providerID, active()!.modelID]);
@@ -188,14 +192,20 @@ function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
     <button type="button" class="ms-btn ms-btn-sm" onClick={() => props.studio.open()}>Model Studio</button>
     <Show when={active()}>
       <button type="button" class="ms-btn ms-btn-sm" aria-expanded={expanded()} aria-controls="ms-hermes-check-popover"
-        title={active() ? `Verification for ${active()!.providerID}/${active()!.modelID}` : undefined} onClick={() => setExpanded(value => !value)}>{label()}</button>
+        title={active() ? `Verification for ${active()!.providerID}/${active()!.modelID}` : undefined} onClick={event => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          setAnchor({ left: rect.left, top: rect.top });
+          setExpanded(value => !value);
+        }}>{label()}</button>
       <Show when={progress()}><button type="button" class="ms-btn ms-btn-sm" onClick={() => props.target.cancelChecks()}>Cancel check</button></Show>
     </Show>
-    <Show when={expanded()}><div class="ms-hermes-check" id="ms-hermes-check-popover" role="region" aria-label="Model verification">
+    <Show when={expanded()}><Portal><div class="ms-root ms-hermes-check" id="ms-hermes-check-popover" role="region" aria-label="Model verification"
+      style={{ left: `clamp(8px, ${anchor().left}px, max(8px, calc(100vw - 300px)))`, bottom: `calc(100vh - ${anchor().top}px + 6px)` }}
+      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setExpanded(false); } }}>
       <button type="button" class="ms-btn ms-btn-sm" aria-label="Close model check" onClick={() => setExpanded(false)}>Close</button>
       <CheckModelPopover ctx={props.studio.context(props.target)} session={props.target.session} screen={props.target.screen}
         close={() => setExpanded(false)} onOpenStudio={props.studio.open} />
-    </div></Show>
+    </div></Portal></Show>
   </div>;
 }
 

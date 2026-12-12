@@ -1,5 +1,13 @@
 # Hermes port verification — v1.1.0
 
+## Hermes-first repair, 2026-12-12
+
+Hermes Desktop and hosted Webapp are the active targets. OpenCode integrations are retained as unsupported legacy mode; their embed Refresh is no longer a Hermes release gate. Historical OpenCode evidence below does not certify Hermes.
+
+The reported color defect was reproduced on the signed-in Hermes Webapp: its dialog used `--ui-bg-primary` at alpha 0.10 and options used `--ui-bg-secondary` at alpha 0.07. These tokens are overlay fills. The native adapter also left `color-scheme: light dark`, overriding the host's selected dark scheme. The fix uses Hermes' opaque elevated/editor surfaces and inherits the host color scheme. The browser regression failed before correction and passes after installing the rebuilt frontend and reloading Hermes: 69 dialog/select/option elements have opaque backgrounds, dark scheme, and minimum foreground contrast 17.16:1. The 35 focused native GUI/cancellation tests pass. Windows frontend files also received the same build; native Desktop and an actual light-theme session remain unverified.
+
+The shell and manual-check popover now portal outside hidden/clipping host containers. Installed pointer checks have confirmed the seven header controls and Close, Run both, CCFP, and Open Studio are reachable. No inference was invoked. This fixes visible controls; it does not resolve routing admission or complete installed acceptance.
+
 The v1.1.0 implementation has automated evidence, but installed Desktop/Webapp acceptance and supported-plugin compatibility have failed their current acceptance gates. The AWS backend is installed/enabled, and the matching frontend is installed in Windows Desktop. A rollback copy was made before installation. No v1.1.0 release has been published; the scheduled provider writer has not been repointed.
 
 ## Current delivery blockers

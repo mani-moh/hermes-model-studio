@@ -276,7 +276,7 @@ for (const buttonName of ['CCFP', 'Run both']) {
     await click(button(composer.node, 'Check model'));
     await until(() => h.calls.some(call => call.params?.method === 'catalog'));
     await flush();
-    await click(button(composer.node, buttonName));
+    await click(button(h.document.body, buttonName));
     await until(() => h.calls.some(call => call.params?.method === 'generateText'));
     const probes = h.calls.filter(call => call.params?.method === 'generateText');
     assert.ok(probes.length > 0);
