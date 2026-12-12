@@ -146,7 +146,7 @@ export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
         --ms-faint: var(--ui-text-quaternary, light-dark(#6b7280, #a1a1aa));
       }
       .ms-hermes-composer { position: relative; display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
-      .ms-hermes-check { position: fixed; z-index: 100; max-width: calc(100vw - 16px); max-height: 60vh; overflow: auto; border: 1px solid var(--ms-border); border-radius: 10px; background: var(--ms-bg); box-shadow: 0 12px 32px #0005; }
+      .ms-hermes-check { position: fixed; z-index: 100; box-sizing: border-box; max-width: calc(100vw - 16px); overflow: auto; border: 1px solid var(--ms-border); border-radius: 10px; background: var(--ms-bg); box-shadow: 0 12px 32px #0005; }
       .ms-hermes-confirm { max-width: min(90vw, 480px); padding: 20px; border: 1px solid var(--ms-border); border-radius: 12px; color: var(--ms-text); background: var(--ms-bg); }
       .ms-hermes-confirm::backdrop { background: #0008; }
     `}</style>
@@ -182,7 +182,19 @@ export function mountHermesSurface(element: HTMLElement, studio: HermesStudio, s
 
 function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
   const [expanded, setExpanded] = createSignal(false);
-  const [anchor, setAnchor] = createSignal({ left: 8, top: 0 });
+  const [anchor, setAnchor] = createSignal({ left: 8, edge: 0, below: false, height: 0 });
+  let popover: HTMLDivElement | undefined;
+  createEffect(() => {
+    if (!expanded()) return;
+    const close = () => setExpanded(false);
+    const scroll = (event: Event) => { if (!popover?.contains(event.target as Node)) close(); };
+    window.addEventListener("resize", close);
+    document.addEventListener("scroll", scroll, true);
+    onCleanup(() => {
+      window.removeEventListener("resize", close);
+      document.removeEventListener("scroll", scroll, true);
+    });
+  });
   const state = props.studio.store(props.target);
   const active = () => props.target.screen.composer.model();
   const ref = () => active() && JSON.stringify([active()!.providerID, active()!.modelID]);
@@ -194,13 +206,16 @@ function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
       <button type="button" class="ms-btn ms-btn-sm" aria-expanded={expanded()} aria-controls="ms-hermes-check-popover"
         title={active() ? `Verification for ${active()!.providerID}/${active()!.modelID}` : undefined} onClick={event => {
           const rect = event.currentTarget.getBoundingClientRect();
-          setAnchor({ left: rect.left, top: rect.top });
+          const below = rect.top < window.innerHeight - rect.bottom;
+          const edge = below ? rect.bottom + 6 : window.innerHeight - rect.top + 6;
+          setAnchor({ left: rect.left, edge, below, height: Math.max(0, Math.min(window.innerHeight * .6, window.innerHeight - edge - 8)) });
           setExpanded(value => !value);
         }}>{label()}</button>
       <Show when={progress()}><button type="button" class="ms-btn ms-btn-sm" onClick={() => props.target.cancelChecks()}>Cancel check</button></Show>
     </Show>
-    <Show when={expanded()}><Portal><div class="ms-root ms-hermes-check" id="ms-hermes-check-popover" role="region" aria-label="Model verification"
-      style={{ left: `clamp(8px, ${anchor().left}px, max(8px, calc(100vw - 300px)))`, bottom: `calc(100vh - ${anchor().top}px + 6px)` }}
+    <Show when={expanded()}><Portal><div ref={popover} class="ms-root ms-hermes-check" id="ms-hermes-check-popover" role="region" aria-label="Model verification"
+      style={{ left: `clamp(8px, ${anchor().left}px, max(8px, calc(100vw - 300px)))`, top: anchor().below ? `${anchor().edge}px` : undefined,
+        bottom: anchor().below ? undefined : `${anchor().edge}px`, "max-height": `${anchor().height}px` }}
       onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setExpanded(false); } }}>
       <button type="button" class="ms-btn ms-btn-sm" aria-label="Close model check" onClick={() => setExpanded(false)}>Close</button>
       <CheckModelPopover ctx={props.studio.context(props.target)} session={props.target.session} screen={props.target.screen}

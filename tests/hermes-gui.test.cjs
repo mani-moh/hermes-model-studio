@@ -1,7 +1,41 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createHermesHarness, plain, flush } = require('./hermes-gui-harness.cjs');
-const { elements, button, field, click, input, until, hasClass } = require('./model-studio-harness.cjs');
+const { elements, button, field, click, input, until, hasClass, fire } = require('./model-studio-harness.cjs');
+
+test('composer verification fits nonzero viewport-edge anchors and closes when its anchor moves', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  const composer = h.mount('composer.top', 'studio');
+  await until(() => composer.node.textContent.includes('Check model'));
+  const trigger = button(composer.node, 'Check model');
+  const popover = () => elements(h.document).find(node => node.id === 'ms-hermes-check-popover');
+  trigger.getBoundingClientRect = () => ({ left: 40, top: 100, right: 140, bottom: 128, width: 100, height: 28 });
+  await click(trigger);
+  assert.equal(popover().style.top, '134px', 'Near the top edge the controls must open below the button');
+  assert.equal(popover().style['max-height'], '480px');
+  await fire(popover(), 'scroll');
+  assert.ok(popover(), 'Scrolling the verification controls must keep them open');
+  await fire(composer.node, 'scroll');
+  assert.equal(popover(), undefined, 'Ancestor scrolling invalidates the captured anchor');
+  trigger.getBoundingClientRect = () => ({ left: 40, top: 700, right: 140, bottom: 728, width: 100, height: 28 });
+  await click(trigger);
+  assert.equal(popover().style.bottom, '106px');
+  assert.equal(popover().style['max-height'], '480px');
+  await fire(h.window, 'resize');
+  assert.equal(popover(), undefined, 'Resizing invalidates the captured anchor');
+  h.window.innerHeight = 240;
+  trigger.getBoundingClientRect = () => ({ left: 40, top: 100, right: 140, bottom: 128, width: 100, height: 28 });
+  await click(trigger);
+  assert.equal(popover().style['max-height'], '98px', 'Short viewports must limit height to the available space');
+  composer.dispose();
+  assert.equal((h.window.listeners.get('resize') ?? []).length, 0);
+  assert.equal((h.document.listeners.get('scroll') ?? []).length, 0);
+});
 
 test('Hermes search accepts the displayed provider/model identifier', async t => {
   const h = await createHermesHarness();
