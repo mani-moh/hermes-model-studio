@@ -3,6 +3,83 @@ const { test } = require('node:test');
 const { createHermesHarness, plain, flush } = require('./hermes-gui-harness.cjs');
 const { elements, button, field, click, input, until, hasClass } = require('./model-studio-harness.cjs');
 
+test('Hermes search accepts the displayed provider/model identifier', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  await input(field(dialog, 'Search models and providers'), 'p/x');
+  await flush();
+  const rows = elements(dialog).filter(node => hasClass(node, 'ms-row'));
+  assert.equal(rows.length, 1, 'Pasting the visible identifier must retain exactly its model');
+  assert.ok(rows[0].textContent.includes('p/x'));
+  await input(field(dialog, 'Search models and providers'), 'p/not-present');
+  await flush();
+  assert.equal(elements(dialog).filter(node => hasClass(node, 'ms-row')).length, 0);
+});
+
+test('installed acceptance clicks the matching row and rejects a covered search result', async t => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../scripts/check-hermes-installed.js'), 'utf8');
+  async function run(covered) {
+    let inspected = '', closed = false;
+    const row = {
+      textContent: 'p/x', contains: node => node === row,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20 }),
+      getAttribute: () => null, click: () => { inspected = 'p/x'; },
+    };
+    const slug = { textContent: 'p/x', closest: () => row };
+    const search = { value: '', dispatchEvent() {} };
+    const table = { getAttribute: () => '1' };
+    const drawer = { get textContent() { return inspected; }, querySelector: () => ({ options: [0, 1, 2, 3], disabled: false }) };
+    const tab = { click() {}, dispatchEvent() {}, getAttribute: () => 'true' };
+    const popover = { textContent: 'CCFP', querySelectorAll: () => [], querySelector: () => ({ click() {} }) };
+    const dialog = {
+      querySelectorAll: selector => selector === '.ms-model-slug' ? [slug] : [],
+      querySelector: selector => {
+        if (selector === 'table[aria-rowcount]') return table;
+        if (selector === '.ms-model-slug') return slug;
+        if (selector.startsWith('input[')) return search;
+        if (selector === 'tr.ms-row') return covered ? row : { click: () => { inspected = 'wrong/model'; } };
+        if (selector === '.ms-drawer') return inspected && drawer;
+        if (selector.startsWith('#ms-tab-')) return tab;
+        if (selector.startsWith('[role=tabpanel]')) return { hidden: false, textContent: 'Panel' };
+        if (selector === '[aria-label="Close Model Studio"]') return { click: () => { closed = true; } };
+        return null;
+      },
+    };
+    let opened = false;
+    const document = {
+      body: {}, elementFromPoint: () => covered ? null : row,
+      querySelector: selector => {
+        if (selector === '.ms-studio-dialog[open]') return opened ? dialog : null;
+        if (selector === '.ms-hermes-composer button') return { click: () => { opened = true; } };
+        if (selector.includes('ms-hermes-check-popover')) return selector.startsWith('#') ? popover : { click() {} };
+        return null;
+      },
+    };
+    try {
+      return await vm.runInNewContext(source, { document, Event: class {}, KeyboardEvent: class {},
+        MutationObserver: class { observe() {} disconnect() {} }, setTimeout, clearTimeout });
+    } finally {
+      assert.equal(closed, true, 'Acceptance must close its dialog even on failure');
+      assert.equal(search.value, '', 'Acceptance must restore the search');
+    }
+  }
+  await t.test('matching row is clicked even when the first row differs', async () => {
+    assert.equal((await run(false)).checks.searchModels, 1);
+  });
+  await t.test('covered matching row cannot pass acceptance', async () => {
+    await assert.rejects(run(true), /hidden or covered/);
+  });
+});
+
 test('Webapp dialogs escape the hidden title-bar slot and are removed on disposal', async t => {
   const h = await createHermesHarness();
   t.after(() => h.dispose());

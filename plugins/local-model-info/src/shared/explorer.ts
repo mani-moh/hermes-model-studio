@@ -394,7 +394,7 @@ export function filterModels<T extends EnrichedModel>(
     const ref = modelRef(model);
 
     if (terms.length > 0) {
-      const text = `${model.name} ${model.id} ${model.providerID} ${model.provider} ${aa?.creator ?? ""}`.toLowerCase();
+      const text = `${model.name} ${model.id} ${model.providerID}/${model.id} ${model.provider} ${aa?.creator ?? ""}`.toLowerCase();
       if (!terms.every((term) => text.includes(term))) return false;
     }
     if (filters.provider && model.providerID !== filters.provider) return false;

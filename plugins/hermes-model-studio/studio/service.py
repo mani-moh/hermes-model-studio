@@ -152,7 +152,11 @@ class StudioService:
         if method == "modelEndpointSet":
             entries = self.host.providers(session_id=session_id, workspace=workspace)
             source = entries.get(input["providerID"])
-            if source is None or input["modelID"] not in models_dict(source["entry"]) or not endpoint_info(self.host, input["providerID"], source["entry"], input["modelID"], workspace=workspace)["editable"]:
+            known = source is not None and input["modelID"] in models_dict(source["entry"])
+            if source is not None and not known:
+                catalog, _ = self._catalog(session_id=session_id, workspace=workspace)
+                known = any(model["providerID"] == input["providerID"] and model["id"] == input["modelID"] for model in catalog)
+            if not known or not endpoint_info(self.host, input["providerID"], source["entry"], input["modelID"], workspace=workspace)["editable"]:
                 raise StudioError("invalid", "Endpoint switching requires a configured OpenAI-compatible model.")
         if method == "verificationImport":
             input["records"] = {ref: {**entry, "provenance": {"host": "opencode"}} for ref, entry in input["records"].items() if isinstance(entry, dict)}
@@ -307,6 +311,9 @@ class StudioService:
             payload = build_models_payload(load_picker_context(), probe_custom_providers=False, probe_current_custom_provider=False, non_blocking_catalogs=True, pricing=True, pricing_cache_only=True, capabilities=True)
             for row in payload.get("providers", []):
                 identity = row["slug"]
+                configured = canonical_id(identity.removeprefix("custom:"))
+                if row.get("is_user_defined") and configured in entries:
+                    identity = configured
                 providers[identity] = {"id": identity, "name": row.get("name", identity), "limits": row.get("limit"), "metadata": {"usage": row.get("usage")}}
                 for model in row.get("models", []):
                     caps = row.get("capabilities", {}).get(model, {})
@@ -318,13 +325,16 @@ class StudioService:
             providers[identity] = {"id": identity, "name": entry.get("name") or source["key"], **({"protocol": provider_protocol, "package": "@opencode/ai/providers/openai-compatible"} if provider_protocol else {})}
             cached = self.host.cached_discovery(identity, workspace=source.get("workspace"))
             native = {model["id"]: model for model in cached.get("nativeModels", [])} if cached.get("baseURL") == entry_url(entry) and cached.get("identity") == self.host.discovery_identity(entry) else {}
-            for model, model_config in models_dict(entry).items():
+            configured_models = models_dict(entry)
+            inventory_models = {model: {} for provider, model in models if provider == identity}
+            for model, model_config in (inventory_models | configured_models).items():
+                existing = models.get((identity, model), {})
                 metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), entry=entry)
                 native_model = native.get(model, {})
-                cost = model_config.get("studio_cost", model_config.get("cost", native_model.get("cost", [])))
+                cost = model_config.get("studio_cost", model_config.get("cost", native_model.get("cost") or existing.get("cost", [])))
                 if isinstance(cost, dict):
                     cost = [cost]
-                models[(identity, model)] = {**models.get((identity, model), {}), "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
+                models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
         return list(models.values()), list(providers.values())
 
     def _generate(self, input, *, session_id, workspace, cancel):
@@ -335,7 +345,9 @@ class StudioService:
         if model["providerID"] in ("auto", "custom", ""):
             raise StudioError("invalid", "Select an exact provider and model.")
         if model["providerID"] in entries and model["id"] not in models_dict(entries[model["providerID"]]["entry"]):
-            raise StudioError("not_found", "Model not found on the selected provider.")
+            catalog, _ = self._catalog(session_id=session_id, workspace=workspace)
+            if not any(row["providerID"] == model["providerID"] and row["id"] == model["id"] for row in catalog):
+                raise StudioError("not_found", "Model not found on the selected provider.")
         import hermes_cli
         from agent.secret_scope import current_secret_scope
         from tui_gateway.launch_profile_policy import owner_secret_scope

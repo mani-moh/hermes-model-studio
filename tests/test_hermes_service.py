@@ -6,6 +6,8 @@ import tempfile
 import threading
 import time
 import unittest
+import types
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "hermes-model-studio"))
@@ -61,6 +63,64 @@ class ServiceTests(unittest.TestCase):
         result = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "one", "mode": "chat-completions"})
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.host.store().read()["studio:model-endpoints:v1"], {'["custom:mixed","one"]': "chat-completions"})
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_inventory_only_configured_models_have_one_editable_route(self):
+        self.backend.doc["providers"]["mixed"].pop("models")
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        inventory.build_models_payload = lambda *args, **kwargs: {"providers": [{"slug": "mixed", "name": "Mixed", "is_user_defined": True, "models": ["inventory-only"], "capabilities": {"inventory-only": {"context_window": 64000, "reasoning_efforts": ["high"]}}, "pricing": {"inventory-only": {"input": 2, "output": 4}}}]}
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory}):
+            catalog = self.service.call("catalog", {})
+            self.assertEqual(len(catalog["models"]), 1, catalog)
+            model = catalog["models"][0]
+            self.assertEqual(model["providerID"], "custom:mixed")
+            self.assertTrue(model["endpoint"]["editable"])
+            self.assertEqual(model["limit"]["context"], 64000)
+            self.assertEqual(model["price"]["input"], 2)
+            self.assertEqual(model["price"]["output"], 4)
+            self.assertEqual(model["capabilities"]["reasoning_efforts"], ["high"])
+            self.assertIn("high", model["variants"])
+            started = self.service.call("verificationBegin", {"model": {"providerID": "custom:mixed", "id": "inventory-only"}})
+            self.assertTrue(started["ok"], started)
+            self.assertEqual(started["provenance"]["host"], "hermes")
+            self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"nativeModels": [{"id": "inventory-only", "cost": [], "capabilities": {}}], "rawById": {"inventory-only": {"description": "Cached fixture"}}})
+            cached_model = self.service.call("catalog", {})["models"][0]
+            self.assertEqual(cached_model["price"]["input"], 2)
+            self.assertEqual(cached_model["price"]["output"], 4)
+            self.assertEqual(cached_model["capabilities"]["reasoning_efforts"], ["high"])
+            self.assertEqual(cached_model["metadata"]["description"], "Cached fixture")
+            saved = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "inventory-only", "mode": "responses"})
+            self.assertTrue(saved["ok"], saved)
+            self.assertEqual(self.service.call("catalog", {})["models"][0]["endpoint"]["effective"], "responses")
+            with patch.object(self.service, "_catalog", return_value=([{"providerID": "custom:mixed", "id": "inventory-only"}], [])), patch.dict(sys.modules, {"hermes_cli": None}):
+                with self.assertRaises(ModuleNotFoundError):
+                    self.service._generate({"model": {"providerID": "custom:mixed", "id": "inventory-only"}}, session_id=None, workspace=None, cancel=threading.Event())
+            rejected = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "not-in-inventory", "mode": "responses"})
+            self.assertFalse(rejected["ok"])
+            from studio.errors import StudioError
+            with self.assertRaises(StudioError) as error:
+                self.service._generate({"model": {"providerID": "custom:mixed", "id": "not-in-inventory"}}, session_id=None, workspace=None, cancel=threading.Event())
+            self.assertEqual(error.exception.code, "not_found")
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_inventory_identity_requires_user_defined_and_configured_provider(self):
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        for slug, user_defined, expected in (("mixed", False, "mixed"), ("unknown", True, "unknown"), ("custom:mixed", True, "custom:mixed")):
+            with self.subTest(slug=slug, user_defined=user_defined):
+                inventory.build_models_payload = lambda *args, **kwargs: {"providers": [{"slug": slug, "is_user_defined": user_defined, "models": ["inventory-only"]}]}
+                with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory}):
+                    catalog = self.service.call("catalog", {})
+                    model = next(row for row in catalog["models"] if row["id"] == "inventory-only")
+                    self.assertEqual(model["providerID"], expected)
+                    self.assertEqual(model["endpoint"]["editable"], expected == "custom:mixed")
+                    rejected = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "inventory-only", "mode": "responses"})
+                    self.assertEqual(rejected["ok"], expected == "custom:mixed")
         self.assertEqual(self.backend.writes, 0)
 
     def test_session_workspace_is_derived_when_secondary_chat_omits_it(self):
