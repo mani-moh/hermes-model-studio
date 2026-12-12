@@ -431,6 +431,14 @@ test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10
   assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-close\s*\{[^}]*display:\s*inline-flex;/);
   // Virtual-list row height must stay in sync with ModelsTab ROW_HEIGHT (46)
   assert.match(css, /\.ms-row\s*\{[^}]*height:\s*46px;/);
+  // Phone header: title truncates (never paints over tab centres), tablist owns its row
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-header-left\s*\{[^}]*flex:\s*1 1 100%;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tab-count\s*\{[^}]*font-size:\s*10px;/);
+  // Overlay rail must not cover the toolbar/search row (container + phone blocks)
+  assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*66px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*92px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-toolbar\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*7;/);
 });
 
 test("ModelsTab inputs carry mobile input modes (F6, F14)", () => {

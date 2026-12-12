@@ -1122,6 +1122,8 @@ dialog.ms-studio-dialog summary:hover {
     position: absolute;
     inset-block: 0;
     inset-inline-start: 0;
+    /* Rail starts below the toolbar so search + its toggle stay visible/clickable; phone media below raises this for the wrapped toolbar */
+    inset-block-start: 66px;
     z-index: 6;
     box-shadow: 12px 0 32px rgba(0, 0, 0, 0.42);
   }
@@ -1197,8 +1199,47 @@ dialog.ms-studio-dialog summary:hover {
     display: none;
   }
 
+  /* Phone header: title/actions row, then a full-width tablist row — nothing overlaps tab rects */
+  .ms-header-left {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .ms-title {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ms-header-right {
+    flex: 0 0 auto;
+  }
+
+  .ms-tablist {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+  }
+
   .ms-tab {
-    padding: 10px 10px;
+    padding: 10px 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .ms-tab-count {
+    padding: 0 4px;
+    font-size: 10px;
+  }
+
+  .ms-toolbar {
+    position: relative;
+    z-index: 7;
+  }
+
+  .ms-filter-rail {
+    inset-block-start: 92px;
   }
 
   .ms-table,
