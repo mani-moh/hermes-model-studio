@@ -37,6 +37,9 @@
     const previousSearch = search.value;
     const firstName = dialog.querySelector(".ms-model-slug").textContent;
     try {
+      search.value = "__model_studio_search_no_match__";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      await wait(() => dialog.querySelector("table[aria-rowcount]")?.getAttribute("aria-rowcount") === "0", "empty search results");
       search.value = firstName;
       search.dispatchEvent(new Event("input", { bubbles: true }));
       const row = await wait(() => {

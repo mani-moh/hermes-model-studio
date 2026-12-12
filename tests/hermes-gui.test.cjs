@@ -57,30 +57,30 @@ test('Hermes search accepts the displayed provider/model identifier', async t =>
   assert.equal(elements(dialog).filter(node => hasClass(node, 'ms-row')).length, 0);
 });
 
-test('installed acceptance clicks the matching row and rejects a covered search result', async t => {
+test('installed acceptance requires working search and clicks only a visible matching row', async t => {
   const fs = require('node:fs');
   const vm = require('node:vm');
   const source = fs.readFileSync(require.resolve('../scripts/check-hermes-installed.js'), 'utf8');
-  async function run(covered) {
-    let inspected = '', closed = false;
+  async function run(covered, inertSearch = false) {
+    let inspected = '', closed = false, visibleRows = 1;
     const row = {
       textContent: 'p/x', contains: node => node === row,
       getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20 }),
       getAttribute: () => null, click: () => { inspected = 'p/x'; },
     };
     const slug = { textContent: 'p/x', closest: () => row };
-    const search = { value: '', dispatchEvent() {} };
-    const table = { getAttribute: () => '1' };
+    const search = { value: '', dispatchEvent() { if (!inertSearch) visibleRows = !this.value || this.value === 'p/x' ? 1 : 0; } };
+    const table = { getAttribute: () => String(visibleRows) };
     const drawer = { get textContent() { return inspected; }, querySelector: () => ({ options: [0, 1, 2, 3], disabled: false }) };
     const tab = { click() {}, dispatchEvent() {}, getAttribute: () => 'true' };
     const popover = { textContent: 'CCFP', querySelectorAll: () => [], querySelector: () => ({ click() {} }) };
     const dialog = {
-      querySelectorAll: selector => selector === '.ms-model-slug' ? [slug] : [],
+      querySelectorAll: selector => selector === '.ms-model-slug' && visibleRows ? [slug] : [],
       querySelector: selector => {
         if (selector === 'table[aria-rowcount]') return table;
-        if (selector === '.ms-model-slug') return slug;
+        if (selector === '.ms-model-slug') return visibleRows ? slug : null;
         if (selector.startsWith('input[')) return search;
-        if (selector === 'tr.ms-row') return covered ? row : { click: () => { inspected = 'wrong/model'; } };
+        if (selector === 'tr.ms-row') return covered || inertSearch ? row : { click: () => { inspected = 'wrong/model'; } };
         if (selector === '.ms-drawer') return inspected && drawer;
         if (selector.startsWith('#ms-tab-')) return tab;
         if (selector.startsWith('[role=tabpanel]')) return { hidden: false, textContent: 'Panel' };
@@ -100,7 +100,7 @@ test('installed acceptance clicks the matching row and rejects a covered search 
     };
     try {
       return await vm.runInNewContext(source, { document, Event: class {}, KeyboardEvent: class {},
-        MutationObserver: class { observe() {} disconnect() {} }, setTimeout, clearTimeout });
+        MutationObserver: class { observe() {} disconnect() {} }, setTimeout: callback => setTimeout(callback, 0), clearTimeout });
     } finally {
       assert.equal(closed, true, 'Acceptance must close its dialog even on failure');
       assert.equal(search.value, '', 'Acceptance must restore the search');
@@ -111,6 +111,9 @@ test('installed acceptance clicks the matching row and rejects a covered search 
   });
   await t.test('covered matching row cannot pass acceptance', async () => {
     await assert.rejects(run(true), /hidden or covered/);
+  });
+  await t.test('inert input events cannot pass search acceptance', async () => {
+    await assert.rejects(run(false, true), /Hermes UI did not settle: empty search results/);
   });
 });
 
