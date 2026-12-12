@@ -2,7 +2,7 @@
   "name": "local-model-info",
   "version": "1.1.0",
   "private": true,
-  "description": "Unified OpenCode Model Studio: dynamic OpenAI-compatible provider manager, OpenRouter-style model explorer & AA explorer, and Dubias model verification tester.",
+  "description": "Model Studio for Hermes: model catalog, provider management, endpoint controls and manual model verification. OpenCode is unsupported legacy mode.",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -16,7 +16,8 @@
     "build:rpc": "esbuild src/shared/rpc.ts --bundle --format=esm --platform=node --outfile=dist/shared/rpc.js",
     "build:gui": "vite build",
     "build:hermes": "node ../../scripts/build-hermes.mjs",
-    "build": "npm run build:server && npm run build:rpc && npm run build:gui",
+    "build": "npm run build:hermes",
+    "build:legacy": "npm run build:server && npm run build:rpc && npm run build:gui && node ../../scripts/build-legacy-embed.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

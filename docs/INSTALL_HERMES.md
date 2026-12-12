@@ -29,13 +29,12 @@ Build in the isolated checkout:
 ```powershell
 npm ci --prefix plugins/local-model-info
 npm run build --prefix plugins/local-model-info
-npm run build:hermes --prefix plugins/local-model-info
 npm run typecheck --prefix plugins/local-model-info
-node --test tests/*.test.mjs tests/*.test.cjs
+node --test tests/hermes-core.test.mjs tests/hermes-gui.test.cjs tests/hermes-gui-cancellation.test.cjs tests/hermes-release.test.mjs
 python -m unittest discover -s tests -p 'test_hermes_*.py'
 ```
 
-The native output lives in `plugins/hermes-model-studio`: Python sources, `dist/core.mjs`, `dist/contract.json`, and `desktop/plugin.js`. The frontend uses the existing Studio components in a native Hermes contribution container. The Webapp and the OpenCode Hermes tab receive that same native plugin frontend.
+The native output lives in `plugins/hermes-model-studio`: Python sources, `dist/core.mjs`, `dist/contract.json`, and `desktop/plugin.js`. The frontend uses shared Studio components in native Hermes contributions. The default build and native package do not build or include the unsupported OpenCode embed.
 
 Use matching frontend/backend builds for the development version: manual checks now capture their route through the native `verificationBegin` call and send a binding on each probe. An older backend cannot validate that binding; the frontend fails before generation instead of saving evidence against an untracked route.
 
@@ -45,7 +44,7 @@ Package a committed, reviewed checkout with `node scripts/package-release.mjs <o
 
 Before live replacement, preserve the complete existing plugin directory and its profile-specific `plugin-data/model-studio` data, Hermes configuration and credentials. Install the extracted `model-studio` directory into that agent's Hermes `plugins` directory; keep the folder name `model-studio`, which is the native plugin's id. The frontend and backend must have matching versions. Check Node availability in the gateway's environment, not only an interactive shell.
 
-Development acceptance must include `hermes plugins doctor <plugin-path> --ci` and `hermes plugins validate <plugin-path>`, followed by real Desktop, Webapp and embedded-tab checks. Doctor checks registration; the validator also checks supported API boundaries. Do not bypass a failed admission check or mark a disconnected UI as verified. Avoid invoking CLI bootstrap repeatedly while `hermes update` is still running.
+Development acceptance must include `hermes plugins doctor <plugin-path> --ci` and `hermes plugins validate <plugin-path>`, followed by real Desktop and Webapp checks. Doctor checks registration; the validator also checks supported API boundaries. Do not bypass a failed admission check or mark a disconnected UI as verified. Avoid invoking CLI bootstrap repeatedly while `hermes update` is still running.
 
 Provider migration sends private credentials only over the existing authenticated SSH connection. Review a dry-run first. The existing ten-minute provider-sync task points at the earlier workspace and must be handed off deliberately; two configuration writers must not compete. Source-host verification results retain their OpenCode attribution and do not certify a Hermes request route. Verification is manual only; legacy automatic-check settings are ignored.
 

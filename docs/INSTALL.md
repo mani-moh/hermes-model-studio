@@ -1,4 +1,6 @@
-# Install and update Model Studio
+# Unsupported legacy OpenCode installation
+
+This guide describes retained OpenCode mode and published v1.0.0. Use [Hermes installation](INSTALL_HERMES.md) for current setup. Legacy development builds require `npm run build:legacy` rather than the default native build.
 
 The first numbered release is **v1.0.0**. Later compatible fixes use 1.0.1, 1.0.2 and so on; features use the next minor version. A release tag identifies its source, and the downloadable archive contains `release.json` with that revision and file hashes.
 

@@ -52,7 +52,7 @@ test('native release includes executable host and UI artifacts, hashes, notices 
   assert.match(entries, /model-studio\/generate_worker\.py/);
   assert.match(entries, /model-studio\/skills\/opencode-local\/SKILL\.md/);
   assert.match(entries, /model-studio\/integrations\/hermes\/sync-opencode-providers-to-hermes\.py/);
-  assert.match(entries, /model-studio\/integrations\/hermes\/hermes-tab\/gui-experimental\.cjs/);
+  assert.doesNotMatch(entries, /hermes-tab|gui-experimental\.cjs/);
   assert.doesNotMatch(entries, /\.env|state\.json|__pycache__|node_modules|private\.report/);
   const unpacked = path.join(f.root, 'unpacked');
   fs.mkdirSync(unpacked);
@@ -63,6 +63,12 @@ test('native release includes executable host and UI artifacts, hashes, notices 
   for (const [name, expected] of Object.entries(manifest.files)) assert.equal(createHash('sha256').update(fs.readFileSync(path.join(extracted, name))).digest('hex'), expected);
   assert.equal(JSON.parse(execFileSync(process.execPath, ['dist/core.mjs'], { cwd: extracted, encoding: 'utf8' })).ok, true);
   assert.throws(() => release.packageHermesRelease(f.root, f.output, 'b'.repeat(40)), /already exists/);
+});
+
+test('native packaging works without an installed or built legacy embed', t => {
+  const f = fixture(t);
+  fs.rmSync(path.join(f.root, 'plugins/hermes-tab'), { recursive: true });
+  assert.ok(fs.existsSync(release.packageHermesRelease(f.root, f.output, 'b'.repeat(40))));
 });
 
 test('native packaging refuses missing artifacts and mismatched versions before writing output', t => {

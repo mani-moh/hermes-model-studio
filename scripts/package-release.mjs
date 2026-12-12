@@ -60,9 +60,8 @@ export function packageHermesRelease(root, outputDirectory, revision) {
     .filter(file => required.includes(file) || /^(studio|dashboard)\/(?!.*__pycache__\/)[A-Za-z0-9_/-]+\.py$/.test(file));
   const nativeDocs = ["THIRD_PARTY_NOTICES.md", "LICENSES", "docs/INSTALL_HERMES.md", "docs/HERMES_PORT.md", "docs/HERMES_VERIFICATION.md"];
   const integrations = ["README.md", "sync-opencode-providers-to-hermes.py", "import-studio.py", "sync-providers-auto.ps1", "sync-providers-hidden.vbs", "skills/opencode-local/SKILL.md"];
-  const embed = ["package.json", "gui-experimental.cjs", "README.md"];
   for (const file of [...files.map(file => path.join(plugin, file)), ...nativeDocs.map(file => path.join(root, file)),
-    ...integrations.map(file => path.join(root, "integrations/hermes", file)), ...embed.map(file => path.join(root, "plugins/hermes-tab", file))]) {
+    ...integrations.map(file => path.join(root, "integrations/hermes", file))]) {
     if (fs.lstatSync(file).isSymbolicLink()) throw new Error("Release inputs must not be symbolic links.");
   }
   const archive = path.join(outputDirectory, `hermes-model-studio-v${version}.tar.gz`);
@@ -77,7 +76,7 @@ export function packageHermesRelease(root, outputDirectory, revision) {
         fs.cpSync(path.join(source, file), path.join(destination, file), { recursive: true });
       }
     }
-    for (const [source, target, names] of [["integrations/hermes", "integrations/hermes", integrations], ["plugins/hermes-tab", "integrations/hermes/hermes-tab", embed]]) {
+    for (const [source, target, names] of [["integrations/hermes", "integrations/hermes", integrations]]) {
       for (const file of names) {
         const destinationFile = path.join(destination, target, file);
         fs.mkdirSync(path.dirname(destinationFile), { recursive: true });
@@ -103,6 +102,6 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   }
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   const output = path.resolve(process.argv[2] ?? path.join(root, "dist/releases"));
-  console.log(packageRelease(root, output, revision));
-  console.log(packageHermesRelease(root, output, revision));
+  if (process.argv.includes("--legacy")) console.log(packageRelease(root, output, revision));
+  else console.log(packageHermesRelease(root, output, revision));
 }
