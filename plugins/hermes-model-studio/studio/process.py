@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -138,11 +139,124 @@ def node_executable(ctx=None):
     raise StudioError("node_required", "Model Studio requires Node.js 20 or newer. Set HERMES_MODEL_STUDIO_NODE or the plugin node setting to its executable.")
 
 
+class PersistentNodeCore:
+    """Long-lived NDJSON worker; serialized under one lock, respawned lazily after death."""
+
+    def __init__(self, node, entry, *, max_output=MAX_STATE_BYTES):
+        self.argv = [node, str(entry), "--worker"]
+        self.max_output = max_output
+        self._lock = threading.Lock()
+        self._process = None
+        self._queue = None
+        self._reader = None
+
+    def _spawn(self):
+        options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        try:
+            process = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=process_env(), **options)
+        except OSError:
+            raise StudioError("runtime_unavailable", "Model Studio could not start its local runtime. Check the configured executable.") from None
+        lines = queue.Queue()
+
+        def read():
+            try:
+                while True:
+                    line = process.stdout.readline()
+                    if not line:
+                        break
+                    lines.put(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                lines.put(None)
+
+        reader = threading.Thread(target=read, daemon=True)
+        self._process, self._queue, self._reader = process, lines, reader
+        reader.start()
+
+    def _stop(self):
+        process, self._process, self._queue, self._reader = self._process, None, None, None
+        if process is None:
+            return
+        _stop(process)
+        try:
+            process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+        except (OSError, ValueError):
+            pass
+        for stream in (process.stdin, process.stdout):
+            try:
+                if stream is not None and not stream.closed:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def close(self):
+        with self._lock:
+            self._stop()
+
+    def run(self, job, *, timeout=60, cancel=None):
+        with self._lock:
+            return self._run(job, timeout=timeout, cancel=cancel)
+
+    def _run(self, job, *, timeout=60, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise StudioError("cancelled", "Model Studio operation cancelled.")
+        payload = json_bytes(job) + b"\n"
+        if self._process is None or self._process.poll() is not None:
+            self._stop()
+            self._spawn()
+        process, lines = self._process, self._queue
+        try:
+            try:
+                process.stdin.write(payload)
+                process.stdin.flush()
+            except (OSError, ValueError):
+                raise StudioError("invalid_output", "Model Studio runtime returned an invalid response.") from None
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StudioError("timeout", "Model Studio operation timed out.")
+                try:
+                    line = lines.get(timeout=min(0.05, remaining))
+                except queue.Empty:
+                    if cancel is not None and cancel.is_set():
+                        raise StudioError("cancelled", "Model Studio operation cancelled.")
+                    continue
+                break
+            if cancel is not None and cancel.is_set():
+                raise StudioError("cancelled", "Model Studio operation cancelled.")
+            if line is None:
+                raise StudioError("invalid_output", "Model Studio runtime returned an invalid response.")
+            if len(line) > self.max_output and line.rstrip(b"\r\n") != line[: self.max_output]:
+                raise StudioError("invalid_output", "Model Studio runtime exceeded the output limit.")
+            try:
+                value = parse_json(line)
+            except (ValueError, UnicodeError, RecursionError):
+                raise StudioError("invalid_output", "Model Studio runtime returned an invalid response.") from None
+            if not isinstance(value, dict):
+                raise StudioError("invalid_output", "Model Studio runtime returned an invalid response.")
+            return value
+        except StudioError:
+            if self._process is process:
+                self._stop()
+            raise
+        except Exception:
+            if self._process is process:
+                self._stop()
+            raise StudioError("invalid_output", "Model Studio runtime returned an invalid response.") from None
+
+
 class NodeCore:
     def __init__(self, ctx=None, *, executable=None, directory=None):
         self.ctx = ctx
         self.executable = executable
         self.directory = Path(directory) if directory else Path(__file__).resolve().parents[1] / "dist"
+        self._worker = None
+        self._worker_lock = threading.Lock()
 
     def contract(self):
         path = self.directory / "contract.json"
@@ -174,7 +288,15 @@ class NodeCore:
         entry = self.directory / "core.mjs"
         if not entry.is_file():
             raise StudioError("runtime_unavailable", "Model Studio core is missing. Reinstall the complete plugin package.")
-        output = run_json_process([node, str(entry)], job, timeout=105 if job["method"] in ("discover", "providerTest") else 60, cancel=cancel)
+        # shortcut: stdio text pipes are line-buffered; kill-on-error keeps pairing sane.
+        timeout = 105 if job["method"] in ("discover", "providerTest") else 60
+        if os.environ.get("HERMES_MODEL_STUDIO_WORKER", "1") == "0":
+            output = run_json_process([node, str(entry)], job, timeout=timeout, cancel=cancel)
+        else:
+            with self._worker_lock:
+                if self._worker is None:
+                    self._worker = PersistentNodeCore(node, entry)
+            output = self._worker.run(job, timeout=timeout, cancel=cancel)
         if "error" in output:
             code = output["error"].get("code") if isinstance(output["error"], dict) else None
             raise StudioError("invalid" if code == "invalid_input" else "operation_failed", "Model Studio could not complete the request.")
