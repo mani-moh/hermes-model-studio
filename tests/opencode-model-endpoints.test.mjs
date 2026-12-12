@@ -79,6 +79,60 @@ test('normal discovery carries endpoint evidence without adding any probe reques
   assert.equal(requests.length, 2, 'only existing model discovery and metadata catalog requests');
 });
 
+test('free-route discovery inherits only missing limits and respects route restrictions', async (t) => {
+  const previousFetch = globalThis.fetch;
+  const previousCache = process.env.XDG_CACHE_HOME;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-free-route-discovery-'));
+  process.env.XDG_CACHE_HOME = tmp;
+  discovery.clearModelsDevCache();
+  t.after(() => {
+    discovery.clearModelsDevCache();
+    globalThis.fetch = previousFetch;
+    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = previousCache;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  for (const scenario of [
+    { name: 'missing exact route', id: 'gpt-6.3-astra:free', want: { context: 1050000, input: 922000, output: 128000 } },
+    { name: 'namespaced route', id: 'vendor/gpt-6.3-astra:free', want: { context: 1050000, input: 922000, output: 128000 } },
+    { name: 'exact route wins', id: 'gpt-6.3-astra:free', exact: { context: 64000, input: 56000, output: 8000 }, want: { context: 64000, input: 56000, output: 8000 } },
+    { name: 'remote limits win', id: 'gpt-6.3-astra:free', remote: { context_length: 32000, max_output_tokens: 4000 }, exact: { context: 64000, input: 28000, output: 8000 }, want: { context: 32000, input: 28000, output: 4000 } },
+    { name: 'remote context bounds inherited limits', id: 'gpt-6.3-astra:free', remote: { context_window: 64000 }, want: { context: 64000, output: 64000 } },
+    { name: 'exact context bounds inherited limits', id: 'gpt-6.3-astra:free', exact: { context: 64000, output: 8000 }, want: { context: 64000, input: 56000, output: 8000 } },
+    { name: 'remote output bounds inherited input', id: 'gpt-6.3-astra:free', remote: { max_completion_tokens: 200000 }, want: { context: 1050000, input: 850000, output: 200000 } },
+    { name: 'unknown suffix keeps defaults', id: 'gpt-6.3-astra:preview', want: { context: 128000, output: 4096 } },
+    { name: 'nonterminal free keeps defaults', id: 'gpt-6.3-astra:free:preview', want: { context: 128000, output: 4096 } },
+  ]) await t.test(scenario.name, async () => {
+    discovery.clearModelsDevCache();
+    const item = { id: scenario.id, name: 'Route name', api_type: 'responses', pricing: { prompt: '0', completion: '0' }, ...scenario.remote };
+    const requests = [];
+    globalThis.fetch = async (url) => {
+      requests.push(String(url));
+      if (String(url) === 'https://fixture.invalid/v1/models') return Response.json({ data: [item] });
+      assert.equal(String(url), 'https://models.dev/api.json');
+      return Response.json({ fixture: { models: {
+        base: { id: 'gpt-6.3-astra', name: 'Paid base', family: 'paid-family', tool_call: true,
+          modalities: { input: ['text', 'image'], output: ['text'] }, status: 'deprecated', release_date: '2026-01-01',
+          cost: { input: 5, output: 20 }, limit: { context: 1050000, input: 922000, output: 128000 } },
+        ...(scenario.exact ? { route: { id: scenario.id, name: 'Exact route', cost: { input: 0, output: 0 }, limit: scenario.exact } } : {}),
+      } } });
+    };
+    const result = await discovery.discoverAndEnrich('https://fixture.invalid/v1', { displayStyle: 'name' });
+    const model = result.nativeModels[0];
+    assert.deepEqual(model.limit, scenario.want);
+    assert.equal(model.id, scenario.id);
+    assert.equal(model.endpoint, 'responses');
+    assert.equal(model.name, 'Route name');
+    assert.equal(model.family, undefined);
+    assert.deepEqual(model.capabilities, { tools: false, input: ['text'], output: ['text'] });
+    assert.deepEqual(model.cost, scenario.exact ? [{ input: 0, output: 0, cache: { read: 0, write: 0 } }] : []);
+    assert.equal(model.status, 'active');
+    assert.equal(model.released, 0);
+    assert.deepEqual(result.rawById.get(scenario.id), item);
+    assert.deepEqual(requests, ['https://fixture.invalid/v1/models', 'https://models.dev/api.json']);
+  });
+});
+
 function hostHarness(options = {}) {
   const provider = { id: 'example', package: CHAT, settings: { baseURL: 'https://example.invalid/v1', apiKey: 'local-secret' } };
   const source = [
