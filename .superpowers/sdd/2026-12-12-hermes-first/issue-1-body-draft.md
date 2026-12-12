@@ -1,0 +1,11 @@
+# Hermes-first acceptance and routing blockers
+
+Model Studio v1.1.0 targets Hermes Desktop and Webapp. It remains experimental and unpublished, with PR #2 draft. Published v1.0.0/history remain immutable; OpenCode is unsupported legacy mode.
+
+Source fixes cover native default packaging, theme surfaces, displayed-identifier search, viewport controls and exact inventory identity with pricing/capability preservation. The consolidated final-review wave additionally fixes HTTP verification binding admission, raw native global/project environment-reference Save/Refresh, and independent terminal-free maxima. Explicit remote/exact route authority, stale conflicts, origin review and urgent 1,050,000 / 922,000 / 128,000 remain intact. The subtraction/synthetic-zero policy is superseded; base metadata remains an estimate.
+
+Fresh local evidence on the final-fix wave based on `fe68673`: native build/typecheck passed, exact native/shared Node suite 126 passed, backend 66 passed plus four pinned-host skips, migration fixtures 20 passed. All three regressions reproduced before production edits. See `.superpowers/sdd/2026-12-12-hermes-first/final-fix-report.md` for exact commands, files and commits.
+
+Older-build native Desktop acceptance is partial: launch/connect, Studio opening, target search and inspector navigation succeeded. Endpoint enabled/editable state, actual light theme and latest-source acceptance remain open. Hosted Webapp entry did not open Studio in independent acceptance; CSP was not bypassed. Strict proxy SSH preflight succeeded for read-only inventory, superseding direct refusal as a connectivity blocker. Latest-source equality, loaded bytes, runtime routes and remote cleanup remain unverified. Local diagnostic cleanup preserved recovery material.
+
+Official no-core-overrides admission remains a release blocker; upstream review did not establish a supported named-custom/auxiliary/fail-closed routing boundary. Doctor success does not override that failure. OAuth, live migration and scheduled-writer handoff remain unaccepted. The historical local context hotfix retained experimental identities/non-limit fields and the selected-model fingerprint; it establishes no actual free-route capacity. Current source has not been installed by this fix wave. Full revision-scoped and historical evidence remains in `docs/HERMES_VERIFICATION.md`.
