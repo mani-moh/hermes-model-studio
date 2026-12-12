@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { RawRemoteModel } from "./metadata.js";
+import { redactModelRecord, type RawRemoteModel } from "./metadata.js";
 import { detectEndpoint, type EndpointProtocol } from "../shared/endpoints.js";
 export { detectEndpoint } from "../shared/endpoints.js";
 import { CancelledError, SafeError, containsSecret } from "./secure.js";
@@ -416,7 +416,9 @@ export async function discoverAndEnrich(
   const table = await getLookup(options.signal);
   if (options.signal?.aborted) throw new CancelledError();
 
-  const secrets = [options.apiKey, ...(options.secrets ?? [])].filter((value): value is string => Boolean(value));
+  const secrets = [options.apiKey, ...(options.secrets ?? [])].filter(
+    (value): value is string => typeof value === "string" && value.length >= 4,
+  );
   const nativeModels: NativeModelSpec[] = [];
   const rawById = new Map<string, RawRemoteModel>();
   const seen = new Set<string>();
@@ -428,8 +430,11 @@ export async function discoverAndEnrich(
     if (secrets.length > 0 && (containsSecret(item.id, secrets) || containsSecret(id, secrets))) continue;
     seen.add(id);
 
-    rawById.set(id, item);
-    if (item.id !== id) rawById.set(item.id, item);
+    // rawById is persisted as-is downstream, so bound each record at intake by
+    // redacting secrets and truncating long fields; records stay objects with ids.
+    const stored = redactModelRecord(item, secrets);
+    rawById.set(id, stored);
+    if (item.id !== id) rawById.set(item.id, stored);
 
     const meta = table.get(normalizeModelId(id));
     const baseLimits = id.endsWith(":free") ? table.get(normalizeModelId(id.slice(0, -5)))?.limit : undefined;

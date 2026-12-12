@@ -108,6 +108,36 @@ test('discovery preserves custom auth headers without disclosing them to the pub
   assert.equal(JSON.stringify(result).includes('private-header-value'), false);
 });
 
+test('large discovery round-trips every native model as an object and keeps secret fields redacted', async (t) => {
+  const oldFetch = globalThis.fetch;
+  const secret = 'fixture-discovery-secret-abcdef';
+  const models = Array.from({ length: 316 }, (_, i) => ({
+    id: `model-${i}`,
+    api_type: 'responses',
+    api_key: secret,
+    description: `provider-secret=${secret} ${'x'.repeat(9000)}`,
+    supported_parameters: ['tools', 'temperature'],
+    pricing: { prompt: '0.000002', completion: '0.000004' },
+  }));
+  globalThis.fetch = async (url) => {
+    if (String(url) === 'https://fixture.invalid/v1/models') return Response.json({ data: models });
+    assert.equal(String(url), 'https://models.dev/api.json');
+    return Response.json({});
+  };
+  t.after(() => { globalThis.fetch = oldFetch; });
+  const { result } = await run({ method: 'discover', input: { baseURL: 'https://fixture.invalid/v1' }, secrets: [secret] });
+  assert.equal(result.nativeModels.length, 316);
+  assert.ok(result.nativeModels.every(model => model && typeof model === 'object' && !Array.isArray(model) && typeof model.id === 'string' && model.id.length > 0));
+  assert.equal(new Set(result.nativeModels.map(model => model.id)).size, 316);
+  assert.equal(result.rawById['model-0'].api_type, 'responses');
+  assert.equal(result.rawById['model-315'].api_type, 'responses');
+  assert.equal(Object.keys(result.rawById).length, 316);
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  assert.equal('api_key' in result.rawById['model-0'], false);
+  assert.ok(result.rawById['model-0'].description.length <= 4096);
+  assert.equal(JSON.stringify(result).includes('[Additional metadata omitted]'), false);
+});
+
 test('standalone core runs without installed dependencies and never echoes malformed private input', () => {
   const helper = fileURLToPath(new URL('../plugins/hermes-model-studio/dist/core.mjs', import.meta.url));
   const output = JSON.parse(execFileSync(process.execPath, [helper], { input: JSON.stringify({ method: 'settingsGet', input: {} }), encoding: 'utf8' }));

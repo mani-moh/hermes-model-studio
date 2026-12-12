@@ -5,40 +5,106 @@ const sensitive =
   /api(?:key|token)|authorization|credential|secret|password|cookie|access(?:key|token)|refresh(?:key|token)|privatekey|headers|settings|^auth(?:entication|token|key)?$|^bearer$|^token$/i;
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 
+function redactText(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    out = out.split(secret).join("[redacted]");
+    out = out.split(encodeURIComponent(secret)).join("[redacted]");
+  }
+  return out.replace(/\b(?:sk-|Bearer\s+)[A-Za-z0-9_.-]{8,}/gi, "[redacted]");
+}
+
+function isSensitiveKey(key: string, item: unknown, secrets: readonly string[]): boolean {
+  return (
+    (sensitive.test(key.replace(/[^a-z0-9]/gi, "")) && !(key.toLowerCase() === "token" && typeof item === "number")) ||
+    secrets.some((secret) => secret && key.includes(secret))
+  );
+}
+
+// Discovery model records (nativeModels entries, rawById values) cross into persisted
+// state, where every entry must stay an object with a string id. The display budget in
+// sanitize() below would replace overflow records with sentinel strings and discard the
+// whole refresh, so record collections get field-level redaction with per-field caps
+// instead: secret-bearing keys are dropped, secret values are redacted, and long
+// strings are truncated — records themselves are never replaced. Plain display blobs
+// keep the budget sentinels.
+const RECORD_STRING_LIMIT = 4096;
+const RECORD_DEPTH_LIMIT = 6;
+const RECORD_ITEMS_LIMIT = 100;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isModelRecord(value: unknown): boolean {
+  return isPlainRecord(value) && typeof value.id === "string";
+}
+
+function isModelRecordArray(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isModelRecord);
+}
+
+function isModelRecordMap(value: unknown): value is Record<string, Record<string, unknown>> {
+  if (!isPlainRecord(value)) return false;
+  const entries = Object.entries(value);
+  return entries.length > 0 && entries.every(([, item]) => isModelRecord(item));
+}
+
+function redactRecordValue(value: unknown, secrets: readonly string[], depth: number): unknown {
+  if (typeof value === "string") return redactText(value, secrets).slice(0, RECORD_STRING_LIMIT);
+  if (Array.isArray(value)) {
+    if (depth > RECORD_DEPTH_LIMIT) return [];
+    return value.slice(0, RECORD_ITEMS_LIMIT).map((item) => redactRecordValue(item, secrets, depth + 1));
+  }
+  if (isPlainRecord(value)) {
+    if (depth > RECORD_DEPTH_LIMIT) {
+      const id = value.id;
+      return typeof id === "string" ? { id: redactText(id, secrets).slice(0, RECORD_STRING_LIMIT) } : {};
+    }
+    return Object.fromEntries(
+      Object.entries(value)
+        .slice(0, RECORD_ITEMS_LIMIT)
+        .filter(([key, item]) => !isSensitiveKey(key, item, secrets))
+        .map(([key, item]) => [redactText(key, secrets), redactRecordValue(item, secrets, depth + 1)]),
+    );
+  }
+  return typeof value === "number" && !Number.isFinite(value) ? null : value;
+}
+
+export function redactModelRecord<T>(value: T, secrets: readonly string[] = []): T {
+  return redactRecordValue(value, secrets, 0) as T;
+}
+
 export function sanitize<T>(
   value: T,
   secrets: readonly string[] = [],
   depth = 0,
   budget = { chars: 48000, nodes: 2000 },
 ): T {
+  if (isModelRecordArray(value)) {
+    return value.map((item) => redactRecordValue(item, secrets, 0)) as T;
+  }
+  if (isModelRecordMap(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [redactText(key, secrets), redactRecordValue(item, secrets, 0)]),
+    ) as T;
+  }
   if (--budget.nodes < 0 || budget.chars <= 0) return "[Additional metadata omitted]" as T;
   if (depth > 6) return "[Additional nesting omitted]" as T;
   if (typeof value === "string") {
-    let text: string = value;
-    for (const secret of secrets) {
-      if (!secret) continue;
-      text = text.split(secret).join("[redacted]");
-      text = text.split(encodeURIComponent(secret)).join("[redacted]");
-    }
-    text = text.replace(/\b(?:sk-|Bearer\s+)[A-Za-z0-9_.-]{8,}/gi, "[redacted]").slice(0, Math.min(12000, budget.chars));
+    const text = redactText(value, secrets).slice(0, Math.min(12000, budget.chars));
     budget.chars -= text.length;
     return text as T;
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 100).map((item) => {
-      if (budget.nodes < 0 || budget.chars <= 0) return item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : sanitize(item, secrets, depth + 1, budget);
-      return sanitize(item, secrets, depth + 1, budget);
-    }) as T;
+    return value.slice(0, 100).map((item) => sanitize(item, secrets, depth + 1, budget)) as T;
   }
   if (value && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
         .slice(0, 100)
-        .filter(
-          ([key, item]) =>
-            (!sensitive.test(key.replace(/[^a-z0-9]/gi, "")) || (key.toLowerCase() === "token" && typeof item === "number")) &&
-            !secrets.some((secret) => secret && key.includes(secret)),
-        )
+        .filter(([key, item]) => !isSensitiveKey(key, item, secrets))
         .map(([key, item]) => [sanitize(key, secrets, depth + 1, budget), sanitize(item, secrets, depth + 1, budget)]),
     ) as T;
   }
