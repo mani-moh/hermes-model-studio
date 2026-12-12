@@ -432,6 +432,7 @@ export async function discoverAndEnrich(
     if (item.id !== id) rawById.set(item.id, item);
 
     const meta = table.get(normalizeModelId(id));
+    const baseLimits = id.endsWith(":free") ? table.get(normalizeModelId(id.slice(0, -5)))?.limit : undefined;
     const caps = remoteCapabilities(item);
     const remoteName =
       typeof item.name === "string" && item.name !== item.id && !containsSecret(item.name, secrets)
@@ -441,12 +442,15 @@ export async function discoverAndEnrich(
     const context =
       positiveInt(item.context_window ?? item.max_model_len ?? item.context_length) ??
       positiveInt(meta?.limit?.context) ??
+      positiveInt(baseLimits?.context) ??
       DEFAULT_CONTEXT;
-    const limitInput = positiveInt(meta?.limit?.input);
+    const exactInput = positiveInt(meta?.limit?.input);
     const output =
       positiveInt(item.top_provider?.max_completion_tokens ?? item.max_completion_tokens ?? item.max_output_tokens) ??
       positiveInt(meta?.limit?.output) ??
+      positiveInt(Math.min(positiveInt(baseLimits?.output) ?? 0, Math.max(1, context - (exactInput ?? 0)))) ??
       DEFAULT_OUTPUT;
+    const limitInput = exactInput ?? positiveInt(Math.min(positiveInt(baseLimits?.input) ?? 0, context - output));
 
     const cost: Array<{ input: number; output: number; cache: { read: number; write: number } }> = [];
     if (meta?.cost) {

@@ -99,6 +99,7 @@ test('free-route discovery inherits only missing limits and respects route restr
     { name: 'remote limits win', id: 'gpt-6.3-astra:free', remote: { context_length: 32000, max_output_tokens: 4000 }, exact: { context: 64000, input: 28000, output: 8000 }, want: { context: 32000, input: 28000, output: 4000 } },
     { name: 'remote context bounds inherited limits', id: 'gpt-6.3-astra:free', remote: { context_window: 64000 }, want: { context: 64000, output: 64000 } },
     { name: 'exact context bounds inherited limits', id: 'gpt-6.3-astra:free', exact: { context: 64000, output: 8000 }, want: { context: 64000, input: 56000, output: 8000 } },
+    { name: 'exact input bounds inherited output', id: 'gpt-6.3-astra:free', exact: { context: 64000, input: 60000 }, want: { context: 64000, input: 60000, output: 4000 } },
     { name: 'remote output bounds inherited input', id: 'gpt-6.3-astra:free', remote: { max_completion_tokens: 200000 }, want: { context: 1050000, input: 850000, output: 200000 } },
     { name: 'unknown suffix keeps defaults', id: 'gpt-6.3-astra:preview', want: { context: 128000, output: 4096 } },
     { name: 'nonterminal free keeps defaults', id: 'gpt-6.3-astra:free:preview', want: { context: 128000, output: 4096 } },
