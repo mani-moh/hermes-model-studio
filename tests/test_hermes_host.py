@@ -1,7 +1,11 @@
 import copy
+import os
+import re
 import sys
 import tempfile
 import unittest
+import types
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "hermes-model-studio"))
@@ -148,6 +152,47 @@ class HermesHostTests(unittest.TestCase):
             self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "two"}]}, expected=source)
         self.assertEqual(caught.exception.code, "conflict")
         self.assertNotIn("two", self.backend.doc["providers"]["mixed"]["models"])
+
+    def test_native_save_and_refresh_preserve_raw_references_and_reject_real_conflicts(self):
+        from studio.errors import StudioError
+        from studio.host import WORKSPACES
+        def expand(value):
+            if isinstance(value, dict):
+                return {key: expand(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [expand(item) for item in value]
+            if isinstance(value, str):
+                return re.sub(r"\$\{(?:env:)?([^}]+)\}", lambda match: os.environ.get(match[1], match[0]), value)
+            return value
+        config = types.ModuleType("hermes_cli.config")
+        config._expand_env_vars = expand
+        raw = {"api": "${env:STUDIO_TEST_URL}", "api_key": "${STUDIO_TEST_KEY}", "extra_headers": {"X-Test": "${env:STUDIO_TEST_HEADER}"}, "unknown": "${STUDIO_TEST_KEY}", "models": {"one": {}}}
+        self.host._backend = None
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.config": config}), patch.dict(os.environ, {"STUDIO_TEST_URL": "https://example.test/v1", "STUDIO_TEST_KEY": "synthetic-key", "STUDIO_TEST_HEADER": "synthetic-header"}), patch.object(self.host, "backend", return_value=self.backend), patch.object(self.host, "_write", side_effect=lambda updates: self.backend.write_changes(self.home, types.SimpleNamespace(set=updates, unset=()))):
+            for scope in ("global", "project"):
+                with self.subTest(scope=scope):
+                    self.backend.doc["providers"]["mixed"] = copy.deepcopy(raw)
+                    workspace = str(self.workspace) if scope == "project" else None
+                    if workspace:
+                        self.host.store().transaction(lambda state: state.update({WORKSPACES: {workspace: {"providers": {"mixed": copy.deepcopy(raw)}}}}))
+                    kwargs = {"session_id": "owned", "workspace": workspace}
+                    source = self.host.providers(**kwargs)["custom:mixed"]
+                    self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "one"}]}, expected=source, **kwargs)
+                    self.assertEqual(self.host.providers(**kwargs)["custom:mixed"]["entry"], raw)
+                    self.host.save_provider({"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True, "scope": scope, "name": "Renamed"}, expected=source, **kwargs)
+                    saved = self.host.providers(**kwargs)["custom:mixed"]
+                    self.assertEqual(saved["entry"], {**raw, "name": "Renamed"})
+                    self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "two"}]}, expected=saved, **kwargs)
+                    refreshed = self.host.providers(**kwargs)["custom:mixed"]["entry"]
+                    self.assertEqual(refreshed, {**raw, "name": "Renamed", "models": {"one": {}, "two": {}}})
+                    with self.assertRaises(StudioError) as caught:
+                        self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "three"}]}, expected=saved, **kwargs)
+                    self.assertEqual(caught.exception.code, "conflict")
+                    with self.assertRaises(StudioError) as caught:
+                        self.host.save_provider({"providerID": "mixed", "baseURL": "https://other.test/v1", "overwrite": True, "scope": scope}, **kwargs)
+                    self.assertEqual(caught.exception.code, "approval_required")
+                    if workspace:
+                        self.assertEqual(self.backend.doc["providers"]["mixed"], raw)
 
     def test_discovery_keeps_dynamic_provider_refreshable(self):
         self.backend.doc["providers"]["mixed"]["models"] = {}

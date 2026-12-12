@@ -2,7 +2,7 @@
 
 ## Current source and acceptance status, 2026-12-12
 
-**v1.1.0 remains experimental and unpublished; PR #2 remains draft.** Source evidence below is scoped to `c27cb8b`. No push, publication, migration or scheduled-writer handoff is established by this documentation update. Published v1.0.0 remains immutable. Current tracking is [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2); the repository rename preserved their identity and release history. Their latest remote state was not rechecked during this stage.
+**v1.1.0 remains experimental and unpublished; PR #2 remains draft.** Latest local evidence covers the consolidated final-review fixes on base `fe68673`; exact commits and commands are in `.superpowers/sdd/2026-12-12-hermes-first/final-fix-report.md`. No push, publication, migration or scheduled-writer handoff is established by this documentation update. Published v1.0.0 remains immutable. Current tracking is [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2); the repository rename preserved their identity and release history. Their latest remote state was not rechecked during this stage.
 
 ### Local implementation and independent review
 
@@ -12,25 +12,25 @@
 
 | Latest check | Result and scope |
 | --- | --- |
-| Native/shared Node suite at `c27cb8b` | **125 passed**, zero failures/skips; includes inert search, viewport, native-build boundary, extracted-package smoke/hash and exhausted-output-budget regressions |
-| Native build, TypeScript check, acceptance-script syntax | Passed in the final Phase 3 round |
-| Python backend suite | 64 passed, 4 real-host skips after the final backend repair at `1d94606`; not repeated for the later script-only fix |
-| Migration fixtures | 20 passed at `1d94606`; no real migration |
+| Native/shared Node suite, final fix wave | **126 passed**, zero failures/skips; exact CI command, including independent maxima and retained urgent positive/precedence/isolation checks |
+| Native build and TypeScript check | Passed fresh after final fixes; acceptance-script syntax remains historical Phase 3 evidence |
+| Python backend suite, final fix wave | **66 passed, 4 real-host skips**; HTTP binding validation and native raw-reference Save/Refresh regressions included |
+| Migration fixtures, final fix wave | **20 passed**; no real migration |
 | Validation-only native package at `1d94606` | All 37 manifest hashes, standalone core, malformed worker rejection and service import passed; temporary archive removed, never installed or published |
 
-These results come from the Phase 3 and review-fix reports. They supersede earlier local test counts, without refreshing historical installed evidence. No provider inference was performed by these checks.
+Fresh results are recorded in the final-fix report; older package/browser evidence retains its original scope. No provider inference was performed. Installed-version Starlette emits an httpx deprecation warning; no dependency changes were made. Lint and coverage are not configured/measured.
 
 ### Independent installed result and cleanup
 
-The independent installed verdict is **BLOCKED / NOT ACCEPTED**. The signed-in hosted Webapp rendered with a connected agent. The Model Studio entry had visible bounds and passed center hit-testing, but a real pointer attempt did not open its dialog. CSP blocked script evaluation; no bypass was attempted. Search acceptance, endpoint editability for `custom:xingchic/gpt-6.1-sol`, and actual light-theme rendering remain unverified. Windows native Desktop was not running at that observation. A separate native Desktop follow-up report is still pending at this documentation checkpoint; it is not a pass.
+The independent installed verdict remains **BLOCKED / NOT ACCEPTED** for full acceptance. The signed-in hosted Webapp rendered with a connected agent; its visible, hit-testable Model Studio entry did not open the dialog through real pointer input. CSP blocked script evaluation; no bypass was attempted. The later `desktop-report.md` establishes **PARTIAL older-build acceptance**: native Hermes launched, connected, opened Studio through a real click, searched the target and opened its exact inspector. Endpoint enabled/editable state and hit-testing, actual light theme, and latest-source acceptance remain unverified. Its installed frontend hash was `fdafa5a831991797cf8243cf079d1a17fa66cecbebf9f118cff47f6c3ba5a881`, differing from the current local frontend.
 
-The Windows frontend matched the then-local frontend SHA-256 `fdafa5a831991797cf8243cf079d1a17fa66cecbebf9f118cff47f6c3ba5a881`. Later local rebuilds supersede that source artifact; no claim is made that latest source is installed everywhere. SSH failed before remote execution with connection refused, so current AWS artifact equality, remote route checks and remote cleanup remain unverified. Earlier successful installed dark contrast and reachable-control checks below apply only to their observed build.
+The later `ssh-preflight-report.md` records successful strict-host-verified SSH through the existing local proxy at `127.0.0.1:10810`, superseding direct port-22 refusal as a connectivity blocker. Read-only inventory found matching AWS package/materialized frontend hashes `fdafa5a831991797cf8243cf079d1a17fa66cecbebf9f118cff47f6c3ba5a881`, core `0098f33565652e8b61ae57381283ca41a523f62909f9ca1501ab5818f0e3a786`, and service `10d725e2e969147b244a21fcf726b7e4babb98c08c46b75458e070b4c41c3b3d`. Latest-source equality, loaded-process bytes, runtime route behavior and remote cleanup remain unverified. No new remote action occurred in this fix wave. Earlier installed dark contrast and reachable-control checks apply only to their observed build.
 
 Subsequent local cleanup removed 60 explicitly identified diagnostic files and the two emptied diagnostic directories. The diagnostic recovery configuration was first copied and hash-verified outside those directories. Installation/recovery/reference directories and the context-hotfix baseline were retained. Configuration diagnostic references, former task tunnel PID and local listener were absent; the installed frontend hash was unchanged by cleanup. The remote cleanup retry also failed before execution. This supersedes only the earlier local-leftovers observation, not the installed acceptance verdict.
 
 ### Scoped urgent context correction
 
-The shared discovery fix inherits only missing limits from a terminal `:free` model's base metadata, preserves explicit route/remote limits, and bounds inherited budgets, including zero remaining output. Base metadata is an **estimate**, not free-route capacity evidence. Independent scoped review passed; 18 focused endpoint tests passed. A Hermes consumer still treats zero output as absent when merging catalog metadata; that limitation is outside the positive-output urgent fix.
+The shared discovery fix inherits only missing independent limits from a terminal `:free` model's base metadata, bounds inherited input and output maxima by resolved context where needed, and preserves explicit route/remote limits. The earlier subtraction and synthetic-zero policy was superseded because input and output maxima are independent. Base metadata is an **estimate**, not free-route capacity evidence. The urgent positive case remains 1,050,000 / 922,000 / 128,000; all 19 focused endpoint tests pass, including independent 131,072 / 131,072 / 32,768 and exact context=input 64,000 cases. A Hermes consumer still treats explicit zero output as absent when merging catalog metadata; no new zero feature was added.
 
 An authorized local legacy hotfix was built from immutable v1.0.0 source plus only reviewed `discovery.ts` from `b974170`, tested in isolation and installed with an intact backup. The installed bundle SHA-256 is `c205c6cfe44f81a0b0f3f3d1b89cf715fa365735a1bcde9b8e1cd3403c8e3c01`; this local override does not change published v1.0.0 assets or restore product support for OpenCode.
 

@@ -200,7 +200,7 @@ class HermesHost:
             raise StudioError("config_error", "Studio workspace configuration is corrupt.")
         return copy.deepcopy(overlays.get(workspace, {}))
 
-    def effective_config(self, config=None, *, workspace=None):
+    def effective_config(self, config=None, *, workspace=None, expand=True):
         if config is None:
             self.config()
             if self._backend is None:
@@ -218,7 +218,7 @@ class HermesHost:
                     providers.pop(key, None)
                 else:
                     providers[key] = copy.deepcopy(entry)
-        if self._backend is None:
+        if expand and self._backend is None:
             from hermes_cli.config import _expand_env_vars
             doc = _expand_env_vars(doc)
         return doc
@@ -279,7 +279,7 @@ class HermesHost:
         key = provider_key(identity)
         with self.mutation():
             doc = self.config()
-            effective = self.effective_config(doc, workspace=workspace)
+            effective = self.effective_config(doc, workspace=workspace, expand=False)
             found = self.providers(config=effective).get(canonical_id(key))
             previous = found["entry"] if found else None
             if expected is not None and previous != expected["entry"]:
@@ -320,7 +320,11 @@ class HermesHost:
             if previous is not None and input.get("overwrite") is not True:
                 raise StudioError("duplicate", "Provider already exists. Confirm overwrite to edit it.")
             entry = previous or {}
-            if previous and origin(entry_url(previous)) != origin(url):
+            previous_url = entry_url(previous) if previous else ""
+            if previous and self._backend is None:
+                from hermes_cli.config import _expand_env_vars
+                previous_url = _expand_env_vars(previous_url)
+            if previous and origin(previous_url) != origin(url):
                 credentialed = any(previous.get(field) for field in ("api_key", "key_env", "api_key_env", "key_cmd"))
                 if has_request_headers(previous) or (credentialed and not api_key):
                     raise StudioError("approval_required", "Changing this provider origin requires explicit credential and header review in Hermes settings.")
@@ -329,7 +333,8 @@ class HermesHost:
                         entry.pop(field, None)
             address_fields = [field for field in ("base_url", "url", "api", "baseUrl") if field in entry]
             for field in address_fields or ["api"]:
-                entry[field] = url
+                if not previous or previous_url.rstrip("/") != url:
+                    entry[field] = url
             if "name" in input:
                 entry["name"] = input["name"]
             if api_key:

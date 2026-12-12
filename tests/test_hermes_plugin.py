@@ -58,6 +58,37 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(client.post("/api/plugins/model-studio/cancel", json={"request_id": "r1"}).json(), {"ok": True, "cancelled": True})
             self.assertEqual(client.post("/api/plugins/model-studio/rpc", json={"method": "preferencesGet", "input": {}, "profile": "untrusted"}).status_code, 400)
 
+    def test_http_probe_binding_reaches_service_validation_before_generation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from studio.host import HermesHost
+        from studio.service import StudioService
+        from test_hermes_host import MemoryBackend
+        spec = importlib.util.spec_from_file_location("probe_studio_api", ROOT / "dashboard" / "plugin_api.py")
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        with tempfile.TemporaryDirectory() as directory:
+            host = HermesHost(backend=MemoryBackend({"providers": {"mixed": {"api": "https://example.test/v1", "models": {"one": {}}}}}), home=lambda: directory, data_dir=lambda: Path(directory) / "data")
+            service = StudioService(host=host)
+            self.addCleanup(service.close)
+            model = {"providerID": "custom:mixed", "id": "one"}
+            binding = {"model": model, "route": service.call("verificationBegin", {"model": model})["provenance"]["route"]}
+            app = FastAPI()
+            app.include_router(api.router)
+            with patch.object(api, "get_service", return_value=service), patch.object(service, "_generate", return_value={"ok": True, "text": "synthetic"}) as generate, TestClient(app) as client:
+                payload = {"method": "generateText", "input": {"prompt": "synthetic", "model": model}, "verification": binding}
+                response = client.post("/rpc", json=payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["ok"], response.json())
+                self.assertEqual(generate.call_count, 1)
+                for invalid in ({"model": model}, {**binding, "unknown": True}, {**binding, "route": "x"}):
+                    result = client.post("/rpc", json={**payload, "verification": invalid})
+                    self.assertFalse(result.json()["ok"], result.json())
+                stale = client.post("/rpc", json={**payload, "verification": {**binding, "route": "0" * 64}})
+                self.assertFalse(stale.json()["ok"])
+                self.assertEqual(generate.call_count, 1)
+                self.assertEqual(client.post("/rpc", json={**payload, "unknown": True}).status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

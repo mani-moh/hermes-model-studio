@@ -34,7 +34,7 @@ async def _body(request):
 async def rpc(request: Request):
     import asyncio
     body = await _body(request)
-    if set(body) - {"method", "input", "session_id", "request_id", "workspace"}:
+    if set(body) - {"method", "input", "session_id", "request_id", "workspace", "verification"}:
         raise HTTPException(400, detail="Invalid Model Studio request.")
     return await asyncio.to_thread(lambda: call_params(get_service(), body))
 
