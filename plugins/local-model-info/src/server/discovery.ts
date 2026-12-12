@@ -448,8 +448,9 @@ export async function discoverAndEnrich(
     const output =
       positiveInt(item.top_provider?.max_completion_tokens ?? item.max_completion_tokens ?? item.max_output_tokens) ??
       positiveInt(meta?.limit?.output) ??
-      positiveInt(Math.min(positiveInt(baseLimits?.output) ?? 0, Math.max(1, context - (exactInput ?? 0)))) ??
-      DEFAULT_OUTPUT;
+      (baseLimits
+        ? Math.min(positiveInt(baseLimits.output) ?? DEFAULT_OUTPUT, Math.max(0, context - (exactInput ?? 0)))
+        : DEFAULT_OUTPUT);
     const limitInput = exactInput ?? positiveInt(Math.min(positiveInt(baseLimits?.input) ?? 0, context - output));
 
     const cost: Array<{ input: number; output: number; cache: { read: number; write: number } }> = [];

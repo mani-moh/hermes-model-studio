@@ -100,6 +100,8 @@ test('free-route discovery inherits only missing limits and respects route restr
     { name: 'remote context bounds inherited limits', id: 'gpt-6.3-astra:free', remote: { context_window: 64000 }, want: { context: 64000, output: 64000 } },
     { name: 'exact context bounds inherited limits', id: 'gpt-6.3-astra:free', exact: { context: 64000, output: 8000 }, want: { context: 64000, input: 56000, output: 8000 } },
     { name: 'exact input bounds inherited output', id: 'gpt-6.3-astra:free', exact: { context: 64000, input: 60000 }, want: { context: 64000, input: 60000, output: 4000 } },
+    { name: 'exact input exhausts inherited output budget', id: 'gpt-6.3-astra:free', exact: { context: 64000, input: 64000 }, want: { context: 64000, input: 64000, output: 0 } },
+    { name: 'exact input exhausts default output budget', id: 'gpt-6.3-astra:free', exact: { context: 64000, input: 64000 }, baseLimit: { context: 1050000, input: 922000 }, want: { context: 64000, input: 64000, output: 0 } },
     { name: 'remote output bounds inherited input', id: 'gpt-6.3-astra:free', remote: { max_completion_tokens: 200000 }, want: { context: 1050000, input: 850000, output: 200000 } },
     { name: 'unknown suffix keeps defaults', id: 'gpt-6.3-astra:preview', want: { context: 128000, output: 4096 } },
     { name: 'nonterminal free keeps defaults', id: 'gpt-6.3-astra:free:preview', want: { context: 128000, output: 4096 } },
@@ -114,7 +116,7 @@ test('free-route discovery inherits only missing limits and respects route restr
       return Response.json({ fixture: { models: {
         base: { id: 'gpt-6.3-astra', name: 'Paid base', family: 'paid-family', tool_call: true,
           modalities: { input: ['text', 'image'], output: ['text'] }, status: 'deprecated', release_date: '2026-01-01',
-          cost: { input: 5, output: 20 }, limit: { context: 1050000, input: 922000, output: 128000 } },
+          cost: { input: 5, output: 20 }, limit: scenario.baseLimit ?? { context: 1050000, input: 922000, output: 128000 } },
         ...(scenario.exact ? { route: { id: scenario.id, name: 'Exact route', cost: { input: 0, output: 0 }, limit: scenario.exact } } : {}),
       } } });
     };
