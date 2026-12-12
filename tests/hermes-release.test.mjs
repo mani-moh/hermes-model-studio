@@ -40,6 +40,40 @@ function fixture(t) {
   return { root, write, output: path.join(root, 'release') };
 }
 
+test('native build never invokes the legacy OpenCode embed builder or emits its bundle', t => {
+  const f = fixture(t);
+  fs.rmSync(path.join(f.root, 'plugins/hermes-tab'), { recursive: true });
+  f.write('plugins/local-model-info/package.json', '{"type":"module"}');
+  f.write('scripts/build-hermes.mjs', fs.readFileSync(new URL('../scripts/build-hermes.mjs', import.meta.url)));
+  f.write('scripts/build-legacy-embed.mjs', fs.readFileSync(new URL('../scripts/build-legacy-embed.mjs', import.meta.url)));
+  // Stub compilers only: execute the real build orchestrator and trip on the legacy API boundary.
+  f.write('plugins/local-model-info/node_modules/typescript/bin/tsc', '');
+  f.write('plugins/local-model-info/node_modules/esbuild/index.js', `
+    const fs = require('node:fs'), path = require('node:path');
+    exports.build = async options => {
+      const output = path.resolve(options.absWorkingDir, options.outfile);
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, options.outfile.endsWith('rpc.js') ? 'export const StudioRpc = {fixture:true};' : 'native core');
+    };
+  `);
+  f.write('plugins/local-model-info/node_modules/vite/bin/vite.js', `
+    const fs = require('node:fs');
+    fs.mkdirSync('../hermes-model-studio/desktop', { recursive: true });
+    fs.writeFileSync('../hermes-model-studio/desktop/plugin.js', 'native frontend');
+  `);
+  f.write('plugins/local-model-info/node_modules/vite/index.js', 'exports.build = async () => {};');
+  f.write('plugins/local-model-info/node_modules/@opencode/plugin/dist/gui/vite.js', `
+    const fs = require('node:fs');
+    fs.writeFileSync(${JSON.stringify(path.join(f.root, 'legacy-builder-invoked'))}, 'invoked');
+    throw Error('Native build invoked the legacy OpenCode embed builder');
+  `);
+  execFileSync(process.execPath, ['scripts/build-hermes.mjs'], { cwd: f.root, encoding: 'utf8', stdio: 'pipe' });
+  assert.equal(fs.existsSync(path.join(f.root, 'legacy-builder-invoked')), false);
+  assert.equal(fs.existsSync(path.join(f.root, 'plugins/hermes-tab/gui-experimental.cjs')), false);
+  assert.equal(fs.readFileSync(path.join(f.root, 'plugins/hermes-model-studio/desktop/plugin.js'), 'utf8'), 'native frontend');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'plugins/hermes-model-studio/dist/contract.json'))).fixture, true);
+});
+
 test('native release includes executable host and UI artifacts, hashes, notices and no private state', t => {
   assert.equal(typeof release.packageHermesRelease, 'function', 'native release packager is missing');
   const f = fixture(t);
