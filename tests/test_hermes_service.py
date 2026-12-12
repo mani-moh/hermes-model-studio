@@ -88,12 +88,13 @@ class ServiceTests(unittest.TestCase):
             started = self.service.call("verificationBegin", {"model": {"providerID": "custom:mixed", "id": "inventory-only"}})
             self.assertTrue(started["ok"], started)
             self.assertEqual(started["provenance"]["host"], "hermes")
-            self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"nativeModels": [{"id": "inventory-only", "cost": [], "capabilities": {}}], "rawById": {"inventory-only": {"description": "Cached fixture"}}})
+            self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"nativeModels": [{"id": "inventory-only", "cost": [], "capabilities": {}}], "rawById": {"inventory-only": {"description": "Cached fixture", "tool_call": True}}})
             cached_model = self.service.call("catalog", {})["models"][0]
             self.assertEqual(cached_model["price"]["input"], 2)
             self.assertEqual(cached_model["price"]["output"], 4)
             self.assertEqual(cached_model["capabilities"]["reasoning_efforts"], ["high"])
-            self.assertEqual(cached_model["metadata"]["description"], "Cached fixture")
+            # Slim contract: only allowlisted discovery fields reach the catalog payload.
+            self.assertEqual(cached_model["metadata"], {"tool_call": True})
             saved = self.service.call("modelEndpointSet", {"providerID": "custom:mixed", "modelID": "inventory-only", "mode": "responses"})
             self.assertTrue(saved["ok"], saved)
             self.assertEqual(self.service.call("catalog", {})["models"][0]["endpoint"]["effective"], "responses")

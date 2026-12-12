@@ -34,7 +34,7 @@ test('ambiguous prices are kept as reported and metadata cannot reflect credenti
   assert.ok(!json.includes(secret));
   assert.ok(!json.includes('authorization'));
   assert.ok(!json.includes('settings'));
-  assert.match(json, /<script>/);
+  assert.ok(!json.includes('<script>'), 'non-allowlisted remote fields are not shipped in metadata');
 });
 
 test('all credential field spellings are removed while numeric token limits remain', async () => {
@@ -81,7 +81,7 @@ test('TokenHarbor explicitly priced per-million fields retain zero and cache pri
   assert.equal(row.price.input, 0);
   assert.equal(row.price.output, 15);
   assert.equal(row.price.currency, 'USD');
-  assert.equal(row.metadata.pricing.cache_read_usd_per_1m, 0.3);
+  assert.equal(row.metadata.pricing, undefined, 'pricing is extracted to row.price, not repeated in slim metadata');
 });
 
 test('endpoint reads retain quota headers, reject redirects, errors and oversized responses', async t => {

@@ -10,7 +10,7 @@ import { ModelInspector } from "./ModelInspector.js";
 import { VerificationBadge } from "./VerificationBadge.js";
 
 const ROW_HEIGHT = 46;
-const OVERSCAN = 8;
+const OVERSCAN = 12;
 
 function formatCompactContext(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -285,6 +285,14 @@ export function ModelsTab(props: {
         <div class="ms-filter-group">
           <div class="ms-filter-heading">
             <span>Quick Views</span>
+            <button
+              type="button"
+              class="ms-btn ms-btn-ghost ms-btn-icon ms-filter-close"
+              aria-label="Close filters"
+              onClick={() => setRailOpen(false)}
+            >
+              ✕
+            </button>
             <button type="button" class="ms-btn ms-btn-ghost ms-btn-sm" onClick={() => props.store.resetFilters()}>
               Reset
             </button>
@@ -443,6 +451,7 @@ export function ModelsTab(props: {
               <span>Max in $/1M</span>
               <input
                 type="number"
+                inputmode="decimal"
                 min="0"
                 step="any"
                 class="ms-input"
@@ -455,6 +464,7 @@ export function ModelsTab(props: {
               <span>Max out $/1M</span>
               <input
                 type="number"
+                inputmode="decimal"
                 min="0"
                 step="any"
                 class="ms-input"
@@ -469,6 +479,7 @@ export function ModelsTab(props: {
               <span>Min context</span>
               <input
                 type="number"
+                inputmode="decimal"
                 min="0"
                 step="1000"
                 class="ms-input"
@@ -536,6 +547,7 @@ export function ModelsTab(props: {
               <span>Min score</span>
               <input
                 type="number"
+                inputmode="decimal"
                 step="any"
                 class="ms-input"
                 placeholder="Any"
@@ -547,6 +559,7 @@ export function ModelsTab(props: {
               <span>Min tok/s</span>
               <input
                 type="number"
+                inputmode="decimal"
                 min="0"
                 step="any"
                 class="ms-input"
@@ -568,6 +581,7 @@ export function ModelsTab(props: {
                 <span>Input tok</span>
                 <input
                   type="number"
+                inputmode="decimal"
                   min="0"
                   class="ms-input"
                   value={workload().input ?? 1000}
@@ -580,6 +594,7 @@ export function ModelsTab(props: {
                 <span>Output tok</span>
                 <input
                   type="number"
+                inputmode="decimal"
                   min="0"
                   class="ms-input"
                   value={workload().output ?? 500}
@@ -593,6 +608,7 @@ export function ModelsTab(props: {
               <span>Tasks count</span>
               <input
                 type="number"
+                inputmode="decimal"
                 min="1"
                 class="ms-input"
                 value={workload().tasks ?? 1}
@@ -621,6 +637,7 @@ export function ModelsTab(props: {
             <input
               ref={searchEl}
               type="search"
+              enterkeyhint="search"
               class="ms-input"
               aria-label="Search models and providers"
               placeholder="Search model, provider, ID or creator… (/)"

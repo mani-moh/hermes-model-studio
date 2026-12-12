@@ -795,7 +795,18 @@ test('filter rail toggles and provider/capability filters update results without
   const h = studio(t);
   h.data.models.push({ ...h.data.models[0], id: 'tools', name: 'Tools model', providerID: 'q', provider: 'Other', metadata: { tool_call: true } });
   await h.open();
+  // Mobile attributes (F6): search enterkeyhint, numeric filters decimal inputmode.
+  // Solid assigns unknown props as JS properties; the fake DOM only mirrors known ones to attributes.
+  const searchField = field(h.root, 'Search models and providers');
+  assert.equal(searchField.getAttribute('enterkeyhint') ?? searchField.enterKeyHint, 'search');
+  assert.equal(field(h.root, 'Max in $/1M').getAttribute('inputmode') ?? field(h.root, 'Max in $/1M').inputMode, 'decimal');
+  assert.equal(field(h.root, 'Input tok').getAttribute('inputmode') ?? field(h.root, 'Input tok').inputMode, 'decimal');
   await click(button(h.root, 'Hide filters'));
+  assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
+  await click(button(h.root, 'Show filters'));
+  assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'false');
+  // Rail-local close (F1): dismisses the overlay rail like the toolbar toggle.
+  await click(button(h.root, 'Close filters'));
   assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
   await input(field(h.root, 'Search models and providers'), 'Tools');
   assert.equal(modelRows(h).length, 1);

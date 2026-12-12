@@ -133,6 +133,7 @@ export function StudioDialog(props: {
             <For each={tabs}>
               {(tab) => {
                 const selected = () => activeTab() === tab.id;
+                // Activate on pointerdown too: count-badge layout shifts can move the button between pointerdown and click (click kept for keyboard, idempotent).
                 return (
                   <button
                     type="button"
@@ -141,6 +142,7 @@ export function StudioDialog(props: {
                     class="ms-tab"
                     aria-selected={selected()}
                     tabindex={selected() ? 0 : -1}
+                    onPointerDown={() => setActiveTab(tab.id)}
                     onClick={() => setActiveTab(tab.id)}
                   >
                     <span>{tab.label}</span>

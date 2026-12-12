@@ -4,17 +4,19 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from .errors import StudioError, generation_failure
 from .host import EFFORTS, HermesHost, canonical_id, entry_url, models_dict, provider_key
 from .process import NodeCore, process_env, run_json_process
 from .routing import configured_protocol, endpoint_info, protocol
-from .storage import StoreError
+from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
 from .validation import VERIFICATION_BINDING, validate, validate_request
 from .cancellation import RequestToken, cancel_request
 
@@ -30,6 +32,11 @@ class StudioService:
         self._requests = {}
         self._lock = threading.Lock()
         self._closed = False
+        # shortcut: bounded memo of the file-determined _catalog portion only; the live
+        # Hermes inventory branch (load_picker_context/build_models_payload) has no
+        # version/mtime token to key on, so it is never cached. Keys are stat stamps.
+        self._catalog_cache = OrderedDict()
+        self._catalog_cache_bytes = 0
 
     def close(self):
         with self._lock:
@@ -326,7 +333,60 @@ class StudioService:
                     result["errors"].append("Provider discovery failed. Previous models were retained.")
             return result
 
+    def _catalog_key(self, workspace):
+        # Live branch has no freshness token, so only cache when it cannot contribute.
+        if self.host._backend is None:
+            return None
+        store = self.host.store()
+        state_key = ProfileStore._key_for(store.path)
+        backend = self.host._backend
+        version = getattr(backend, "version", None)
+        if callable(version):
+            try:
+                config_key = (str(self.host.home()), version(self.host.home()))
+            except Exception:
+                config_key = None
+        else:
+            config_key = None
+        if config_key is None:
+            try:
+                info = os.stat(self.host.home() / "config.yaml")
+                config_key = (str(self.host.home() / "config.yaml"), info.st_ino, info.st_mtime_ns, info.st_size)
+            except OSError:
+                config_key = (str(self.host.home() / "config.yaml"), None, None, None)
+        return (config_key, state_key, workspace)
+
+    def _catalog_cached(self, key):
+        with self._lock:
+            entry = self._catalog_cache.get(key)
+            if entry is None:
+                return None
+            self._catalog_cache.move_to_end(key)
+            return copy.deepcopy(entry[0])
+
+    def _catalog_store(self, key, value):
+        try:
+            size = len(json_bytes(value))
+        except StoreError:
+            size = None
+        if size is None or size > MAX_STATE_BYTES:
+            return
+        with self._lock:
+            old = self._catalog_cache.pop(key, None)
+            if old is not None:
+                self._catalog_cache_bytes -= old[1]
+            self._catalog_cache[key] = (copy.deepcopy(value), size)
+            self._catalog_cache_bytes += size
+            while len(self._catalog_cache) > 4 or self._catalog_cache_bytes > MAX_STATE_BYTES:
+                _, (_, evicted_size) = self._catalog_cache.popitem(last=False)
+                self._catalog_cache_bytes -= evicted_size
+
     def _catalog(self, *, session_id, workspace):
+        cache_key = self._catalog_key(workspace)
+        if cache_key is not None:
+            hit = self._catalog_cached(cache_key)
+            if hit is not None:
+                return hit
         config = self.host.config()
         state = self.host.store().read()
         entries = self.host.providers(session_id=session_id, workspace=workspace, state=state)
@@ -361,7 +421,10 @@ class StudioService:
                 if isinstance(cost, dict):
                     cost = [cost]
                 models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity, model_config=model_config), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
-        return list(models.values()), list(providers.values())
+        result = (list(models.values()), list(providers.values()))
+        if cache_key is not None:
+            self._catalog_store(cache_key, result)
+        return result
 
     def _generate(self, input, *, session_id, workspace, cancel):
         model = input["model"]

@@ -75,6 +75,38 @@ export interface RawRemoteModel {
   readonly [key: string]: unknown;
 }
 
+// Only fields read downstream (explorer/verification/capabilities/endpoint evidence) ship in the catalog payload.
+// Endpoint detection still receives the raw remote blob server-side; this projection is output-only.
+// Pricing/limits are already extracted into row.price/row.limit above, so they are not repeated here.
+const metadataAllowlist = [
+  "canonical_slug",
+  "artificial_analysis_id",
+  "tool_call",
+  "reasoning",
+  "supported_parameters",
+  "api_type",
+  "apiType",
+  "endpoint",
+  "endpoint_type",
+  "supported_endpoints",
+  "supported_endpoint_types",
+  "endpoints",
+] as const;
+
+function slimMetadata(remote: RawRemoteModel | undefined): Record<string, unknown> | null {
+  if (!remote) return null;
+  const slim: Record<string, unknown> = {};
+  for (const key of metadataAllowlist) {
+    if (remote[key] !== undefined) slim[key] = remote[key];
+  }
+  const architecture = remote.architecture;
+  if (architecture && typeof architecture === "object" && !Array.isArray(architecture)) {
+    const inputModalities = (architecture as Record<string, unknown>).input_modalities;
+    if (inputModalities !== undefined) slim.architecture = { input_modalities: inputModalities };
+  }
+  return slim;
+}
+
 export function normalizeModel(
   model: RawModelLike,
   provider: { readonly name?: string },
@@ -140,7 +172,7 @@ export function normalizeModel(
       variants: variantIds,
       capabilities: model.capabilities ?? {},
       catalogPrices: (model.cost ?? []) as Record<string, unknown>[],
-      metadata: (remote ?? null) as Record<string, unknown> | null,
+      metadata: slimMetadata(remote) as Record<string, unknown> | null,
       selectionKey: "",
     },
     secrets,
