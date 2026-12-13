@@ -31,7 +31,7 @@ export const modelRef = (model: { readonly providerID: string; readonly id: stri
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-const ignoredIdentityTokens = new Set(["api", "current", "default", "free", "latest", "online"]);
+const ignoredIdentityTokens = new Set(["api", "current", "default", "free", "online"]);
 const variantIdentityTokens = new Set([
   "base",
   "chat",
@@ -61,12 +61,26 @@ const variantIdentityTokens = new Set([
 interface IdentityProfile {
   readonly tokens: Set<string>;
   readonly numbers: Set<string>;
-  readonly numberCounts: Map<string, number>;
   readonly numberSig: string;
   readonly dates: Set<string>;
   readonly variants: Set<string>;
   readonly family: string | null;
 }
+
+const validDate = (year: string, month: string, day: string): boolean => {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+};
+
+// AA releaseDate ("2026-08-13") in the same compact form used for id dates.
+const compactReleaseDate = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  return match && validDate(match[1], match[2], match[3]) ? `${match[1]}${match[2]}${match[3]}` : null;
+};
 
 // Only these exact trailing wrappers are routing/context markers, never model
 // identity; effort suffixes such as :thinking are intentionally not listed.
@@ -87,37 +101,54 @@ const verifiedIdentityAliases = new Map([
   ["gemma-4-e4b-it", "gemma-4-e4b"],
   ["nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
   ["nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
+  ["nvidia-nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
   ["nvidia-nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
   ["nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
   ["nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
+  ["nvidia-nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
   ["nvidia-nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
   ["nemotron-3-ultra-550b-a55b", "nvidia-nemotron-3-ultra-550b-a55b"],
   ["nemotron-3-ultra-550b-a55b-bf16", "nvidia-nemotron-3-ultra-550b-a55b"],
   ["hy4", "tencent-hy4"],
   ["hy4-flash", "tencent-hy4-flash"],
   ["lfm-3-1-7b", "lfm3-1-7b"],
+  ["ergo-1-0", "amazon-ergo"],
+  ["amazon-ergo-1-0", "amazon-ergo"],
+  ["muse-glimmer-30b", "muse-glimmer"],
 ]);
 
 function identityTokens(value: unknown): IdentityProfile {
   const str = String(value ?? "");
   const suffix = suffixOf(str);
   const rawTokens = normalizeName(suffix).split("-").filter(Boolean);
+  const dates = new Set<string>();
+  // A trailing ISO date arrives as three tokens (2024-11-20); treat it exactly
+  // like the compact eight-digit form so both spellings compare equal.
+  if (rawTokens.length >= 3) {
+    const [year, month, day] = rawTokens.slice(-3);
+    if (/^\d{4}$/.test(year) && /^\d{2}$/.test(month) && /^\d{2}$/.test(day) && validDate(year, month, day)) {
+      dates.add(`${year}${month}${day}`);
+      rawTokens.length -= 3;
+    }
+  }
   const tokens = rawTokens
-    .filter((token) => !ignoredIdentityTokens.has(token) && !/^\d{8}$/.test(token))
+    .filter((token) => {
+      if (/^\d{8}$/.test(token) && validDate(token.slice(0, 4), token.slice(4, 6), token.slice(6))) {
+        dates.add(token);
+        return false;
+      }
+      return !ignoredIdentityTokens.has(token);
+    })
     // Split attached spellings (gpt5, 4o, 32b) into letter/digit chunks so they
     // compare equal to hyphenated forms without merging distinct numbers.
     .flatMap((token) => token.replace(/^v(?=\d)/, "").match(/[a-z]+|\d+/g) ?? [token])
     .filter((token) => !ignoredIdentityTokens.has(token));
-  // A trailing ".0" is the same version as the bare number (mistral-large-4-0).
-  if (tokens.length > 1 && tokens[tokens.length - 1] === "0" && /^\d+$/.test(tokens[tokens.length - 2])) tokens.pop();
   const familyToken = tokens.find((token) => /[a-z]/.test(token));
-  const numberCounts = new Map<string, number>();
   const numbers = new Set<string>();
   const numberSeq: string[] = [];
   for (const token of tokens) {
     if (/^\d+$/.test(token)) {
       numbers.add(token);
-      numberCounts.set(token, (numberCounts.get(token) ?? 0) + 1);
       numberSeq.push(token);
     }
   }
@@ -126,9 +157,8 @@ function identityTokens(value: unknown): IdentityProfile {
   return {
     tokens: new Set(tokens),
     numbers,
-    numberCounts,
     numberSig,
-    dates: new Set(rawTokens.filter((token) => /^\d{8}$/.test(token))),
+    dates,
     variants: new Set(tokens.filter((token) => variantIdentityTokens.has(token))),
     family: familyToken ?? null,
   };
@@ -142,9 +172,7 @@ function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): strin
   if (typeof canonical === "string" && canonical.trim()) {
     const modelIdentity = identityTokens(model.id);
     const canonicalIdentity = identityTokens(canonical);
-    const sameNumbers =
-      modelIdentity.numberCounts.size === canonicalIdentity.numberCounts.size &&
-      [...modelIdentity.numberCounts].every(([token, count]) => canonicalIdentity.numberCounts.get(token) === count);
+    const sameNumbers = modelIdentity.numberSig === canonicalIdentity.numberSig;
     const sameVariants =
       modelIdentity.variants.size === canonicalIdentity.variants.size &&
       [...modelIdentity.variants].every((token) => canonicalIdentity.variants.has(token));
@@ -166,47 +194,68 @@ const aliasesForRecord = (record: AAModelRecord): string[] => [
   ),
 ];
 
-function scoreIdentity(left: IdentityProfile, right: IdentityProfile): number | null {
-  if (left.family && right.family && left.family !== right.family) return null;
-  if (left.numberSig !== right.numberSig) return null;
+// No partial scores: identities must be equivalent after normalization.
+// Family and variant tokens are part of the token set, so equality covers them.
+function equivalentIdentity(left: IdentityProfile, right: IdentityProfile): boolean {
+  if (left.tokens.size !== right.tokens.size || left.numberSig !== right.numberSig) return false;
+  for (const token of left.tokens) {
+    if (!right.tokens.has(token)) return false;
+  }
   if (
     left.dates.size > 0 &&
     right.dates.size > 0 &&
     (left.dates.size !== right.dates.size || ![...left.dates].every((date) => right.dates.has(date)))
   )
-    return null;
-  if (left.variants.size !== right.variants.size) return null;
-  if (left.variants.size > 0 && ![...left.variants].some((value) => right.variants.has(value))) return null;
-
-  let sharedCount = 0;
-  for (const token of left.tokens) {
-    if (right.tokens.has(token)) sharedCount++;
-  }
-  if (!sharedCount) return null;
-
-  const unionSize = left.tokens.size + right.tokens.size - sharedCount;
-  const jaccard = sharedCount / unionSize;
-  const coverage = sharedCount / Math.max(left.tokens.size, right.tokens.size);
-  let numeric = 1;
-  if (left.numbers.size > 0 || right.numbers.size > 0) {
-    let sharedNum = 0;
-    for (const value of left.numbers) {
-      if (right.numbers.has(value)) sharedNum++;
-    }
-    numeric = sharedNum / Math.max(left.numbers.size, right.numbers.size);
-  }
-  return 0.55 * jaccard + 0.3 * coverage + 0.15 * numeric;
+    return false;
+  return true;
 }
 
 interface CandidateEntry {
   readonly record: AAModelRecord;
   readonly profiles: IdentityProfile[];
+  readonly slugProfile: IdentityProfile;
+  // MMDD token corroborated by the record releaseDate (dated snapshot), if any.
+  readonly recordMMDD: string | null;
+  readonly releaseCompact: string | null;
+}
+
+// Release-identity guards shared by the exact and fuzzy paths. A display-name
+// alias cannot erase slug tokens (e.g. preview), absorb a dated snapshot into
+// a bare release, or override a conflicting slug/release date.
+function recordEligible(entry: CandidateEntry, left: IdentityProfile, modelDates: ReadonlySet<string>): boolean {
+  for (const token of entry.slugProfile.tokens) {
+    if (!left.tokens.has(token)) return false;
+  }
+  if (entry.recordMMDD && !left.tokens.has(entry.recordMMDD)) return false;
+  if (entry.slugProfile.dates.size > 0) {
+    if (
+      modelDates.size !== entry.slugProfile.dates.size ||
+      ![...entry.slugProfile.dates].every((date) => modelDates.has(date))
+    )
+      return false;
+  } else if (entry.releaseCompact && modelDates.size > 0) {
+    if (modelDates.size !== 1 || !modelDates.has(entry.releaseCompact)) return false;
+  }
+  return true;
+}
+
+// Specific dated-pair rescue (e.g. deepseek-v4-pro-0813): the model is exactly
+// the slug identity plus the corroborated MMDD release token, in order.
+function datedPairRescue(entry: CandidateEntry, left: IdentityProfile): boolean {
+  return (
+    entry.recordMMDD !== null &&
+    entry.slugProfile.numberSig !== "" &&
+    left.numberSig === `${entry.slugProfile.numberSig},${entry.recordMMDD}` &&
+    left.tokens.size === entry.slugProfile.tokens.size + 1 &&
+    [...entry.slugProfile.tokens].every((token) => left.tokens.has(token))
+  );
 }
 
 export interface AAIndex {
   readonly exact: Map<string, Set<AAModelRecord>>;
   readonly byId: Map<string, AAModelRecord[]>;
   readonly byNumbers: Map<string, CandidateEntry[]>;
+  readonly entries: Map<AAModelRecord, CandidateEntry>;
 }
 
 const indexCache = new WeakMap<readonly AAModelRecord[], AAIndex>();
@@ -218,6 +267,7 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
   const exact = new Map<string, Set<AAModelRecord>>();
   const byId = new Map<string, AAModelRecord[]>();
   const byNumbers = new Map<string, CandidateEntry[]>();
+  const entries = new Map<AAModelRecord, CandidateEntry>();
 
   for (const record of records) {
     let idList = byId.get(record.id);
@@ -229,7 +279,14 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
 
     const aliases = aliasesForRecord(record);
     const profiles = aliases.map(identityTokens);
-    const entry: CandidateEntry = { record, profiles };
+    const slugProfile = identityTokens(record.slug);
+    const releaseCompact = compactReleaseDate(record.releaseDate);
+    const mmdd = releaseCompact ? releaseCompact.slice(4) : null;
+    const nameProfile = identityTokens(record.name);
+    const recordMMDD =
+      mmdd && (slugProfile.tokens.has(mmdd) || nameProfile.tokens.has(mmdd)) ? mmdd : null;
+    const entry: CandidateEntry = { record, profiles, slugProfile, recordMMDD, releaseCompact };
+    entries.set(record, entry);
     const seenSigs = new Set<string>();
 
     for (const alias of aliases) {
@@ -253,7 +310,7 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
     }
   }
 
-  const index: AAIndex = { exact, byId, byNumbers };
+  const index: AAIndex = { exact, byId, byNumbers, entries };
   indexCache.set(records, index);
   return index;
 }
@@ -278,66 +335,54 @@ export function matchAnalysis(
   const identities = [model.id];
   if (typeof canonical === "string" && suffix(canonical) === suffix(model.id)) identities.push(canonical);
 
-  const exactMatches = new Set<AAModelRecord>();
-  for (const value of identities) {
+  const exactMatches = new Map<AAModelRecord, IdentityProfile[]>();
+  const identityProfiles = identities.map((value) => identityTokens(value));
+  const exactDates = new Set<string>();
+  for (const profile of identityProfiles) for (const date of profile.dates) exactDates.add(date);
+  identities.forEach((value, i) => {
     for (const candidate of [value, value.slice(value.lastIndexOf("/") + 1)]) {
       const set = index.exact.get(normalizeName(candidate));
-      if (set) for (const record of set) exactMatches.add(record);
+      if (!set) continue;
+      for (const record of set) {
+        const list = exactMatches.get(record) ?? [];
+        list.push(identityProfiles[i]);
+        exactMatches.set(record, list);
+      }
     }
-  }
+  });
+  if (exactMatches.size > 1) return null;
   if (exactMatches.size === 1) {
-    const [only] = exactMatches;
-    return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
-  }
-  if (exactMatches.size > 1) {
-    // A dated sibling may share the display name; a unique slug match still wins.
-    const wanted = new Set(identities.flatMap((value) => [normalizeName(value), suffix(value)]));
-    const slugMatches = [...exactMatches].filter(
-      (record) => typeof record.slug === "string" && wanted.has(normalizeName(record.slug)),
-    );
-    if (slugMatches.length === 1) {
-      return { record: slugMatches[0], method: "Exact model alias; inspect AA configuration", confidence: 1 };
+    const [only, profiles] = [...exactMatches.entries()][0];
+    const entry = index.entries.get(only);
+    if (entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))) {
+      return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
     }
-    return null;
+    // Guarded out (dated snapshot, slug tokens, or date conflict): fall through
+    // to the equivalent-identity path, which applies the same guards.
   }
 
   const modelProfiles = identitiesForModel(model).map(identityTokens);
-  const candidateScores = new Map<AAModelRecord, number>();
+  const modelDates = new Set<string>();
+  for (const profile of modelProfiles) for (const date of profile.dates) modelDates.add(date);
+  const matched = new Set<AAModelRecord>();
   for (const left of modelProfiles) {
     const bucket = index.byNumbers.get(left.numberSig);
     if (!bucket) continue;
     for (const candidate of bucket) {
-      let bestForEntry = candidateScores.get(candidate.record) ?? -1;
-      for (const right of candidate.profiles) {
-        const score = scoreIdentity(left, right);
-        if (score !== null && score > bestForEntry) {
-          bestForEntry = score;
-        }
-      }
-      if (bestForEntry >= 0) {
-        candidateScores.set(candidate.record, bestForEntry);
+      if (matched.has(candidate.record)) continue;
+      if (!recordEligible(candidate, left, modelDates)) continue;
+      if (datedPairRescue(candidate, left) || candidate.profiles.some((right) => equivalentIdentity(left, right))) {
+        matched.add(candidate.record);
       }
     }
   }
 
-  let bestRecord: AAModelRecord | null = null;
-  let bestScore = -1;
-  let secondScore = -1;
-  for (const [record, score] of candidateScores) {
-    if (score > bestScore) {
-      secondScore = bestScore;
-      bestScore = score;
-      bestRecord = record;
-    } else if (score > secondScore) {
-      secondScore = score;
-    }
-  }
-
-  if (!bestRecord || bestScore < 0.86 || (secondScore >= 0 && bestScore - secondScore < 0.08)) return null;
+  if (matched.size !== 1) return null;
+  const [only] = matched;
   return {
-    record: bestRecord,
-    method: `Scored fuzzy model identity (${bestScore.toFixed(2)} confidence)`,
-    confidence: bestScore,
+    record: only,
+    method: "Scored fuzzy model identity (1.00 confidence)",
+    confidence: 1,
   };
 }
 
