@@ -489,6 +489,171 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(state["studio:settings:v1"]["displayStyle"], "name")
         self.assertIn("studio:analysis-cache:v1", state)
 
+    # --- OpenRouter parity (2026-12-13): native built-in row is curated-only ---
+    def _openrouter_fixture(self, *, extra_models=None, overrides=None):
+        # Fake agent.models_dev serving a small cached registry (network pinned off:
+        # allow_network=False must be honored -- fetch asserts if True is passed).
+        calls = []
+
+        def entry(mid, **kw):
+            base = {"id": mid, "name": mid, "tool_call": True, "limit": {"context": 200000, "output": 8192}, "cost": {"input": 1.0, "output": 2.0}, "reasoning_options": [{"type": "effort", "values": ["low", "high"]}], "status": "active"}
+            base.update(kw)
+            return base
+
+        models = {
+            "vendor/alpha:free": entry("vendor/alpha:free", cost={"input": 0, "output": 0}),
+            "vendor/beta": entry("vendor/beta"),
+            "vendor/deprecated-one": entry("vendor/deprecated-one", status="deprecated"),
+            "vendor/no-tools": entry("vendor/no-tools", tool_call=False),
+            "vendor/image-gen": entry("vendor/image-gen", modalities={"input": ["text"], "output": ["image"]}),
+            "vendor/noise-thing": entry("vendor/noise-thing"),
+        }
+        if extra_models:
+            models.update(extra_models)
+        # kilocode (models.dev id "kilo") + requesty registries: chat ids, one
+        # deprecated, one image type, one cached-only id each.
+        kilo_models = {
+            "vendor/kilo-free": entry("vendor/kilo-free", cost={"input": 0, "output": 0}),
+            "vendor/kilo-chat": entry("vendor/kilo-chat"),
+            "vendor/kilo-old": entry("vendor/kilo-old", status="deprecated"),
+            "vendor/kilo-pic": entry("vendor/kilo-pic", type="image"),
+        }
+        req_models = {
+            "plain-model:free": entry("plain-model:free", cost={"input": 0, "output": 0}),
+            "plain-model@eu": entry("plain-model@eu"),
+            "plain-deprecated": entry("plain-deprecated", status="deprecated"),
+        }
+        registry = {
+            "openrouter": {"name": "OpenRouter", "api": "https://openrouter.ai/api/v1", "env": ["OPENROUTER_API_KEY"], "models": models},
+            "kilo": {"name": "Kilo Code", "api": "https://api.kilo.ai/api/gateway", "models": kilo_models},
+            "requesty": {"name": "Requesty", "api": "https://router.requesty.ai/v1", "models": req_models},
+        }
+
+        def fetch_models_dev(force_refresh=False, *, allow_network=True):
+            calls.append(allow_network)
+            if allow_network:
+                raise AssertionError("catalog open must not touch the network")
+            return copy.deepcopy(registry)
+
+        def should_hide(provider, mid):
+            return mid == "vendor/noise-thing"
+
+        return fetch_models_dev, should_hide, calls
+
+    def _patch_openrouter(self, fetch_models_dev, should_hide):
+        models_dev = types.ModuleType("agent.models_dev")
+        models_dev.fetch_models_dev = fetch_models_dev
+        models_dev._should_hide_from_provider_catalog = should_hide
+        models_dev.PROVIDER_TO_MODELS_DEV = {"openrouter": "openrouter"}
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        # Native-like payload: built-in openrouter row is curated-only, one stale slug.
+        inventory.build_models_payload = lambda *a, **k: {"providers": [
+            {"slug": "openrouter", "name": "OpenRouter", "is_user_defined": False, "models": ["vendor/stale-contributor"], "capabilities": {"vendor/stale-contributor": {"context_window": 64000}}, "pricing": {}},
+            {"slug": "kilocode", "name": "Kilo Code", "is_user_defined": False, "models": ["vendor/kilo-stale"], "capabilities": {}, "pricing": {}},
+            {"slug": "requesty", "name": "Requesty", "is_user_defined": False, "models": ["plain-native"], "capabilities": {}, "pricing": {}},
+            {"slug": "custom:proxy", "name": "Proxy", "is_user_defined": True, "models": ["vendor/beta"], "capabilities": {}, "pricing": {}},
+        ]}
+        agent = types.ModuleType("agent")
+        agent.__path__ = []
+        return {"agent": agent, "agent.models_dev": models_dev, "hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory}
+
+    def test_openrouter_full_cached_catalog_supplements_native_row(self):
+        # Native curated row is near-empty (1 stale slug upstream). The cached
+        # models.dev OpenRouter chat catalog must fill providerID=openrouter
+        # with nested slugs, :free, variants and pricing -- zero network,
+        # disabled/hidden/deprecated/tool-less/generation models excluded.
+        # Native parity: ids also served under custom:* STILL appear under
+        # openrouter (Studio is a multi-provider tester; upstream picker
+        # aggregator dedup must not be inherited).
+        fetch, hide, calls = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertNotEqual(catalog.get("ok"), False, catalog)
+        or_models = [m for m in catalog["models"] if m["providerID"] == "openrouter"]
+        ids = {m["id"] for m in or_models}
+        self.assertEqual(ids, {"vendor/alpha:free", "vendor/beta", "vendor/no-tools", "vendor/stale-contributor"}, ids)
+        self.assertNotIn("vendor/deprecated-one", ids)
+        # tool-less CHAT model stays listed (OpenCode lists it; a tester must show it):
+        self.assertIn("vendor/no-tools", ids)
+        self.assertNotIn("vendor/image-gen", ids)
+        self.assertNotIn("vendor/noise-thing", ids)
+        # Same id legitimately selectable under both providers (no cross-provider dedup),
+        # dedupe only within (provider, id).
+        self.assertEqual(len([m for m in catalog["models"] if m["id"] == "vendor/beta"]), 2)
+        free = next(m for m in or_models if m["id"] == "vendor/alpha:free")
+        self.assertEqual(free["price"]["input"], 0)
+        self.assertIn("high", free["variants"])  # cached reasoning efforts ship as variants
+        added = next(m for m in or_models if m["id"] == "vendor/stale-contributor")
+        self.assertEqual(added["limit"]["context"], 64000)  # native inventory metadata preserved
+        self.assertTrue(all(allow is False for allow in calls), calls)
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_openrouter_catalog_respects_disabled_provider_and_custom_twin(self):
+        fetch, hide, _ = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        # Disabled: providers.openrouter.enabled=false hides the native row too.
+        disabled_inventory = types.ModuleType("hermes_cli.inventory")
+        disabled_inventory.load_picker_context = lambda: None
+        disabled_inventory.build_models_payload = lambda *a, **k: {"providers": []}
+        modules["hermes_cli.inventory"] = disabled_inventory
+        self.backend.doc["providers"]["openrouter"] = {"api": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY", "enabled": False}
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertEqual([m for m in catalog["models"] if m["providerID"] == "openrouter"], [])
+        # Twin: a configured custom:openrouter owns the catalog; built-in row must not duplicate.
+        self.backend.doc["providers"]["openrouter"] = {"api": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY", "name": "OpenRouter"}
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertEqual([m for m in catalog["models"] if m["providerID"] == "openrouter"], [])
+
+    def test_kilo_and_requesty_cached_catalogs_supplement_native_rows(self):
+        # Kilo: native Hermes slug "kilocode" maps to models.dev "kilo" (460-row
+        # cache); only chat/non-deprecated ids supplement, :free keeps price 0,
+        # duplicates under custom providers are kept (native parity).
+        # Requesty: full cached list supplements the 8-model curated announcement;
+        # "@eu" suffix ids and ":free" preserved verbatim.
+        fetch, hide, calls = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertNotEqual(catalog.get("ok"), False, catalog)
+        by_provider = {}
+        for m in catalog["models"]:
+            by_provider.setdefault(m["providerID"], set()).add(m["id"])
+        self.assertEqual(by_provider.get("kilocode"), {"vendor/kilo-free", "vendor/kilo-chat", "vendor/kilo-stale"}, by_provider.get("kilocode"))
+        self.assertEqual(by_provider.get("requesty"), {"plain-model:free", "plain-model@eu", "plain-native"}, by_provider.get("requesty"))
+        free = next(m for m in catalog["models"] if m["id"] == "vendor/kilo-free")
+        self.assertEqual(free["price"]["input"], 0)
+        self.assertIn("high", free["variants"])
+        # Provenance: supplemented ids carry cached metadata, native rows keep theirs.
+        native_req = next(m for m in catalog["models"] if m["id"] == "plain-native")
+        self.assertEqual(native_req["providerID"], "requesty")
+        self.assertTrue(all(allow is False for allow in calls), calls)
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_builtin_supplement_absent_when_native_row_absent(self):
+        # No native payload row for a built-in -> supplement must not invent a
+        # provider row (absent guard).
+        fetch, hide, _ = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        inventory.build_models_payload = lambda *a, **k: {"providers": []}
+        modules["hermes_cli.inventory"] = inventory
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertEqual([m for m in catalog["models"] if m["providerID"] in ("openrouter", "kilocode", "requesty")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

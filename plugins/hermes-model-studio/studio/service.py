@@ -544,6 +544,57 @@ class StudioService:
                     caps = row.get("capabilities", {}).get(model, {})
                     price = row.get("pricing", {}).get(model, {})
                     models[(identity, model)] = {"id": model, "providerID": identity, "capabilities": caps, "limit": {"context": caps.get("context_window")}, "cost": [{"input": price.get("input"), "output": price.get("output")}], "variants": [{"id": effort} for effort in caps.get("reasoning_efforts", [])]}
+            # shortcut: upstream picker rows for these built-ins are curated/overlap-stripped
+            # (openrouter 45->1, kilocode 129 cached subset); Studio is a multi-provider
+            # tester and must not inherit _strip_aggregator_overlaps. Supplement each built-in
+            # row from the cached models.dev chat catalog (allow_network=False -- zero sockets
+            # on open; Hermes' background refresh heals the cache). Dedupe is per (provider,id)
+            # only: an id also served by a custom:* proxy stays under BOTH providers. A
+            # configured custom:<slug> twin owns its catalog, so the supplement is skipped then.
+            # Filter = OpenCode chat-registry semantics: not deprecated, not image/video type,
+            # text output when modalities are known; tool_call is NOT required (OpenCode lists
+            # tool-less chat models too, e.g. perplexity/sonar).
+            _builtin_sources = (("openrouter", "openrouter"), ("kilocode", "kilo"), ("requesty", "requesty"))
+            _needs_supplement = any(pid in providers and ("custom:" + pid) not in entries for pid, _src in _builtin_sources)
+            if _needs_supplement:
+                try:
+                    from agent.models_dev import fetch_models_dev as _fetch_mdev
+                    from agent.models_dev import _should_hide_from_provider_catalog as _hide
+                    _registry = _fetch_mdev(allow_network=False) or {}
+                except Exception:
+                    _registry, _hide = {}, None
+                for _pid, _src_key in _builtin_sources:
+                    if _pid not in providers or ("custom:" + _pid) in entries:
+                        continue
+                    _cat = _registry.get(_src_key, {}) if isinstance(_registry, dict) else {}
+                    _cat_models = _cat.get("models", {}) if isinstance(_cat, dict) else {}
+                    if not isinstance(_cat_models, dict):
+                        continue
+                    for _mid, _raw in _cat_models.items():
+                        if not isinstance(_raw, dict) or (_pid, _mid) in models:
+                            continue  # native inventory row wins; never overwrite
+                        if _raw.get("status") == "deprecated" or _raw.get("type") in ("image", "video"):
+                            continue
+                        _out = (_raw.get("modalities") or {}).get("output")
+                        if isinstance(_out, list) and _out and "text" not in _out:
+                            continue
+                        if _hide is not None:
+                            try:
+                                if _hide(_pid, _mid):
+                                    continue
+                            except Exception:
+                                pass
+                        _lim = _raw.get("limit") or {}
+                        _cost = _raw.get("cost") or {}
+                        _efforts = []
+                        for _opt in _raw.get("reasoning_options") or []:
+                            if isinstance(_opt, dict) and _opt.get("type") == "effort":
+                                _efforts = [str(v) for v in (_opt.get("values") or []) if isinstance(v, str)]
+                                break
+                        _variants = [{"id": e} for e in _efforts]
+                        if _raw.get("reasoning") and not _variants:
+                            _variants = [{"id": e} for e in EFFORTS if e != "none"]
+                        models[(_pid, _mid)] = {"id": _mid, "providerID": _pid, "name": _raw.get("name") or _mid, "capabilities": {}, "limit": {"context": _lim.get("context"), "output": _lim.get("output")}, "cost": [{"input": _cost.get("input"), "output": _cost.get("output")}], "variants": _variants, "metadata": {"tool_call": _raw.get("tool_call")}}
         for identity, source in entries.items():
             entry = source["entry"]
             provider_protocol = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
