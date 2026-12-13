@@ -374,6 +374,79 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(other.cancel("cross-transport")["cancelled"])
             self.assertFalse(future.result(timeout=2)["ok"])
 
+    def _live_inventory(self, calls):
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        def build(*args, **kwargs):
+            calls.append(1)
+            return {"providers": [{"slug": "mixed", "name": "Mixed", "is_user_defined": True, "models": ["one"], "capabilities": {"one": {"context_window": 1000}}, "pricing": {}}]}
+        inventory.build_models_payload = build
+        backend_mod = types.ModuleType("hermes_cli.config_backend")
+        backend_mod.get_config_backend = lambda: types.SimpleNamespace(
+            cache_version=lambda home: (self.backend.revision,))
+        return inventory, backend_mod
+
+    def test_live_branch_second_call_hits_memo(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+            first = self.service._catalog(session_id=None, workspace=None)
+            second = self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(first, second)
+            self.assertEqual(len(calls), 1, "second live-branch call must hit the memo")
+
+    def test_live_branch_stat_change_invalidates(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 1)
+            cache_file = self.directory / "provider_models_cache.json"
+            cache_file.write_text("{}")
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 2, "new cache file must miss")
+
+    def test_catalog_ttl_expiry_rebuilds(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 1)
+            key = next(iter(self.service._catalog_cache))
+            value, size, _ = self.service._catalog_cache[key]
+            self.service._catalog_cache[key] = (value, size, time.monotonic() - 1)
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 2, "expired entry must rebuild")
+
+    def test_catalog_stat_failure_bypasses(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}), patch.object(self.service, "_file_sig", side_effect=OSError("stat boom")):
+            self.service._catalog(session_id=None, workspace=None)
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 2, "stat failure must bypass and never store")
+            self.assertEqual(len(self.service._catalog_cache), 0)
+
+    def test_catalog_mutation_isolation(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+            first, _ = self.service._catalog(session_id=None, workspace=None)
+            first.clear()
+            second, _ = self.service._catalog(session_id=None, workspace=None)
+            self.assertTrue(second, "memo must be isolated from caller mutation")
+            self.assertEqual(len(calls), 1)
+
     def test_remote_analysis_does_not_hold_state_lock_or_replace_unrelated_updates(self):
         original = self.service.core
         entered, release = threading.Event(), threading.Event()

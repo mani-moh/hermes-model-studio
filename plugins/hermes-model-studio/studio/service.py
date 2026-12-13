@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -23,6 +24,10 @@ from .cancellation import RequestToken, cancel_request
 _CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet", "endpointResolve"}
 _READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog", "endpointResolve"}
 
+# shortcut: catalog memo entries expire after 60s monotonic; inputs with no
+# file signal (in-process pricing/Nous caches) lag at most this long. See _catalog_key.
+_CATALOG_TTL_SECONDS = 60.0
+
 
 class StudioService:
     def __init__(self, ctx=None, *, host=None, core=None):
@@ -32,9 +37,9 @@ class StudioService:
         self._requests = {}
         self._lock = threading.Lock()
         self._closed = False
-        # shortcut: bounded memo of the file-determined _catalog portion only; the live
-        # Hermes inventory branch (load_picker_context/build_models_payload) has no
-        # version/mtime token to key on, so it is never cached. Keys are stat stamps.
+        # Bounded memo of the _catalog portion (file + live branches). The live
+        # inventory branch is keyed on exact file stats plus a 60s TTL for its
+        # in-memory-only inputs; LM-probe/stat failures bypass. See _catalog_key.
         self._catalog_cache = OrderedDict()
         self._catalog_cache_bytes = 0
 
@@ -318,7 +323,9 @@ class StudioService:
         identity = canonical_id(provider_key(input["providerID"])) if input.get("providerID") else None
         source = entries.get(identity)
         if method == "providerRemove":
-            return self.host.remove_provider(input, session_id=session_id, workspace=workspace)
+            result = self.host.remove_provider(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
         if method == "providerTest":
             output = self._discover({**input, "providerID": identity}, source, cancel=cancel)
             items = output.get("nativeModels", [])
@@ -334,6 +341,7 @@ class StudioService:
                 if identity in current:
                     raise StudioError("conflict", "Provider was added during discovery. Refresh before retrying.")
             result = self.host.save_provider(input, session_id=session_id, workspace=workspace, expected=source, discovery=output)
+            self._catalog_purge()
             return {**result, "modelCount": len(output["nativeModels"])}
         if method == "providerRefresh":
             if identity and source is None:
@@ -355,38 +363,144 @@ class StudioService:
                 except (StudioError, StoreError):
                     result["failures"] += 1
                     result["errors"].append("Provider discovery failed. Previous models were retained.")
+            self._catalog_purge()
             return result
 
+    def _catalog_purge(self):
+        with self._lock:
+            self._catalog_cache.clear()
+            self._catalog_cache_bytes = 0
+
+    def _file_sig(self, path):
+        # shortcut: Hermes file_signature shape plus ctime; missing-file sentinel
+        # keeps missing->present transitions cache-missing. Non-ENOENT OSError propagates (bypass).
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return (str(path), None, None, None, None)
+        return (os.path.normcase(str(path)), info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns)
+
+    def _credential_sig(self, path):
+        # shortcut: stat+digest (first 64KiB only). A credential file differing
+        # only past 64KiB aliases on digest but still differs in size/ctime, so
+        # the tuple can only alias on an in-place same-size edit past 64KiB —
+        # bounded by the 60s TTL + ctime. Upgrade: full-file digest if a real
+        # credential file >64KiB ever appears in the wild.
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return (str(path), None, None, None, None, None)
+        with open(path, "rb") as handle:
+            data = handle.read(64 * 1024)
+        digest = hashlib.sha256(data).hexdigest()
+        return (os.path.normcase(str(path)), info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns, digest)
+
     def _catalog_key(self, workspace):
-        # Live branch has no freshness token, so only cache when it cannot contribute.
-        if self.host._backend is None:
+        # Bounded-staleness key (design 2026-12-13 §6): exact stats for every
+        # file-backed input + 60s TTL + post-build recheck. 60s is the tightest
+        # upstream in-mem TTL window (Nous account 60s; pricing 120-300s,
+        # free-tier 180s), so in-process-only inputs can lag at most 60s.
+        # Any exception returns None -> serve live, store nothing (fail-open).
+        try:
+            # shortcut: resolve only Hermes APIs this plugin already calls
+            # (host.backend() / host.home() / ProfileStore). Anything else
+            # Hermes-internal (cache_version, default_root, provider-profile
+            # credential enumeration, external-root helpers) is NOT guessed:
+            # unresolvable -> bypass. Upgrade: extend via host.* if Hermes
+            # exposes those tokens through the host layer.
+            home = self.host.home()
+            if self.host._backend is None:
+                # Live branch: exact config token is the file backend's
+                # cache_version, reachable only via host.backend(). Any
+                # failure bypasses (today's no-cache behavior).
+                try:
+                    version = self.host.backend().cache_version(home)
+                except Exception:
+                    return None
+                config_component = ("backend", version)
+                # shortcut: global auth = home auth on single-profile installs;
+                # a distinct global root is unresolvable from host.py, so the
+                # duplicate tuple below is skipped (same path, same sig).
+                global_auth_sig = self._credential_sig(home / "auth.json")
+                default_root = home
+            else:
+                backend = self.host._backend
+                version_fn = getattr(backend, "version", None)
+                if callable(version_fn):
+                    try:
+                        config_component = ("backend", version_fn(home))
+                    except Exception:
+                        config_component = None
+                else:
+                    config_component = None
+                if config_component is None:
+                    # Wave-2 parity: stat-only config.yaml fallback.
+                    config_component = self._file_sig(home / "config.yaml")
+                global_auth_sig = self._credential_sig(home / "auth.json")
+                default_root = home
+            # LM Studio branch probes a live server per call: never memoize it.
+            if os.environ.get("LM_API_KEY") or os.environ.get("LM_BASE_URL"):
+                return None
+            store = self.host.store()
+            try:
+                state_info = os.stat(store.path)
+                state_key = ProfileStore._key_for(store.path) + (state_info.st_ctime_ns,)
+            except FileNotFoundError:
+                state_key = ProfileStore._key_for(store.path) + (None,)
+            # shortcut: external credential paths are design §4-documented
+            # (not host.py-resolved). Stat+digest is exact when present;
+            # missing -> sentinel. Upgrade: resolve via host if Hermes adds it.
+            user_home = Path.home()
+            ext_files = (
+                user_home / ".codex" / "auth.json",
+                user_home / ".claude" / ".credentials.json",
+                user_home / ".minimax" / "credentials.json",
+                user_home / ".config" / "gcloud" / "application_default_credentials.json",
+            )
+            # shortcut: per-profile catalog_credential_files enumeration is
+            # Hermes-internal with no host.py surface; skipped (bounded by TTL).
+            registry_files = ()
+            local_runtime_sig = (
+                self._file_sig(default_root / "models"),
+                self._file_sig(default_root / "runtimes" / "llamacpp" / "server.json"),
+            )
+            return (
+                str(home),
+                workspace,
+                config_component,
+                self._credential_sig(home / ".env"),
+                self._credential_sig(home / "auth.json"),
+                global_auth_sig,
+                self._credential_sig(home / "credentials.json"),
+                tuple(self._credential_sig(p) for p in ext_files),
+                tuple(self._credential_sig(Path(p)) for p in registry_files),
+                self._credential_sig(home / ".anthropic_oauth.json"),
+                self._file_sig(home / "provider_models_cache.json"),
+                self._file_sig(home / "models_dev_cache.json"),
+                self._file_sig(home / "models_dev_cache.etag"),
+                self._file_sig(home / "cache" / "model_catalog.json"),
+                self._file_sig(home / "cache" / "openrouter_curated_catalog.json"),
+                self._file_sig(home / "cache" / "reasoning_caps.json"),
+                self._file_sig(home / "cache" / "nous_recommended_cache.json"),
+                self._file_sig(home / "ollama_cloud_models_cache.json"),
+                local_runtime_sig,
+                state_key,
+            )
+        except Exception:
             return None
-        store = self.host.store()
-        state_key = ProfileStore._key_for(store.path)
-        backend = self.host._backend
-        version = getattr(backend, "version", None)
-        if callable(version):
-            try:
-                config_key = (str(self.host.home()), version(self.host.home()))
-            except Exception:
-                config_key = None
-        else:
-            config_key = None
-        if config_key is None:
-            try:
-                info = os.stat(self.host.home() / "config.yaml")
-                config_key = (str(self.host.home() / "config.yaml"), info.st_ino, info.st_mtime_ns, info.st_size)
-            except OSError:
-                config_key = (str(self.host.home() / "config.yaml"), None, None, None)
-        return (config_key, state_key, workspace)
 
     def _catalog_cached(self, key):
         with self._lock:
             entry = self._catalog_cache.get(key)
             if entry is None:
                 return None
+            value, size, deadline = entry
+            if time.monotonic() >= deadline:
+                del self._catalog_cache[key]
+                self._catalog_cache_bytes -= size
+                return None
             self._catalog_cache.move_to_end(key)
-            return copy.deepcopy(entry[0])
+            return copy.deepcopy(value)
 
     def _catalog_store(self, key, value):
         try:
@@ -395,14 +509,15 @@ class StudioService:
             size = None
         if size is None or size > MAX_STATE_BYTES:
             return
+        deadline = time.monotonic() + _CATALOG_TTL_SECONDS
         with self._lock:
             old = self._catalog_cache.pop(key, None)
             if old is not None:
                 self._catalog_cache_bytes -= old[1]
-            self._catalog_cache[key] = (copy.deepcopy(value), size)
+            self._catalog_cache[key] = (copy.deepcopy(value), size, deadline)
             self._catalog_cache_bytes += size
             while len(self._catalog_cache) > 4 or self._catalog_cache_bytes > MAX_STATE_BYTES:
-                _, (_, evicted_size) = self._catalog_cache.popitem(last=False)
+                _, (_, evicted_size, _) = self._catalog_cache.popitem(last=False)
                 self._catalog_cache_bytes -= evicted_size
 
     def _catalog(self, *, session_id, workspace):
@@ -446,7 +561,11 @@ class StudioService:
                     cost = [cost]
                 models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity, model_config=model_config), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
         result = (list(models.values()), list(providers.values()))
-        if cache_key is not None:
+        # Stability recheck: files rewritten during the build (SWR threads)
+        # must never be memoized under the pre-build key. Key taken after
+        # rebuild is the stored key; refresh=True already rebuilt before
+        # _catalog, so this also mirrors wave-2 post-write keying.
+        if cache_key is not None and self._catalog_key(workspace) == cache_key:
             self._catalog_store(cache_key, result)
         return result
 
