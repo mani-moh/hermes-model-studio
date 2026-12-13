@@ -870,3 +870,81 @@ test('Models tab counts scored and matched rows separately, including zero and n
   await until(() => rowsOf(dialog).length === 2);
   assert.equal(rowsOf(dialog).length, 2, 'Matched filter keeps matched rows even without a measurement');
 });
+
+test('inspector disables Save for a stale pending AA id but keeps automatic matching available', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.settings.aaMatches[refOf('p', 'x')] = 'aa-gone';
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'x', 'Fixture X')];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-x2', slug: 'x-two', name: 'X Two', evaluations: { [AA_INDEX]: 7 } }),
+  ] });
+  const dialog = await openDialogWith(h);
+  await flush();
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => dialog.textContent.includes('aa-gone'));
+  await click(button(dialog, 'Change AA match'));
+  await until(() => elements(dialog).some(node => node.getAttribute('aria-label') === 'Artificial Analysis model for Fixture X'));
+  assert.equal(button(dialog, 'Save AA match').disabled, true, 'A pending ID missing from current AA records cannot be saved');
+  assert.equal(button(dialog, 'Use automatic matching').disabled, false, 'Returning to automatic stays available');
+  await click(button(dialog, 'Use automatic matching'));
+  await until(() => h.settings.aaMatches[refOf('p', 'x')] === undefined);
+});
+
+test('a delayed AA save finishing after a row change cannot touch the new row picker', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'x', 'Fixture X'), catalogRow(h.data.models[0], 'p', 'y', 'Fixture Y')];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-x2', slug: 'x-two', name: 'X Two', evaluations: { [AA_INDEX]: 7 } }),
+  ] });
+  let resolveUpdate;
+  h.handlers.settingsUpdate = input => new Promise(resolve => {
+    resolveUpdate = () => {
+      h.settings.aaMatches[refOf(input.aaMatch.providerID, input.aaMatch.modelID)] = input.aaMatch.id;
+      resolve(plain(h.settings));
+    };
+  });
+  const dialog = await openDialogWith(h);
+  await flush();
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => dialog.textContent.includes('No AA match'));
+  await click(button(dialog, 'Correct AA match'));
+  await input(field(dialog, 'Artificial Analysis model for Fixture X'), 'aa-x2');
+  await click(button(dialog, 'Save AA match'));
+  // Change rows while the save is still in flight.
+  await click(rowFor(dialog, 'p/y'));
+  await until(() => elements(dialog).some(node => node.getAttribute('aria-label') === 'Reasoning effort for Fixture Y'));
+  resolveUpdate();
+  await until(() => h.settings.aaMatches[refOf('p', 'x')] === 'aa-x2');
+  await flush(); await flush();
+  assert.equal(elements(dialog).some(node => node.getAttribute('aria-label') === 'Filter AA models for Fixture Y'), false, 'Delayed save must not open or populate the new row picker');
+  await click(button(dialog, 'Correct AA match'));
+  const selectY = field(dialog, 'Artificial Analysis model for Fixture Y');
+  assert.equal(selectY.value, '', 'Delayed save must not preselect the old row choice on the new row');
+  assert.equal(button(dialog, 'Save AA match').disabled, true);
+});
+
+test('stale or failed settings reloads retain a newer successful update', async t => {
+  const h = await createHermesHarness();
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+  await store.loadSettings();
+  assert.deepEqual(store.settings().aaMatches, {});
+  const resolvers = [];
+  h.handlers.settingsGet = () => new Promise(resolve => { resolvers.push(resolve); });
+  const loading = store.loadSettings(true);
+  await until(() => resolvers.length >= 1);
+  await store.updateSettings({ aaMatch: { providerID: 'p', modelID: 'x', id: 'aa-x2' } });
+  assert.equal(store.settings().aaMatches[refOf('p', 'x')], 'aa-x2');
+  const stale = { ...plain(h.settings), aaMatches: {} };
+  for (const resolve of resolvers.splice(0)) resolve(plain(stale));
+  await loading;
+  await flush(); await flush();
+  assert.equal(store.settings().aaMatches[refOf('p', 'x')], 'aa-x2', 'A reload resolving after a successful update must not clobber it');
+  h.handlers.settingsGet = async () => { throw new Error('settings down'); };
+  await store.loadSettings(true);
+  assert.equal(store.settings().aaMatches[refOf('p', 'x')], 'aa-x2', 'A failed reload retains current settings');
+});

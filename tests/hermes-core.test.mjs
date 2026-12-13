@@ -163,6 +163,8 @@ test('Hermes core pins one AA match per provider/model, survives fresh reads, cl
     { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: 'aa-one', extra: true } },
     { aaMatches: { [refA]: 'aa-replaced' } },
     { aaMatch: { providerID: 'prov-a', modelID: 'shared-x\u007f', id: 'aa-one' } },
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: '   ' } },
+    { aaMatch: { providerID: 'p', modelID: '"'.repeat(1024), id: 'aa-one' } },
   ]) await assert.rejects(() => run({ method: 'settingsUpdate', input, state }), error => error.code === 'invalid_input', JSON.stringify(input).slice(0, 80));
   result = await run({ method: 'settingsGet', input: {}, state });
   assert.equal(result.result.aaMatches[refA], 'aa-two');

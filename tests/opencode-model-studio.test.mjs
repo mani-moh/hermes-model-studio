@@ -656,3 +656,69 @@ test("generateText keeps actionable categories and bounds a failed instructions 
     assert.equal(calls, hint === "instructions_required" ? 2 : 1);
   }
 });
+
+test("StudioStore rejects whitespace-only AA ids and oversized serialized refs without changing settings", async () => {
+  const backend = makeMemoryStorage();
+  const store = new StudioStore(backend, parseOptions({}));
+  await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-good" } });
+  const before = await store.getSettings();
+  assert.equal(before.aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "   " } }),
+    (err) => err?.code === "invalid_input",
+  );
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "\"".repeat(1024), id: "aa-one" } }),
+    (err) => err?.code === "invalid_input",
+  );
+  const after = await store.getSettings();
+  assert.deepEqual(after, before, "rejected AA updates change nothing");
+  const fresh = new StudioStore(backend, parseOptions({}));
+  assert.equal((await fresh.getSettings()).aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+});
+
+test("StudioStore canonicalizes stored AA match keys, dedupes canonically and drops malformed refs", async () => {
+  const backend = makeMemoryStorage();
+  await backend.set("studio:settings:v1", {
+    aaUsePro: false,
+    aaMatches: {
+      '[ "p" , "m" ]': "aa-first",
+      '["p","m"]': "aa-second",
+      "not-a-ref": "aa-x",
+      '["p"]': "aa-x",
+      '["","m"]': "aa-x",
+      '["p","m",3]': "aa-x",
+      '["q","n"]': "bad\nid",
+    },
+  });
+  const store = new StudioStore(backend, parseOptions({}));
+  const settings = await store.getSettings();
+  assert.deepEqual(settings.aaMatches, { '["p","m"]': "aa-second" });
+});
+
+test("StudioStore does not hide backend write failures or lose settings on a failed update", async () => {
+  const map = new Map();
+  let failWrites = false;
+  const backend = {
+    async get(key) { return map.has(key) ? structuredClone(map.get(key)) : undefined; },
+    async set(key, value) {
+      if (failWrites) throw new Error("quota exceeded");
+      map.set(key, structuredClone(value));
+    },
+    async remove(key) { map.delete(key); },
+  };
+  const store = new StudioStore(backend, parseOptions({}));
+  const saved = await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-good" } });
+  assert.equal(saved.aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+  failWrites = true;
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-other" } }),
+    /quota exceeded/,
+  );
+  const current = await store.getSettings();
+  assert.equal(current.aaMatches[JSON.stringify(["p", "m"])], "aa-good", "failed write preserves previous settings in memory");
+  assert.equal(map.get("studio:settings:v1").aaMatches[JSON.stringify(["p", "m"])], "aa-good", "failed write does not persist");
+  failWrites = false;
+  const recovered = await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-other" } });
+  assert.equal(recovered.aaMatches[JSON.stringify(["p", "m"])], "aa-other");
+});
