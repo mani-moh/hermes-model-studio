@@ -315,3 +315,49 @@ test('does not absorb a plain flash record into Flash Next', () => {
   const next = aa({ id: 'aa-fn', slug: 'qwen3-8-flash-next', name: 'Qwen3.8 Flash Next' });
   assert.equal(matchAnalysis({ id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', providerID: 'p' }, [next]), null);
 });
+
+test('canonical metadata requires full identity agreement with the provider id', () => {
+  const qwen = aa({ id: 'aa-qwen', slug: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B' });
+  assert.equal(
+    matchAnalysis(
+      { id: 'qwen4-35b-a3b-uncensored', name: 'Qwen4 35B A3B Uncensored', providerID: 'p', metadata: { canonical_slug: 'qwen4-35b-a3b' } },
+      [qwen],
+    ),
+    null,
+  );
+
+  const astra = aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra (Max)' });
+  assert.equal(
+    matchAnalysis(
+      { id: 'gpt-6.3-astra-latest', name: 'GPT-6.3 Astra Latest', providerID: 'p', metadata: { canonical_slug: 'gpt-6.3-astra' } },
+      [astra],
+    ),
+    null,
+  );
+});
+
+test('only evidenced routing wrappers are erased, in their verified forms', () => {
+  const record = aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra (Max)' });
+  for (const id of ['gpt-6.3-astra@free', 'gpt-6.3-astra@batch', 'gpt-6.3-astra:eu', 'gpt-free-6.3-astra', 'gpt-6.3-astra-current', 'gpt-6.3-astra-default']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [record]), null, id);
+  }
+  for (const id of ['gpt-6.3-astra@eu', 'gpt-6.3-astra@us', 'gpt-6.3-astra:batch', 'gpt-6.3-astra:free', 'gpt-6.3-astra-free', 'gpt-6.3-astra-api', 'gpt-6.3-astra:free[1m]']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [record])?.record, record, id);
+  }
+});
+
+test('ambiguous aliases stay ambiguous after verified wrapper removal', () => {
+  const lingA = aa({ id: 'aa-ling-a', slug: 'ling-3-1-flash', name: 'Ling 3.1 Flash 1019', releaseDate: '2026-10-22' });
+  const lingB = aa({ id: 'aa-ling-b', slug: 'ling-3-1-flash-1001', name: 'Ling 3.1 Flash', releaseDate: '2026-10-01' });
+  assert.equal(matchAnalysis({ id: 'ling-3.1-flash-free', name: 'Ling 3.1 Flash Free', providerID: 'p' }, [lingA, lingB]), null);
+  assert.equal(matchAnalysis({ id: 'ling-3.1-flash:batch', name: 'Ling 3.1 Flash', providerID: 'p' }, [lingA, lingB]), null);
+  assert.equal(matchAnalysis({ id: 'ling-3.1-flash-free', name: 'Ling 3.1 Flash Free', providerID: 'p' }, [lingA])?.record, lingA);
+
+  const stepA = aa({ id: 'aa-step-a', slug: 'step-3-5-flash', name: 'Step 3.5 Flash 2603', releaseDate: '2026-04-02' });
+  const stepB = aa({ id: 'aa-step-b', slug: 'step-3-5-flash-0202', name: 'Step 3.5 Flash', releaseDate: '2026-02-02' });
+  assert.equal(matchAnalysis({ id: 'step-3.5-flash:batch', name: 'Step 3.5 Flash', providerID: 'p' }, [stepA, stepB]), null);
+
+  const dsSep = aa({ id: 'aa-ds-sep', slug: 'deepseek-v2-5-sep-2024', name: 'DeepSeek-V2.5', releaseDate: '2024-09-06' });
+  const dsDec = aa({ id: 'aa-ds-dec', slug: 'deepseek-v2-5', name: "DeepSeek-V2.5 (Dec '24)", releaseDate: '2024-12-10' });
+  assert.equal(matchAnalysis({ id: 'deepseek-v2.5@eu', name: 'DeepSeek V2.5', providerID: 'p' }, [dsSep, dsDec]), null);
+});
