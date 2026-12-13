@@ -99,6 +99,12 @@ export function ModelInspector(props: {
     const id = aaPending();
     return Boolean(id) && (props.store.aaIndex()?.byId.get(id)?.length ?? 0) > 1;
   });
+  const pendingUnresolvable = createMemo(() => {
+    const id = aaPending();
+    if (!id) return false;
+    const list = props.store.aaIndex()?.byId.get(id);
+    return !list || list.length !== 1;
+  });
 
   // A filter that hides the pending choice resets it, so Save can never use a hidden selection.
   createEffect(() => {
@@ -107,11 +113,18 @@ export function ModelInspector(props: {
     if (!aaOptions().some((option) => option.id === pending)) setAaPending("");
   });
 
+  let aaSaveSeq = 0;
   async function handleAaSave(id: string) {
+    const targetRef = ref();
+    const target = { providerID: props.model.providerID, modelID: props.model.id };
+    const stillCurrent = () => ref() === targetRef;
+    const saveSeq = ++aaSaveSeq;
     setAaSaving(true);
     setAaError("");
     try {
-      await props.store.updateSettings({ aaMatch: { providerID: props.model.providerID, modelID: props.model.id, id } });
+      await props.store.updateSettings({ aaMatch: { providerID: target.providerID, modelID: target.modelID, id } });
+      // A save finishing after a row change must not touch the new row's picker.
+      if (!stillCurrent()) return;
       setAaPending(id);
       props.ctx.toast.show({
         variant: "success",
@@ -122,9 +135,11 @@ export function ModelInspector(props: {
       });
       setAaPanelOpen(false);
     } catch (error: any) {
+      if (!stillCurrent()) return;
       setAaError(error?.message || "Could not save the AA match.");
     } finally {
-      setAaSaving(false);
+      // Only the latest started save clears the shared saving flag (even across rows).
+      if (saveSeq === aaSaveSeq) setAaSaving(false);
     }
   }
 
@@ -638,14 +653,18 @@ export function ModelInspector(props: {
                   </For>
                 </select>
               </label>
-              <Show when={pendingAmbiguous()}>
-                <div class="ms-alert ms-alert-warn">That AA ID is used by multiple records in current AA data, so it cannot resolve to one config.</div>
+              <Show when={pendingUnresolvable()}>
+                <div class="ms-alert ms-alert-warn">
+                  {pendingAmbiguous()
+                    ? "That AA ID is used by multiple records in current AA data, so it cannot resolve to one config."
+                    : "That AA ID is not in current AA data, so it cannot be saved. Use automatic matching to clear it."}
+                </div>
               </Show>
               <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
                 <button
                   type="button"
                   class="ms-btn ms-btn-sm ms-btn-primary"
-                  disabled={aaSaving() || !aaPending() || pendingAmbiguous()}
+                  disabled={aaSaving() || !aaPending() || pendingUnresolvable()}
                   onClick={() => void handleAaSave(aaPending())}
                 >
                   {aaSaving() ? "Saving…" : "Save AA match"}

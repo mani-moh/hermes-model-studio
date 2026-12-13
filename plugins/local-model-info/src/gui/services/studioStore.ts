@@ -209,6 +209,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   let aaSeq = 0;
   let analysisLoadedAt = 0;
   let settingsUpdatesInFlight = 0;
+  let settingsLoadSeq = 0;
+  let settingsMutationSeq = 0;
   let migratedLegacyDb = false;
   const verificationLifetime = new AbortController();
 
@@ -328,16 +330,21 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }
 
   async function loadSettings(force = false) {
+    const loadSeq = ++settingsLoadSeq;
+    const mutationAtStart = settingsMutationSeq;
     try {
       // A signaled call bypasses the Hermes host's read-only dedupe, which could
       // otherwise resolve a settingsUpdated event with a pre-change snapshot.
       const res = await client.settingsGet({}, force ? { ...locationOpt, signal: new AbortController().signal } : locationOpt);
       if (res && typeof res === "object") {
+        // Discard responses superseded by a newer load or overtaken by a successful
+        // local update while in flight; retained settings stay the newest known.
+        if (loadSeq !== settingsLoadSeq || mutationAtStart !== settingsMutationSeq) return;
         const loaded = res as StudioSettings;
         setSettings({ ...DEFAULT_SETTINGS, ...loaded, aaMatches: loaded.aaMatches ?? {} });
       }
     } catch {
-      // ignore
+      // ignore; current settings (including newer successful updates) are retained
     }
   }
 
@@ -355,7 +362,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     } finally {
       settingsUpdatesInFlight--;
     }
-    if (res) setSettings({ ...res, aaMatches: res.aaMatches ?? prev.aaMatches ?? {} });
+    if (res) {
+      settingsMutationSeq++;
+      setSettings({ ...res, aaMatches: res.aaMatches ?? prev.aaMatches ?? {} });
+    }
     if (patch.aaUsePro !== undefined && patch.aaUsePro !== prev.aaUsePro) {
       void loadAnalysis(false, true);
     }

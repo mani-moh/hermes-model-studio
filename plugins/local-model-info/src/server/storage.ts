@@ -3,6 +3,7 @@ import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeMod
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { isEndpointMode, type ModelEndpointMode } from "../shared/endpoints.js";
+import { modelRef } from "../shared/explorer.js";
 
 const SETTINGS_KEY = "studio:settings:v1";
 const MODEL_ENDPOINTS_KEY = "studio:model-endpoints:v1";
@@ -23,16 +24,26 @@ function boundedId(value: unknown, max: number, allowEmpty = false): string | nu
 function sanitizeAaMatches(raw: unknown): Record<string, string> {
   if (!isRecord(raw)) return {};
   const matches: Record<string, string> = {};
+  let accepted = 0;
   for (const [ref, value] of Object.entries(raw)) {
-    if (Object.keys(matches).length >= AA_MATCHES_LIMIT) break;
+    if (accepted >= AA_MATCHES_LIMIT) break;
     const aaId = boundedId(value, 512);
     if (!aaId || ref.length > 2048 || CONTROL_CHARS.test(ref)) continue;
+    let providerID: string;
+    let modelID: string;
     try {
       const parsed = JSON.parse(ref) as unknown;
       if (!Array.isArray(parsed) || parsed.length !== 2) continue;
-      if (!boundedId(parsed[0], 128) || !boundedId(parsed[1], 1024)) continue;
+      const provider = boundedId(parsed[0], 128);
+      const model = boundedId(parsed[1], 1024);
+      if (!provider || !model) continue;
+      providerID = provider;
+      modelID = model;
     } catch { continue; }
-    matches[ref] = aaId;
+    const canonical = modelRef({ providerID, id: modelID });
+    if (canonical.length > 2048) continue;
+    if (!(canonical in matches)) accepted++;
+    matches[canonical] = aaId;
   }
   return matches;
 }
@@ -45,7 +56,14 @@ function validateAaMatch(value: unknown): AAMatchPatch {
   const providerID = boundedId(value.providerID, 128);
   const modelID = boundedId(value.modelID, 1024);
   const id = boundedId(value.id, 512, true);
-  if (!providerID || !modelID || id === null) throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  // Only exactly empty id clears; whitespace-only ids would sanitize away silently.
+  if (!providerID || !modelID || id === null || (id !== "" && !id.trim())) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
+  // Reject refs whose canonical serialization exceeds the stored-key bound instead of dropping them later.
+  if (modelRef({ providerID, id: modelID }).length > 2048) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
   return { providerID, modelID, id };
 }
 const INVALID_DUBIAS_LABELS = new Set(["暂不可评分", "不像语言模型回答"]);
@@ -292,7 +310,7 @@ export class StudioStore {
       const aaMatches = { ...(current.aaMatches ?? {}) };
       if (aaMatch !== undefined) {
         const valid = validateAaMatch(aaMatch);
-        const ref = JSON.stringify([valid.providerID, valid.modelID]);
+        const ref = modelRef({ providerID: valid.providerID, id: valid.modelID });
         if (valid.id) {
           if (!(ref in aaMatches) && Object.keys(aaMatches).length >= AA_MATCHES_LIMIT) {
             throw Object.assign(new Error("AA match limit reached."), { code: "invalid_input" });
@@ -311,10 +329,11 @@ export class StudioStore {
         },
         this.defaults,
       );
-      this.settingsCache = merged;
+      // Persist before caching: a failed write must surface and leave current settings intact.
       if (this.backend) {
-        await this.backend.set(SETTINGS_KEY, merged).catch(() => {});
+        await this.backend.set(SETTINGS_KEY, merged);
       }
+      this.settingsCache = merged;
       return merged;
     });
   }
