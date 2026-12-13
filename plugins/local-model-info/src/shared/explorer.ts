@@ -31,7 +31,6 @@ export const modelRef = (model: { readonly providerID: string; readonly id: stri
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-const ignoredIdentityTokens = new Set(["api", "current", "default", "free", "online"]);
 const variantIdentityTokens = new Set([
   "base",
   "chat",
@@ -82,15 +81,19 @@ const compactReleaseDate = (value: unknown): string | null => {
   return match && validDate(match[1], match[2], match[3]) ? `${match[1]}${match[2]}${match[3]}` : null;
 };
 
-// Only these exact trailing wrappers are routing/context markers, never model
-// identity; effort suffixes such as :thinking are intentionally not listed.
-const trailingWrapper = /(?:[:@](?:batch|tee|e2ee|free|eu|us|apac)|\[(?:1m|aistudio|aistuidio)\]|_(?:1m|aistudio|aistuidio)_)$/i;
+// Only evidenced routing wrappers are erased, each in its verified form and
+// only at the very end (stackable). Colon flags and @regions are distinct
+// lists; unverified cross-forms (@free, :eu, …) and inner tokens stay.
+const trailingWrapper =
+  /(?:\:(?:batch|tee|e2ee|free)|@(?:eu|us|apac)|\[(?:1m|aistudio|aistuidio)\]|_(?:1m|aistudio|aistuidio)_|-(?:free|api))$/i;
 
-const suffixOf = (value: string): string => {
-  let suffix = value.slice(value.lastIndexOf("/") + 1);
-  while (trailingWrapper.test(suffix)) suffix = suffix.replace(trailingWrapper, "");
-  return suffix;
+const stripTrailingWrappers = (value: string): string => {
+  let result = value;
+  while (trailingWrapper.test(result)) result = result.replace(trailingWrapper, "");
+  return result;
 };
+
+const suffixOf = (value: string): string => stripTrailingWrappers(value.slice(value.lastIndexOf("/") + 1));
 
 // Verified provider spellings whose date-like segment is not a version
 // (public source metadata); kept explicit instead of guessing at dates.
@@ -137,12 +140,11 @@ function identityTokens(value: unknown): IdentityProfile {
         dates.add(token);
         return false;
       }
-      return !ignoredIdentityTokens.has(token);
+      return true;
     })
     // Split attached spellings (gpt5, 4o, 32b) into letter/digit chunks so they
     // compare equal to hyphenated forms without merging distinct numbers.
-    .flatMap((token) => token.replace(/^v(?=\d)/, "").match(/[a-z]+|\d+/g) ?? [token])
-    .filter((token) => !ignoredIdentityTokens.has(token));
+    .flatMap((token) => token.replace(/^v(?=\d)/, "").match(/[a-z]+|\d+/g) ?? [token]);
   const familyToken = tokens.find((token) => /[a-z]/.test(token));
   const numbers = new Set<string>();
   const numberSeq: string[] = [];
@@ -172,16 +174,16 @@ function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): strin
   if (typeof canonical === "string" && canonical.trim()) {
     const modelIdentity = identityTokens(model.id);
     const canonicalIdentity = identityTokens(canonical);
+    const sameTokens =
+      modelIdentity.tokens.size === canonicalIdentity.tokens.size &&
+      [...modelIdentity.tokens].every((token) => canonicalIdentity.tokens.has(token));
     const sameNumbers = modelIdentity.numberSig === canonicalIdentity.numberSig;
-    const sameVariants =
-      modelIdentity.variants.size === canonicalIdentity.variants.size &&
-      [...modelIdentity.variants].every((token) => canonicalIdentity.variants.has(token));
     const datesCompatible =
       modelIdentity.dates.size === 0 ||
       canonicalIdentity.dates.size === 0 ||
       (modelIdentity.dates.size === canonicalIdentity.dates.size &&
         [...modelIdentity.dates].every((date) => canonicalIdentity.dates.has(date)));
-    if (modelIdentity.family === canonicalIdentity.family && sameNumbers && sameVariants && datesCompatible) values.push(canonical);
+    if (sameTokens && sameNumbers && datesCompatible) values.push(canonical);
   }
   return values;
 }
@@ -359,6 +361,31 @@ export function matchAnalysis(
     }
     // Guarded out (dated snapshot, slug tokens, or date conflict): fall through
     // to the equivalent-identity path, which applies the same guards.
+  }
+
+  // The same bare key may map to several records once verified wrappers are
+  // removed; surface that ambiguity here, before eligibility filtering can
+  // manufacture a unique winner. A real exact hit above keeps priority.
+  const strippedMatches = new Map<AAModelRecord, IdentityProfile[]>();
+  identities.forEach((value, i) => {
+    const stripped = stripTrailingWrappers(value);
+    for (const candidate of [stripped, stripped.slice(stripped.lastIndexOf("/") + 1)]) {
+      const set = index.exact.get(normalizeName(candidate));
+      if (!set) continue;
+      for (const record of set) {
+        const list = strippedMatches.get(record) ?? [];
+        list.push(identityProfiles[i]);
+        strippedMatches.set(record, list);
+      }
+    }
+  });
+  if (strippedMatches.size > 1) return null;
+  if (strippedMatches.size === 1) {
+    const [only, profiles] = [...strippedMatches.entries()][0];
+    const entry = index.entries.get(only);
+    if (entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))) {
+      return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
+    }
   }
 
   const modelProfiles = identitiesForModel(model).map(identityTokens);

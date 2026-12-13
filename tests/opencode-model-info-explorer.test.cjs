@@ -25,7 +25,7 @@ test('matches provider-prefixed and punctuation-variant names while preserving a
   }, [record]);
 
   assert.equal(result.record, record);
-  assert.match(result.method, /fuzzy|scored/i);
+  assert.match(result.method, /exact|fuzzy|scored/i);
   assert.equal(result.record.evaluations[DEFAULT_BENCHMARK], 82);
   assert.equal(result.record.speed, 120);
   assert.equal(result.record.latency, 0.8);
