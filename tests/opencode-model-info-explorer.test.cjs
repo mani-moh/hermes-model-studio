@@ -18,10 +18,10 @@ const aa = (overrides = {}) => ({
 test('matches provider-prefixed and punctuation-variant names while preserving all AA data', () => {
   const record = aa({ slug: 'openai/gpt-5.2', name: 'GPT 5.2' });
   const result = matchAnalysis({
-    id: 'gateway/gpt-5.2-latest',
-    name: 'GPT 5.2 latest',
+    id: 'gateway/gpt-5.2:batch',
+    name: 'GPT 5.2 batch',
     providerID: 'gateway',
-    metadata: { canonical_slug: 'openai/gpt-5.2-latest' },
+    metadata: { canonical_slug: 'openai/gpt-5.2:batch' },
   }, [record]);
 
   assert.equal(result.record, record);
@@ -109,10 +109,11 @@ test('does not match a mini variant to the plain model or vice versa', () => {
   assert.equal(matchAnalysis({ id: 'gpt-5-mini', name: 'GPT-5 Mini', providerID: 'p' }, [plain, mini])?.record, mini);
 });
 
-test('prefers a unique slug exact match over a colliding display-name alias', () => {
-  const dated = aa({ id: 'aa-dated', slug: 'qwen3-8-max-0803', name: 'Qwen3.8 Max' });
-  const plain = aa({ id: 'aa-plain', slug: 'qwen3-8-max', name: 'Qwen3.8 Max (0902)' });
-  assert.equal(matchAnalysis({ id: 'qwen3.8-max', name: 'Qwen3.8 Max', providerID: 'p' }, [dated, plain])?.record, plain);
+test('keeps shared exact aliases ambiguous instead of picking a slug winner', () => {
+  const dated = aa({ id: 'aa-dated', slug: 'qwen3-8-max-0803', name: 'Qwen3.8 Max', releaseDate: '2026-08-03' });
+  const plain = aa({ id: 'aa-plain', slug: 'qwen3-8-max', name: 'Qwen3.8 Max (0902)', releaseDate: '2026-09-02' });
+  assert.equal(matchAnalysis({ id: 'qwen3.8-max', name: 'Qwen3.8 Max', providerID: 'p' }, [dated, plain]), null);
+  assert.equal(matchAnalysis({ id: 'qwen3.8-max:batch', name: 'Qwen3.8 Max', providerID: 'p' }, [dated, plain]), null);
 
   const clone = { ...plain, id: 'aa-clone' };
   assert.equal(matchAnalysis({ id: 'qwen3.8-max', name: 'Qwen3.8 Max', providerID: 'p' }, [plain, clone]), null);
@@ -169,10 +170,12 @@ test('matches verified provider spellings without generalizing their date-like s
     small4,
   );
 
-  const large4 = aa({ id: 'aa-large4', slug: 'mistral-large-4', name: 'Mistral Large 4 (High)' });
+  const large4 = aa({ id: 'aa-large4', slug: 'mistral-large-4', name: 'Mistral Large 4 (High)', releaseDate: '2026-10-29' });
+  const large4Preview = aa({ id: 'aa-large4p', slug: 'mistral-large-4-preview', name: 'Mistral Large 4 Preview', releaseDate: '2026-10-06' });
+  // The -0 spelling conflicts between GA and preview evidence; keep it unresolved.
   assert.equal(
-    matchAnalysis({ id: 'mistralai/mistral-large-4-0', name: 'Mistral Large 4.0', providerID: 'p' }, [large4])?.record,
-    large4,
+    matchAnalysis({ id: 'mistralai/mistral-large-4-0', name: 'Mistral Large 4.0', providerID: 'p' }, [large4, large4Preview]),
+    null,
   );
 
   const small31 = aa({ id: 'aa-small31', slug: 'mistral-small-3-1', name: 'Mistral Small 3.1' });
@@ -227,4 +230,88 @@ test('matches verified official-release ID equivalents only as a fallback', () =
   // No generic -it/-pro/date stripping: unrelated equivalents stay unmatched.
   const gemma26 = aa({ id: 'aa-g26', slug: 'gemma-4-26b-a4b', name: 'Gemma 4 26B A4B' });
   assert.equal(matchAnalysis({ id: 'gemma-4-31b-it', name: 'Gemma 4 31B It', providerID: 'p' }, [gemma26]), null);
+});
+
+test('rejects extra identity words instead of scoring partial similarity', () => {
+  const plain = aa({ id: 'aa-qwen', slug: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B' });
+  assert.equal(matchAnalysis({ id: 'qwen4-35b-a3b-uncensored', name: 'Qwen4 35B A3B Uncensored', providerID: 'p' }, [plain]), null);
+
+  const uncensored = aa({ id: 'aa-qwen-u', slug: 'qwen4-35b-a3b-uncensored', name: 'Qwen4 35B A3B Uncensored' });
+  assert.equal(matchAnalysis({ id: 'qwen4-35b-a3b-uncensored', name: 'Qwen4 35B A3B Uncensored', providerID: 'p' }, [uncensored])?.record, uncensored);
+
+  const omni = aa({ id: 'aa-nem', slug: 'nemotron-3-nano-omni-30b-a3b', name: 'Nemotron 3 Nano Omni 30B A3B Reasoning' });
+  assert.equal(matchAnalysis({ id: 'nemotron-3-nano-30b-a3b', name: 'Nemotron 3 Nano 30B A3B', providerID: 'p' }, [omni]), null);
+});
+
+test('a display-name alias cannot erase preview from the slug', () => {
+  const record = aa({ id: 'aa-glite', slug: 'gemini-3-1-flash-lite-preview', name: 'Gemini 3.1 Flash-Lite' });
+  assert.equal(matchAnalysis({ id: 'gemini-3.1-flash-lite@eu', name: 'Gemini 3.1 Flash-Lite', providerID: 'p' }, [record]), null);
+  assert.equal(matchAnalysis({ id: 'google/gemini-3.1-flash-lite-preview', name: 'Gemini 3.1 Flash-Lite Preview', providerID: 'p' }, [record])?.record, record);
+});
+
+test('does not reduce a floating latest suffix to the plain edition', () => {
+  const plain = aa({ id: 'aa-mistral', slug: 'mistral-large', name: 'Mistral Large' });
+  assert.equal(matchAnalysis({ id: 'mistral-large-latest', name: 'Mistral Large Latest', providerID: 'p' }, [plain]), null);
+
+  const latest = aa({ id: 'aa-mistral-latest', slug: 'mistral-large-latest', name: 'Mistral Large Latest' });
+  assert.equal(matchAnalysis({ id: 'mistral-large-latest', name: 'Mistral Large Latest', providerID: 'p' }, [latest])?.record, latest);
+});
+
+test('matches compact and ISO release dates only on the exact recorded day', () => {
+  const nov = aa({ id: 'aa-nov', slug: 'gpt-4o', name: "GPT-4o (Nov '24)", releaseDate: '2024-11-20' });
+  const aug = aa({ id: 'aa-aug', slug: 'gpt-4o-2024-08-06', name: "GPT-4o (Aug '24)", releaseDate: '2024-08-06' });
+  const may = aa({ id: 'aa-may', slug: 'gpt-4o-2024-05-13', name: "GPT-4o (May '24)", releaseDate: '2024-05-13' });
+  const records = [nov, aug, may];
+  assert.equal(matchAnalysis({ id: 'gpt-4o-20240806', name: 'GPT-4o', providerID: 'p' }, records)?.record, aug);
+  assert.equal(matchAnalysis({ id: 'openai/gpt-4o-2024-11-20', name: 'GPT-4o', providerID: 'p' }, records)?.record, nov);
+  assert.equal(matchAnalysis({ id: 'gpt-4o-2024-05-13:batch', name: 'GPT-4o', providerID: 'p' }, records)?.record, may);
+  assert.equal(matchAnalysis({ id: 'gpt-4o-2024-05-15', name: 'GPT-4o', providerID: 'p' }, records), null);
+});
+
+test('a conflicting slug date blocks the match even through an undated name', () => {
+  const record = aa({ id: 'aa-c4', slug: 'claude-4-20251001', name: 'Claude 4', releaseDate: '2025-10-01' });
+  assert.equal(matchAnalysis({ id: 'claude-4-20251102', name: 'Claude 4', providerID: 'p' }, [record]), null);
+  assert.equal(matchAnalysis({ id: 'claude-4-2025-10-01', name: 'Claude 4', providerID: 'p' }, [record])?.record, record);
+});
+
+test('dated snapshot slugs do not absorb bare or differently dated releases', () => {
+  const pro = aa({ id: 'aa-dspro', slug: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro 0813 (Max)', releaseDate: '2026-08-13' });
+  assert.equal(matchAnalysis({ id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro', providerID: 'p' }, [pro]), null);
+  assert.equal(matchAnalysis({ id: 'deepseek/deepseek-v4-pro:batch', name: 'DeepSeek V4 Pro', providerID: 'p' }, [pro]), null);
+  assert.equal(matchAnalysis({ id: 'deepseek-v4-pro-0813', name: 'DeepSeek V4 Pro 0813', providerID: 'p' }, [pro])?.record, pro);
+  assert.equal(matchAnalysis({ id: 'deepseek-v4-pro-0411', name: 'DeepSeek V4 Pro 0411', providerID: 'p' }, [pro]), null);
+
+  const flash = aa({ id: 'aa-dsflash', slug: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash 0731 (Max)', releaseDate: '2026-07-31' });
+  assert.equal(matchAnalysis({ id: 'deepseek-v4-flash-0731', name: 'DeepSeek V4 Flash 0731', providerID: 'p' }, [flash])?.record, flash);
+  assert.equal(matchAnalysis({ id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', providerID: 'p' }, [flash]), null);
+
+  const april = aa({ id: 'aa-dsapr', slug: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', releaseDate: '2026-04-01' });
+  assert.equal(matchAnalysis({ id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro', providerID: 'p' }, [april])?.record, april);
+});
+
+test('canonical metadata must agree on ordered version digits', () => {
+  const record = aa({ id: 'aa-g25', slug: 'gpt-2.5', name: 'GPT-2.5' });
+  assert.equal(
+    matchAnalysis({ id: 'gpt-5.2', name: 'GPT-5.2', providerID: 'p', metadata: { canonical_slug: 'gpt-2.5' } }, [record]),
+    null,
+  );
+});
+
+test('matches verified Ergo and Muse Glimmer release equivalents only', () => {
+  const ergo = aa({ id: 'aa-ergo', slug: 'amazon-ergo', name: 'Amazon Ergo', releaseDate: '2026-12-01' });
+  for (const id of ['amazon/ergo-1.0', 'ergo-1.0', 'amazon-ergo-1.0', 'amazon/ergo-1.0:free']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [ergo])?.record, ergo, id);
+  }
+  assert.equal(matchAnalysis({ id: 'amazon/ergo-2.0', name: 'Amazon Ergo 2.0', providerID: 'p' }, [ergo]), null);
+
+  const glimmer = aa({ id: 'aa-glimmer', slug: 'muse-glimmer', name: 'Muse Glimmer (High)', releaseDate: '2026-08-10' });
+  for (const id of ['meta/muse-glimmer-30b', 'muse-glimmer-30b']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [glimmer])?.record, glimmer, id);
+  }
+  assert.equal(matchAnalysis({ id: 'meta/muse-glimmer-31b', name: 'Muse Glimmer 31B', providerID: 'p' }, [glimmer]), null);
+});
+
+test('does not absorb a plain flash record into Flash Next', () => {
+  const next = aa({ id: 'aa-fn', slug: 'qwen3-8-flash-next', name: 'Qwen3.8 Flash Next' });
+  assert.equal(matchAnalysis({ id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', providerID: 'p' }, [next]), null);
 });
