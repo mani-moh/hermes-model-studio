@@ -554,7 +554,7 @@ class StudioService:
             # Filter = OpenCode chat-registry semantics: not deprecated, not image/video type,
             # text output when modalities are known; tool_call is NOT required (OpenCode lists
             # tool-less chat models too, e.g. perplexity/sonar).
-            _builtin_sources = (("openrouter", "openrouter"), ("kilocode", "kilo"), ("requesty", "requesty"))
+            _builtin_sources = (("openrouter", "openrouter"), ("kilocode", "kilo"), ("requesty", "requesty"), ("gemini", "google"), ("nvidia", "nvidia"), ("zai", "zai"))
             _needs_supplement = any(pid in providers and ("custom:" + pid) not in entries for pid, _src in _builtin_sources)
             if _needs_supplement:
                 try:

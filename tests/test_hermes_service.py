@@ -523,10 +523,43 @@ class ServiceTests(unittest.TestCase):
             "plain-model@eu": entry("plain-model@eu"),
             "plain-deprecated": entry("plain-deprecated", status="deprecated"),
         }
+        # gemini (models.dev "google": Hermes slug gemini maps to google,
+        # agent/models_dev.py PROVIDER_TO_MODELS_DEV). Gemma pair is in
+        # _GOOGLE_HIDDEN_MODELS upstream -> _should_hide must drop them;
+        # robotics id is absent from the cache entirely (nothing to add).
+        google_models = {
+            "deep-research-max-preview-04-2026": entry("deep-research-max-preview-04-2026"),
+            "deep-research-preview-04-2026": entry("deep-research-preview-04-2026"),
+            "gemini-3.1-pro-preview-customtools": entry("gemini-3.1-pro-preview-customtools"),
+            "gemma-4-26b-a4b-it": entry("gemma-4-26b-a4b-it"),
+            "gemma-4-31b-it": entry("gemma-4-31b-it"),
+            "gemini-old": entry("gemini-old", status="deprecated"),
+            "gemini-pic": entry("gemini-pic", type="image"),
+        }
+        nvidia_models = {
+            "google/google-paligemma": entry("google/google-paligemma", tool_call=False),
+            "nvidia/chat-one": entry("nvidia/chat-one"),
+            "nvidia/native-one": entry("nvidia/native-one"),
+            "nvidia/pic": entry("nvidia/pic", type="image", modalities={"input": ["text"], "output": ["image"]}),
+            "nvidia/old-deprecated": entry("nvidia/old-deprecated", status="deprecated"),
+        }
+        zai_models = {
+            "glm-4-32b-0414-128k": entry("glm-4-32b-0414-128k"),
+            "glm-4.5v": entry("glm-4.5v"),
+            "glm-4.6v": entry("glm-4.6v"),
+            "glm-4.6v-flash": entry("glm-4.6v-flash"),
+            "glm-4.7-flash": entry("glm-4.7-flash"),
+            "glm-4.7-flashx": entry("glm-4.7-flashx"),
+            "glm-old": entry("glm-old", status="deprecated"),
+            "glm-pic": entry("glm-pic", type="image"),
+        }
         registry = {
             "openrouter": {"name": "OpenRouter", "api": "https://openrouter.ai/api/v1", "env": ["OPENROUTER_API_KEY"], "models": models},
             "kilo": {"name": "Kilo Code", "api": "https://api.kilo.ai/api/gateway", "models": kilo_models},
             "requesty": {"name": "Requesty", "api": "https://router.requesty.ai/v1", "models": req_models},
+            "google": {"name": "Google", "api": "https://generativelanguage.googleapis.com/v1beta", "models": google_models},
+            "nvidia": {"name": "NVIDIA", "api": "https://integrate.api.nvidia.com/v1", "models": nvidia_models},
+            "zai": {"name": "ZAI", "api": "https://api.z.ai/api/paas/v4", "models": zai_models},
         }
 
         def fetch_models_dev(force_refresh=False, *, allow_network=True):
@@ -536,7 +569,7 @@ class ServiceTests(unittest.TestCase):
             return copy.deepcopy(registry)
 
         def should_hide(provider, mid):
-            return mid == "vendor/noise-thing"
+            return mid == "vendor/noise-thing" or (provider == "gemini" and mid in ("gemma-4-26b-a4b-it", "gemma-4-31b-it"))
 
         return fetch_models_dev, should_hide, calls
 
@@ -552,6 +585,9 @@ class ServiceTests(unittest.TestCase):
             {"slug": "openrouter", "name": "OpenRouter", "is_user_defined": False, "models": ["vendor/stale-contributor"], "capabilities": {"vendor/stale-contributor": {"context_window": 64000}}, "pricing": {}},
             {"slug": "kilocode", "name": "Kilo Code", "is_user_defined": False, "models": ["vendor/kilo-stale"], "capabilities": {}, "pricing": {}},
             {"slug": "requesty", "name": "Requesty", "is_user_defined": False, "models": ["plain-native"], "capabilities": {}, "pricing": {}},
+            {"slug": "gemini", "name": "Gemini", "is_user_defined": False, "models": ["gemini-native-one"], "capabilities": {}, "pricing": {}},
+            {"slug": "nvidia", "name": "NVIDIA", "is_user_defined": False, "models": ["nvidia/native-one"], "capabilities": {"nvidia/native-one": {"context_window": 32000}}, "pricing": {}},
+            {"slug": "zai", "name": "ZAI", "is_user_defined": False, "models": ["glm-native-one"], "capabilities": {}, "pricing": {}},
             {"slug": "custom:proxy", "name": "Proxy", "is_user_defined": True, "models": ["vendor/beta"], "capabilities": {}, "pricing": {}},
         ]}
         agent = types.ModuleType("agent")
@@ -639,6 +675,57 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(all(allow is False for allow in calls), calls)
         self.assertEqual(self.backend.writes, 0)
 
+    def test_gemini_nvidia_zai_cached_catalogs_supplement_native_rows(self):
+        # gemini <- models.dev "google" (PROVIDER_TO_MODELS_DEV: gemini->google):
+        # the 3 supplementable preview ids land; gemma-4-* stay hidden via
+        # _should_hide; deprecated/image filtered. nvidia: google-paligemma
+        # (tool-less chat) lands, native row keeps its own metadata. zai: the
+        # 6 supplementable glm ids land. Native rows never overwritten; a
+        # duplicate id under custom:proxy stays allowed (per-provider dedupe).
+        fetch, hide, calls = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertNotEqual(catalog.get("ok"), False, catalog)
+        by_provider = {}
+        for m in catalog["models"]:
+            by_provider.setdefault(m["providerID"], set()).add(m["id"])
+        self.assertEqual(by_provider.get("gemini"), {"deep-research-max-preview-04-2026", "deep-research-preview-04-2026", "gemini-3.1-pro-preview-customtools", "gemini-native-one"}, by_provider.get("gemini"))
+        self.assertEqual(by_provider.get("nvidia"), {"google/google-paligemma", "nvidia/chat-one", "nvidia/native-one"}, by_provider.get("nvidia"))
+        self.assertEqual(by_provider.get("zai"), {"glm-4-32b-0414-128k", "glm-4.5v", "glm-4.6v", "glm-4.6v-flash", "glm-4.7-flash", "glm-4.7-flashx", "glm-native-one"}, by_provider.get("zai"))
+        # Native wins: inventory context preserved, not the cached 200000.
+        native_nv = next(m for m in catalog["models"] if m["providerID"] == "nvidia" and m["id"] == "nvidia/native-one")
+        self.assertEqual(native_nv["limit"]["context"], 32000)
+        paligemma = next(m for m in catalog["models"] if m["id"] == "google/google-paligemma")
+        self.assertEqual(paligemma["providerID"], "nvidia")
+        self.assertIn("high", paligemma["variants"])
+        self.assertTrue(all(allow is False for allow in calls), calls)
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_gemini_nvidia_zai_supplement_skipped_for_custom_twin(self):
+        # A configured custom:<slug> twin owns its catalog: supplement skipped
+        # for that slug only; other built-ins still widen.
+        fetch, hide, _ = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        self.backend.doc["providers"]["gemini"] = {"api": "https://generativelanguage.googleapis.com/v1beta", "key_env": "GOOGLE_API_KEY", "name": "Gemini"}
+        self.backend.doc["providers"]["zai"] = {"api": "https://api.z.ai/api/paas/v4", "key_env": "GLM_API_KEY", "name": "ZAI"}
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertNotEqual(catalog.get("ok"), False, catalog)
+        gemini_ids = {m["id"] for m in catalog["models"] if m["providerID"] == "gemini"}
+        self.assertNotIn("deep-research-max-preview-04-2026", gemini_ids)
+        self.assertNotIn("deep-research-preview-04-2026", gemini_ids)
+        self.assertNotIn("gemini-3.1-pro-preview-customtools", gemini_ids)
+        zai_ids = {m["id"] for m in catalog["models"] if m["providerID"] == "zai"}
+        self.assertNotIn("glm-4.5v", zai_ids)
+        # nvidia has no twin: still supplemented.
+        self.assertIn("google/google-paligemma", {m["id"] for m in catalog["models"] if m["providerID"] == "nvidia"})
+        self.assertEqual(self.backend.writes, 0)
+
     def test_builtin_supplement_absent_when_native_row_absent(self):
         # No native payload row for a built-in -> supplement must not invent a
         # provider row (absent guard).
@@ -652,7 +739,7 @@ class ServiceTests(unittest.TestCase):
         modules["hermes_cli.inventory"] = inventory
         with patch.dict(sys.modules, modules):
             catalog = self.service.call("catalog", {})
-        self.assertEqual([m for m in catalog["models"] if m["providerID"] in ("openrouter", "kilocode", "requesty")], [])
+        self.assertEqual([m for m in catalog["models"] if m["providerID"] in ("openrouter", "kilocode", "requesty", "gemini", "nvidia", "zai")], [])
 
 
 if __name__ == "__main__":
