@@ -382,8 +382,10 @@ class ServiceTests(unittest.TestCase):
             return {"providers": [{"slug": "mixed", "name": "Mixed", "is_user_defined": True, "models": ["one"], "capabilities": {"one": {"context_window": 1000}}, "pricing": {}}]}
         inventory.build_models_payload = build
         backend_mod = types.ModuleType("hermes_cli.config_backend")
+        # Real FileBackend: cache_version(home, version) / version(home) both 1-arg home.
         backend_mod.get_config_backend = lambda: types.SimpleNamespace(
-            cache_version=lambda home: (self.backend.revision,))
+            version=lambda home: (self.backend.revision,),
+            cache_version=lambda home, version: (*version, "digest"))
         return inventory, backend_mod
 
     def test_live_branch_second_call_hits_memo(self):
@@ -396,6 +398,18 @@ class ServiceTests(unittest.TestCase):
             second = self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(first, second)
             self.assertEqual(len(calls), 1, "second live-branch call must hit the memo")
+
+    def test_live_branch_version_change_invalidates(self):
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        calls = []
+        inventory, backend_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 1)
+            self.backend.revision += 1
+            self.service._catalog(session_id=None, workspace=None)
+            self.assertEqual(len(calls), 2, "backend version change must miss the memo")
 
     def test_live_branch_stat_change_invalidates(self):
         self.host._backend = None

@@ -414,7 +414,8 @@ class StudioService:
                 # cache_version, reachable only via host.backend(). Any
                 # failure bypasses (today's no-cache behavior).
                 try:
-                    version = self.host.backend().cache_version(home)
+                    backend = self.host.backend()
+                    version = backend.cache_version(home, backend.version(home))
                 except Exception:
                     return None
                 config_component = ("backend", version)
