@@ -77,3 +77,131 @@ test('does not collapse distinct numeric model versions during fuzzy matching', 
   ]);
   assert.equal(result, null);
 });
+
+test('matches attached family-digit spellings deterministically', () => {
+  const gpt5 = aa({ id: 'aa-gpt-5', slug: 'gpt-5', name: 'GPT-5' });
+  assert.equal(matchAnalysis({ id: 'gpt5', name: 'GPT5', providerID: 'p' }, [gpt5])?.record, gpt5);
+
+  const qwen = aa({ id: 'aa-qwen3-32b', slug: 'qwen3-32b', name: 'Qwen3 32B' });
+  assert.equal(matchAnalysis({ id: 'qwen-3-32b', name: 'Qwen-3 32B', providerID: 'p' }, [qwen])?.record, qwen);
+
+  const gpt4oMini = aa({ id: 'aa-gpt-4o-mini', slug: 'gpt-4o-mini', name: 'GPT-4o Mini' });
+  assert.equal(matchAnalysis({ id: 'openai/gpt4o-mini', name: 'GPT4o Mini', providerID: 'p' }, [gpt4oMini])?.record, gpt4oMini);
+});
+
+test('matches a version written without the v prefix', () => {
+  const record = aa({ id: 'aa-ds', slug: 'deepseek-v3.1', name: 'DeepSeek V3.1' });
+  assert.equal(matchAnalysis({ id: 'deepseek-3.1', name: 'DeepSeek 3.1', providerID: 'p' }, [record])?.record, record);
+});
+
+test('rejects reversed version numbers that share the same digits', () => {
+  const forward = aa({ id: 'aa-gpt-5-2', slug: 'gpt-5.2', name: 'GPT-5.2' });
+  const reversed = aa({ id: 'aa-gpt-2-5', slug: 'gpt-2.5', name: 'GPT-2.5' });
+  assert.equal(matchAnalysis({ id: 'gpt-2.5', name: 'GPT-2.5', providerID: 'p' }, [forward]), null);
+  assert.equal(matchAnalysis({ id: 'gpt-5.2', name: 'GPT-5.2', providerID: 'p' }, [reversed]), null);
+});
+
+test('does not match a mini variant to the plain model or vice versa', () => {
+  const plain = aa({ id: 'aa-gpt-5', slug: 'gpt-5', name: 'GPT-5' });
+  const mini = aa({ id: 'aa-gpt-5-mini', slug: 'gpt-5-mini', name: 'GPT-5 Mini' });
+  assert.equal(matchAnalysis({ id: 'gpt-5-mini', name: 'GPT-5 Mini', providerID: 'p' }, [plain]), null);
+  assert.equal(matchAnalysis({ id: 'gpt-5', name: 'GPT-5', providerID: 'p' }, [mini]), null);
+  assert.equal(matchAnalysis({ id: 'gpt-5-mini', name: 'GPT-5 Mini', providerID: 'p' }, [plain, mini])?.record, mini);
+});
+
+test('prefers a unique slug exact match over a colliding display-name alias', () => {
+  const dated = aa({ id: 'aa-dated', slug: 'qwen3-8-max-0803', name: 'Qwen3.8 Max' });
+  const plain = aa({ id: 'aa-plain', slug: 'qwen3-8-max', name: 'Qwen3.8 Max (0902)' });
+  assert.equal(matchAnalysis({ id: 'qwen3.8-max', name: 'Qwen3.8 Max', providerID: 'p' }, [dated, plain])?.record, plain);
+
+  const clone = { ...plain, id: 'aa-clone' };
+  assert.equal(matchAnalysis({ id: 'qwen3.8-max', name: 'Qwen3.8 Max', providerID: 'p' }, [plain, clone]), null);
+});
+
+test('rejects ambiguous shared aliases across releases', () => {
+  const first = aa({ id: 'aa-first', slug: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', releaseDate: '2025-09-29' });
+  const second = aa({ id: 'aa-second', slug: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', releaseDate: '2025-10-01' });
+  assert.equal(matchAnalysis({ id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', providerID: 'p' }, [first, second]), null);
+});
+
+test('strips only finite trailing provider wrappers, retaining effort suffixes', () => {
+  const cases = [
+    ['openai/gpt-5.6-luna:batch', aa({ id: 'aa-luna', slug: 'gpt-5-6-luna', name: 'GPT-5.6 Luna (Max)' })],
+    ['z-ai/glm-5.3-flash:tee', aa({ id: 'aa-glm', slug: 'glm-5-3-flash', name: 'GLM-5.3-Flash (Max)' })],
+    ['deepseek/deepseek-v4.1-flash:e2ee', aa({ id: 'aa-ds41', slug: 'deepseek-v4-1-flash', name: 'DeepSeek V4.1 Flash (Max)' })],
+    ['gemini-3.8-flash@eu', aa({ id: 'aa-g38', slug: 'gemini-3-8-flash', name: 'Gemini 3.8 Flash (High)' })],
+    ['gemini-3.8-flash@us', aa({ id: 'aa-g38', slug: 'gemini-3-8-flash', name: 'Gemini 3.8 Flash (High)' })],
+    ['gemini-3.8-flash@apac', aa({ id: 'aa-g38', slug: 'gemini-3-8-flash', name: 'Gemini 3.8 Flash (High)' })],
+    ['claude-fable-5.1[1m]', aa({ id: 'aa-fable', slug: 'claude-fable-5-1', name: 'Claude Fable 5.1 (Max)' })],
+    ['claude-fable-5.1_1m_', aa({ id: 'aa-fable', slug: 'claude-fable-5-1', name: 'Claude Fable 5.1 (Max)' })],
+    ['gemini-3.8-flash[aistudio]', aa({ id: 'aa-g38', slug: 'gemini-3-8-flash', name: 'Gemini 3.8 Flash (High)' })],
+    ['gemini-3.8-flash_aistudio_', aa({ id: 'aa-g38', slug: 'gemini-3-8-flash', name: 'Gemini 3.8 Flash (High)' })],
+    ['claude-haiku-5-5:free[1m]', aa({ id: 'aa-haiku', slug: 'claude-haiku-5-5', name: 'Claude Haiku 5.5 (Max)' })],
+  ];
+  for (const [id, record] of cases) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [record])?.record, record, id);
+  }
+
+  const low = aa({ id: 'aa-sol-low', slug: 'gpt-6-sol-low', name: 'GPT-6 Sol (Low)' });
+  const plain = aa({ id: 'aa-sol', slug: 'gpt-6-sol', name: 'GPT-6 Sol (Max)' });
+  assert.equal(matchAnalysis({ id: 'gpt-6-sol-low:batch', name: 'GPT-6 Sol Low', providerID: 'p' }, [low])?.record, low);
+  assert.equal(matchAnalysis({ id: 'gpt-6-sol-low:batch', name: 'GPT-6 Sol Low', providerID: 'p' }, [plain]), null);
+});
+
+test('rejects a conflicting eight-digit date but allows a one-sided date', () => {
+  const dated = aa({ id: 'aa-dated', slug: 'claude-sonnet-4-5-20251001', name: 'Claude Sonnet 4.5 20251001' });
+  assert.equal(
+    matchAnalysis({ id: 'claude-sonnet-4-5-20250929', name: 'Claude Sonnet 4.5', providerID: 'p' }, [dated]),
+    null,
+  );
+
+  const plain = aa({ id: 'aa-plain', slug: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' });
+  assert.equal(
+    matchAnalysis({ id: 'claude-sonnet-4-5-20250929', name: 'Claude Sonnet 4.5', providerID: 'p' }, [plain])?.record,
+    plain,
+  );
+});
+
+test('matches verified provider spellings without generalizing their date-like segments', () => {
+  const small4 = aa({ id: 'aa-small4', slug: 'mistral-small-4', name: 'Mistral Small 4 (Reasoning)' });
+  assert.equal(
+    matchAnalysis({ id: 'mistralai/mistral-small-2603', name: 'Mistral Small 2603', providerID: 'p' }, [small4])?.record,
+    small4,
+  );
+
+  const large4 = aa({ id: 'aa-large4', slug: 'mistral-large-4', name: 'Mistral Large 4 (High)' });
+  assert.equal(
+    matchAnalysis({ id: 'mistralai/mistral-large-4-0', name: 'Mistral Large 4.0', providerID: 'p' }, [large4])?.record,
+    large4,
+  );
+
+  const small31 = aa({ id: 'aa-small31', slug: 'mistral-small-3-1', name: 'Mistral Small 3.1' });
+  assert.equal(matchAnalysis({ id: 'mistralai/mistral-small-2603', name: 'Mistral Small 2603', providerID: 'p' }, [small31]), null);
+});
+
+test('splits an effort label written without a space before its parenthesis', () => {
+  const record = aa({ id: 'aa-sol', slug: 'gpt-6-sol', name: 'GPT-6 Sol(Low)' });
+  assert.equal(matchAnalysis({ id: 'gpt-6-sol-low', name: 'GPT-6 Sol Low', providerID: 'p' }, [record])?.record, record);
+});
+
+test('keeps provider :free wrappers matched to the base configuration', () => {
+  const record = aa({ id: 'aa-qwen4', slug: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', openrouterID: 'qwen/qwen4-35b-a3b' });
+  assert.equal(matchAnalysis({ id: 'qwen/qwen4-35b-a3b:free', name: 'Qwen4 35B A3B Free', providerID: 'qwen' }, [record])?.record, record);
+});
+
+test('does not match instruct models to the base model', () => {
+  const base = aa({ id: 'aa-llama', slug: 'llama-3.3-70b', name: 'Llama 3.3 70B' });
+  assert.equal(matchAnalysis({ id: 'llama-3.3-70b-instruct', name: 'Llama 3.3 70B Instruct', providerID: 'p' }, [base]), null);
+});
+
+test('an empty provider AA ID falls back, an unresolved nonempty one stays unmatched', () => {
+  const record = aa({ id: 'aa-gpt51', slug: 'gpt-5.1', name: 'GPT-5.1' });
+  assert.equal(
+    matchAnalysis({ id: 'gpt-5.1', name: 'GPT-5.1', providerID: 'p', metadata: { artificial_analysis_id: '' } }, [record])?.record,
+    record,
+  );
+  assert.equal(
+    matchAnalysis({ id: 'gpt-5.1', name: 'GPT-5.1', providerID: 'p', metadata: { artificial_analysis_id: 'not-an-aa-id' } }, [record]),
+    null,
+  );
+});
