@@ -244,6 +244,10 @@ export function ModelsTab(props: {
     Object.values(props.store.verifications).filter((r) => r.mismatch === "mismatch").length,
   );
   const aaMatchedCount = createMemo(() => props.store.rankedModels().filter((m) => m.analysis).length);
+  const aaScoredCount = createMemo(() => props.store.rankedModels().filter((m) => {
+    const score = m.analysis?.evaluations?.[DEFAULT_BENCHMARK];
+    return typeof score === "number" && Number.isFinite(score);
+  }).length);
 
   // Debounce the search box (150ms) so typing doesn't refilter on every keystroke.
   const [searchInput, setSearchInput] = createSignal(filters().query ?? "");
@@ -687,7 +691,8 @@ export function ModelsTab(props: {
           <span>
             Showing <strong>{models().length.toLocaleString()}</strong> of{" "}
             {(props.store.catalog()?.models.length ?? 0).toLocaleString()} models ·{" "}
-            {aaMatchedCount().toLocaleString()} AA matched
+            {aaMatchedCount().toLocaleString()} AA matched ·{" "}
+            {aaScoredCount().toLocaleString()} with Intelligence Index score
           </span>
           <span>{props.store.catalogStatus()}</span>
           <span role="status" class="ms-sr-only">

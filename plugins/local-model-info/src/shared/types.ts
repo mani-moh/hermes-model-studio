@@ -291,7 +291,20 @@ export interface StudioSettings {
   readonly defaultProviderScope: ConfigScope;
   readonly displayStyle: "slug" | "name";
   readonly providerDiscoverOverrides: Record<string, boolean>;
+  // Manual AA corrections keyed by modelRef(providerID, modelID); values are stable AA record IDs.
+  readonly aaMatches?: Record<string, string>;
 }
+
+// Single-entry settings patch: empty id returns that exact provider/model to automatic matching.
+export interface AAMatchPatch {
+  readonly providerID: string;
+  readonly modelID: string;
+  readonly id: string;
+}
+
+export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches">> & {
+  readonly aaMatch?: AAMatchPatch;
+};
 
 export interface CheckProgress {
   readonly ref: string;

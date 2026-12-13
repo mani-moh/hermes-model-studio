@@ -228,6 +228,16 @@ export const StudioRpc = Rpc.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          aaMatch: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              id: { type: "string", maxLength: 512 },
+            },
+            required: ["providerID", "modelID", "id"],
+            additionalProperties: false,
+          },
         },
         additionalProperties: false,
       },

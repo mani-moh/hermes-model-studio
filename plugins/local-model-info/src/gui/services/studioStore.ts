@@ -26,6 +26,7 @@ import type {
   ProviderSaveResult,
   ProviderTestResult,
   ProvidersListResponse,
+  SettingsUpdatePatch,
   StudioSettings,
   StyleClassificationResult,
   StyleTemplate,
@@ -93,7 +94,7 @@ export interface StudioClientState {
   loadVerifications: () => Promise<void>;
   loadStyleBank: () => Promise<void>;
   loadSettings: () => Promise<void>;
-  updateSettings: (patch: Partial<StudioSettings>) => Promise<StudioSettings>;
+  updateSettings: (patch: SettingsUpdatePatch) => Promise<StudioSettings>;
   connectAnalysis: (key: string) => Promise<{ readonly connected: boolean; readonly status?: string }>;
   toggleFavorite: (ref: string) => void;
   toggleCompare: (ref: string) => { readonly ok: boolean; readonly reason?: string };
@@ -135,6 +136,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   defaultProviderScope: "global",
   displayStyle: "slug",
   providerDiscoverOverrides: {},
+  aaMatches: {},
 };
 
 export interface StudioSessionTarget {
@@ -224,9 +226,18 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     const models = catalog()?.models ?? [];
     const records = analysis()?.models ?? [];
     const idx = aaIndex();
+    const manual = settings().aaMatches ?? {};
     if (!models.length) return [];
     if (!records.length || !idx) return models;
     return models.map((model) => {
+      const savedId = manual[modelRef(model)];
+      if (savedId) {
+        // Manual corrections resolve only a unique current AA record; stale/ambiguous IDs stay unmatched.
+        const exact = idx.byId.get(savedId) ?? [];
+        return exact.length === 1
+          ? { ...model, analysis: exact[0], matchMethod: "Manual correction", matchConfidence: 1 }
+          : model;
+      }
       const match = matchAnalysis(model, records, idx);
       return match
         ? { ...model, analysis: match.record, matchMethod: match.method, matchConfidence: match.confidence }
@@ -316,25 +327,35 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadSettings() {
+  async function loadSettings(force = false) {
     try {
-      const res = await client.settingsGet({}, locationOpt);
-      if (res && typeof res === "object") setSettings(res as StudioSettings);
+      // A signaled call bypasses the Hermes host's read-only dedupe, which could
+      // otherwise resolve a settingsUpdated event with a pre-change snapshot.
+      const res = await client.settingsGet({}, force ? { ...locationOpt, signal: new AbortController().signal } : locationOpt);
+      if (res && typeof res === "object") {
+        const loaded = res as StudioSettings;
+        setSettings({ ...DEFAULT_SETTINGS, ...loaded, aaMatches: loaded.aaMatches ?? {} });
+      }
     } catch {
       // ignore
     }
   }
 
-  async function updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+  async function updateSettings(patch: SettingsUpdatePatch): Promise<StudioSettings> {
     const prev = settings();
     settingsUpdatesInFlight++;
     let res: StudioSettings;
     try {
-      res = (await client.settingsUpdate(patch, locationOpt)) as StudioSettings;
+      // Never send an untrusted aaMatches map; single aaMatch entries merge server-side.
+      const { aaMatches: _ignored, ...wirePatch } = patch as SettingsUpdatePatch & { aaMatches?: unknown };
+      res = (await client.settingsUpdate(wirePatch, locationOpt)) as StudioSettings;
+      if ((res as { ok?: unknown } | null)?.ok === false) {
+        throw new Error((res as { message?: string }).message || "Settings update was rejected.");
+      }
     } finally {
       settingsUpdatesInFlight--;
     }
-    if (res) setSettings(res);
+    if (res) setSettings({ ...res, aaMatches: res.aaMatches ?? prev.aaMatches ?? {} });
     if (patch.aaUsePro !== undefined && patch.aaUsePro !== prev.aaUsePro) {
       void loadAnalysis(false, true);
     }
@@ -804,7 +825,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       unsubs.push(client.events.on("settingsUpdated", () => {
         const previousOverrides = JSON.stringify(settings().providerDiscoverOverrides);
         const localUpdate = settingsUpdatesInFlight > 0;
-        void loadSettings().then(() => {
+        void loadSettings(true).then(() => {
           if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
             void loadCatalog(false, false, true);
           }

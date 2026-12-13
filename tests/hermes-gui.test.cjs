@@ -721,7 +721,7 @@ test('manual AA pin resolves an ambiguous alias per provider, recomputes rank, a
   const pinned = enriched(store, 'p', 'shared');
   assert.equal(pinned.analysis.id, 'aa-two');
   assert.equal(pinned.matchMethod, 'Manual correction');
-  assert.equal(pinned.rank, 1, 'A measured zero score ranks; it is not treated as missing');
+  assert.equal(store.rankedModels().find(model => modelRefOf(model) === refOf('p', 'shared')).rank, 1, 'A measured zero score ranks; it is not treated as missing');
   assert.equal(enriched(store, 'q', 'shared').analysis, undefined, 'Pinning one provider leaves the other automatic');
 
   // A fresh settings read keeps the pin.
@@ -771,6 +771,7 @@ test('inspector pins an ambiguous AA entry through the filtered picker, keeps ef
   await flush();
   await click(rowFor(dialog, 'p/x'));
   await until(() => dialog.textContent.includes('No AA match'));
+  assert.equal(dialog.textContent.split('No AA match').length - 1, 1, 'AA card shows the unmatched state exactly once');
   assert.equal(elements(dialog).some(node => node.getAttribute('aria-label') === 'Artificial Analysis model for Fixture X'), false, 'Picker stays hidden until requested');
   const analysisCalls = h.calls.filter(call => call.params?.method === 'analysis').length;
 
@@ -780,6 +781,13 @@ test('inspector pins an ambiguous AA entry through the filtered picker, keeps ef
   await until(() => elements(select).some(node => node.localName === 'option' && node.textContent.includes('x-two')));
   assert.equal(elements(select).filter(node => node.localName === 'option' && node.textContent.includes('X One')).length, 0, 'Filter narrows the AA list');
   await input(select, 'aa-x2');
+
+  // Filtering the pending choice out of the list resets it; Save cannot use a hidden selection.
+  await input(field(dialog, 'Filter AA models for Fixture X'), 'no-such-aa');
+  await until(() => field(dialog, 'Artificial Analysis model for Fixture X').value === '');
+  assert.equal(button(dialog, 'Save AA match').disabled, true, 'Save is disabled once the pending choice is filtered out');
+  await input(field(dialog, 'Filter AA models for Fixture X'), 'x-two');
+  await input(field(dialog, 'Artificial Analysis model for Fixture X'), 'aa-x2');
 
   // A pending effort choice survives the correction save (same drawer).
   await input(field(dialog, 'Reasoning effort for Fixture X'), '2');

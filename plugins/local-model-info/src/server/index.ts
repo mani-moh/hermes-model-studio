@@ -1,4 +1,4 @@
-import type { ConfigScope, StudioSettings, VerificationRecord } from "../shared/types.js";
+import type { ConfigScope, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
 import { StudioRpc, rpc } from "../shared/rpc.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
@@ -438,7 +438,7 @@ const plugin = {
       settingsGet() {
         return store.getSettings();
       },
-      async settingsUpdate(input: Partial<StudioSettings>) {
+      async settingsUpdate(input: SettingsUpdatePatch) {
         const prev = await store.getSettings();
         const next = await store.updateSettings(input);
         service.syncSettingsCache(next);

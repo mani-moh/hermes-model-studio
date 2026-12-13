@@ -1,4 +1,4 @@
-import type { ConfigScope, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
+import type { AAMatchPatch, ConfigScope, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
@@ -11,6 +11,43 @@ const STYLE_BANK_KEY = "studio:style-bank:v1";
 const VERIFICATION_LIMIT = 5000;
 const STYLE_BANK_LIMIT = 500;
 const HISTORY_LIMIT = 10;
+const AA_MATCHES_LIMIT = 2000;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+function boundedId(value: unknown, max: number, allowEmpty = false): string | null {
+  if (typeof value !== "string" || value.length > max || CONTROL_CHARS.test(value)) return null;
+  if (!allowEmpty && !value.trim()) return null;
+  return value;
+}
+
+function sanitizeAaMatches(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const matches: Record<string, string> = {};
+  for (const [ref, value] of Object.entries(raw)) {
+    if (Object.keys(matches).length >= AA_MATCHES_LIMIT) break;
+    const aaId = boundedId(value, 512);
+    if (!aaId || ref.length > 2048 || CONTROL_CHARS.test(ref)) continue;
+    try {
+      const parsed = JSON.parse(ref) as unknown;
+      if (!Array.isArray(parsed) || parsed.length !== 2) continue;
+      if (!boundedId(parsed[0], 128) || !boundedId(parsed[1], 1024)) continue;
+    } catch { continue; }
+    matches[ref] = aaId;
+  }
+  return matches;
+}
+
+function validateAaMatch(value: unknown): AAMatchPatch {
+  if (!isRecord(value)) throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  if (Object.keys(value).some(key => key !== "providerID" && key !== "modelID" && key !== "id")) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
+  const providerID = boundedId(value.providerID, 128);
+  const modelID = boundedId(value.modelID, 1024);
+  const id = boundedId(value.id, 512, true);
+  if (!providerID || !modelID || id === null) throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  return { providerID, modelID, id };
+}
 const INVALID_DUBIAS_LABELS = new Set(["暂不可评分", "不像语言模型回答"]);
 
 export interface StorageBackendLike {
@@ -72,6 +109,7 @@ export function defaultSettings(options: PluginOptionsSnapshot): StudioSettings 
     defaultProviderScope: "global",
     displayStyle: options.displayStyle,
     providerDiscoverOverrides: {},
+    aaMatches: {},
   };
 }
 
@@ -94,6 +132,7 @@ function sanitizeSettings(raw: unknown, fallback: StudioSettings): StudioSetting
     defaultProviderScope: scope(raw.defaultProviderScope) ?? fallback.defaultProviderScope,
     displayStyle: style(raw.displayStyle) ?? fallback.displayStyle,
     providerDiscoverOverrides: overrides,
+    aaMatches: sanitizeAaMatches(raw.aaMatches),
   };
 }
 
@@ -245,14 +284,30 @@ export class StudioStore {
     return this.settingsCache;
   }
 
-  async updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+  async updateSettings(patch: SettingsUpdatePatch): Promise<StudioSettings> {
     return this.serialize(async () => {
       const current = await this.getSettings();
+      // aaMatches maps are never accepted from callers; only the validated single aaMatch entry merges.
+      const { aaMatch, ...rest } = patch ?? {};
+      const aaMatches = { ...(current.aaMatches ?? {}) };
+      if (aaMatch !== undefined) {
+        const valid = validateAaMatch(aaMatch);
+        const ref = JSON.stringify([valid.providerID, valid.modelID]);
+        if (valid.id) {
+          if (!(ref in aaMatches) && Object.keys(aaMatches).length >= AA_MATCHES_LIMIT) {
+            throw Object.assign(new Error("AA match limit reached."), { code: "invalid_input" });
+          }
+          aaMatches[ref] = valid.id;
+        } else {
+          delete aaMatches[ref];
+        }
+      }
       const merged = sanitizeSettings(
         {
           ...current,
-          ...patch,
-          providerDiscoverOverrides: patch.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+          ...rest,
+          providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+          aaMatches,
         },
         this.defaults,
       );

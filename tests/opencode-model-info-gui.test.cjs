@@ -879,7 +879,7 @@ test('unmatched models display an intelligence dash and obey the AA coverage fil
   await input(field(h.root, 'AA coverage'), 'no');
   assert.equal(modelRows(h).length, 1);
   const drawer = await inspect(h);
-  assert.match(drawer.textContent, /No unambiguous AA match/);
+  assert.match(drawer.textContent, /No AA match\./);
 });
 
 test('endpoint preference saves only the inspected model and refreshes metadata without detection calls', async t => {

@@ -441,6 +441,9 @@ test("Model Studio stylesheet keeps phone tables scrollable and controls reachab
   assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*66px;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*120px;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-toolbar\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*7;/);
+  // Overlay drawer sits above the phone toolbar (7) but below the submodal backdrop (10)
+  assert.match(css, /@container \(width < 1260px\)[\s\S]*\.ms-drawer\s*\{[^}]*z-index:\s*8;/);
+  assert.match(css, /\.ms-submodal-backdrop\s*\{[^}]*z-index:\s*10;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\);/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s+\.ms-search-wrap\s*\{[^}]*min-width:\s*0;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-header-left\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/);
