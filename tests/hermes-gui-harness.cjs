@@ -45,6 +45,8 @@ function atom(value) {
 
 async function createHermesHarness(options = {}) {
   const code = await (compiled ??= compile());
+  let now = options.now;
+  const TestDate = class extends Date { static now() { return now; } };
   const document = createDocument();
   document.head = document.createElement('head');
   document.appendChild(document.head);
@@ -130,7 +132,7 @@ async function createHermesHarness(options = {}) {
     useRef: value => ({ current: value }), useEffect: effect => { reactEffects.push(effect); } };
   const saved = new Map();
   const window = Object.assign(document.createElement('window'), { document, innerHeight: 800, innerWidth: 1024 });
-  const sandbox = vm.createContext({ document, window, HTMLHeadElement: class HTMLHeadElement {}, console, AbortController, AbortSignal, crypto: webcrypto,
+  const sandbox = vm.createContext({ document, window, HTMLHeadElement: class HTMLHeadElement {}, console, Date: options.now === undefined ? Date : TestDate, AbortController, AbortSignal, crypto: webcrypto,
     TextEncoder, TextDecoder, Response, Blob, URL, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval, clearInterval, queueMicrotask,
     fetch: options.fetch ?? (() => assert.fail('Hermes GUI tests must not download or call providers')),
     localStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) } });
@@ -163,6 +165,7 @@ async function createHermesHarness(options = {}) {
     return { node, dispose };
   }
   return { exports, ctx, native, sdk, state, calls, notices, registrations, settingsPages, confirms, data, settings, records, handlers, document, window, timers, saved,
+    setNow(value) { if (now === undefined) throw new Error('A fake clock must be enabled with the now option.'); now = value; },
     flush, plain, mountReact,
     mount(area, id) { const contribution = registrations.get(`${area}:${id}`); assert.ok(contribution, `Missing contribution: ${area}:${id}`); return mountReact(contribution.render()); },
     emit(event) { for (const fn of events.get('*') ?? []) fn(event); for (const fn of events.get(event.type) ?? []) fn(event); },

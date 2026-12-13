@@ -1223,9 +1223,9 @@ dialog.ms-studio-dialog summary:hover {
   }
 
   .ms-tab {
-    padding: 10px 8px;
+    padding: 10px 4px;
     font-size: 12px;
-    gap: 4px;
+    gap: 3px;
   }
 
   .ms-tab-count {
@@ -1239,13 +1239,50 @@ dialog.ms-studio-dialog summary:hover {
   }
 
   .ms-filter-rail {
-    inset-block-start: 92px;
+    inset-block-start: 120px;
   }
 
-  .ms-table,
-  .ms-table-providers,
-  .ms-table-verification {
+  /* Keep model/provider columns available through the table's horizontal scroller. */
+  .ms-models-layout .ms-table {
+    min-width: 660px;
+  }
+
+  .ms-table-providers {
+    min-width: 820px;
+  }
+
+  .ms-table-verification,
+  .ms-submodal .ms-table {
     min-width: 0;
+  }
+
+  .ms-models-layout .ms-col-hide-sm,
+  .ms-pane-pad .ms-col-hide-sm {
+    display: table-cell;
+  }
+
+  .ms-results-col > .ms-toolbar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .ms-results-col > .ms-toolbar .ms-search-wrap {
+    min-width: 0;
+  }
+
+  .ms-results-col > .ms-toolbar > .ms-select,
+  .ms-results-col > .ms-toolbar > .ms-btn:last-child {
+    width: 100%;
+  }
+
+  .ms-header-left {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .ms-tablist {
+    width: 100%;
   }
 
   .ms-submodal-backdrop {
@@ -1283,7 +1320,7 @@ dialog.ms-studio-dialog summary:hover {
 
 @media (pointer: coarse) {
   .ms-table-wrap {
-    touch-action: pan-y;
+    touch-action: pan-x pan-y;
   }
 
   .ms-btn {
@@ -1325,5 +1362,10 @@ dialog.ms-studio-dialog summary:hover {
   .ms-search-clear {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .ms-compare-remove {
+    min-inline-size: 40px;
+    min-block-size: 40px;
   }
 }

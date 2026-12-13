@@ -42,6 +42,9 @@ import { checkFailureMessage, extractFailureReason, runVerificationCheck } from 
 import { runStyleCheck } from "./styleDetector.js";
 
 const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
+// Passive reopening reuses the last successful catalog/analysis for this long;
+// fixed from that success (never sliding), then the next passive load refetches.
+const CATALOG_FRESH_MS = 30_000;
 
 export function formatCount(value: number | null | undefined): string {
   return value == null ? "—" : Number(value).toLocaleString();
@@ -199,8 +202,11 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   let catalogController: AbortController | undefined;
   let catalogSeq = 0;
+  let catalogLoadedAt = 0;
   let aaController: AbortController | undefined;
   let aaSeq = 0;
+  let analysisLoadedAt = 0;
+  let settingsUpdatesInFlight = 0;
   let migratedLegacyDb = false;
   const verificationLifetime = new AbortController();
 
@@ -321,21 +327,32 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   async function updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
     const prev = settings();
-    const res = (await client.settingsUpdate(patch, locationOpt)) as StudioSettings;
+    settingsUpdatesInFlight++;
+    let res: StudioSettings;
+    try {
+      res = (await client.settingsUpdate(patch, locationOpt)) as StudioSettings;
+    } finally {
+      settingsUpdatesInFlight--;
+    }
     if (res) setSettings(res);
     if (patch.aaUsePro !== undefined && patch.aaUsePro !== prev.aaUsePro) {
-      void loadAnalysis(false);
+      void loadAnalysis(false, true);
     }
     if (
       (patch.universalReasoningEfforts !== undefined && patch.universalReasoningEfforts !== prev.universalReasoningEfforts) ||
-      (patch.displayStyle !== undefined && patch.displayStyle !== prev.displayStyle)
+      (patch.displayStyle !== undefined && patch.displayStyle !== prev.displayStyle) ||
+      (patch.providerDiscoverOverrides !== undefined &&
+        JSON.stringify(patch.providerDiscoverOverrides) !== JSON.stringify(prev.providerDiscoverOverrides))
     ) {
-      void loadCatalog(false);
+      void loadCatalog(false, false, true);
     }
     return res ?? settings();
   }
 
-  async function loadCatalog(refresh = false, catalogOnly = false) {
+  // Force bypasses the passive freshness window; events/mutations call it
+  // directly so a stale cache never survives a known change.
+  async function loadCatalog(refresh = false, catalogOnly = false, force = false) {
+    if (!refresh && !force && catalogLoadedAt && Date.now() - catalogLoadedAt < CATALOG_FRESH_MS && catalog()) return;
     catalogController?.abort();
     catalogController = new AbortController();
     const signal = catalogController.signal;
@@ -345,6 +362,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     try {
       const updated = (await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal })) as CatalogResponse;
       if (signal.aborted || seq !== catalogSeq) return;
+      catalogLoadedAt = catalogOnly ? 0 : Date.now();
       setCatalog(updated);
       const available = new Set(updated.models.map(modelRef));
       setCompared((prev) => prev.filter((ref) => available.has(ref)));
@@ -353,6 +371,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       );
     } catch {
       if (!signal.aborted && seq === catalogSeq) {
+        catalogLoadedAt = 0;
         setCatalogStatus("Metadata request failed — catalog models remain selectable.");
       }
     } finally {
@@ -360,7 +379,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadAnalysis(refresh = false) {
+  async function loadAnalysis(refresh = false, force = false) {
+    if (!refresh && !force && analysisLoadedAt && Date.now() - analysisLoadedAt < CATALOG_FRESH_MS && analysis()) return;
     aaController?.abort();
     aaController = new AbortController();
     const signal = aaController.signal;
@@ -373,12 +393,21 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         { ...locationOpt, signal },
       )) as AAResponse;
       if (signal.aborted || seq !== aaSeq) return;
+      if (!res || typeof res.status !== "string" || !Array.isArray(res.models)) {
+        analysisLoadedAt = 0;
+        setAnalysisStatus("Artificial Analysis unavailable.");
+        return;
+      }
+      analysisLoadedAt = res.status === "Loaded" || res.status === "Not connected" || (res.stale === true && res.models.length > 0)
+        ? Date.now()
+        : 0;
       setAnalysis(res);
       setAnalysisStatus(
         `${res.status} · ${res.models?.length ?? 0} AA configs${res.tier ? ` (${res.tier})` : ""}${res.stale ? " · stale cache" : ""}${res.quota?.remaining != null ? ` · ${res.quota.remaining} req left` : ""}`,
       );
     } catch {
       if (!signal.aborted && seq === aaSeq) {
+        analysisLoadedAt = 0;
         setAnalysisStatus("Artificial Analysis unavailable.");
       }
     } finally {
@@ -719,7 +748,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }) {
     const res = (await client.providerSave(input, locationOpt)) as ProviderSaveResult;
     if (res?.ok) {
-      await Promise.all([loadProviders(), loadCatalog(true)]);
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
   }
@@ -727,14 +756,14 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function removeProvider(input: { readonly providerID: string; readonly scope?: ConfigScope }) {
     const res = (await client.providerRemove(input, locationOpt)) as ProviderRemoveResult;
     if (res?.ok) {
-      await Promise.all([loadProviders(), loadCatalog(false)]);
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
   }
 
   async function refreshProviders(providerID?: string) {
     const res = (await client.providerRefresh(providerID ? { providerID, clearCache: true } : { clearCache: true }, locationOpt)) as ProviderRefreshResult;
-    await Promise.all([loadProviders(), loadCatalog(true)]);
+    await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     return res;
   }
 
@@ -742,7 +771,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     const result = await client.modelEndpointSet({ providerID: model.providerID, modelID: model.id, mode }, locationOpt);
     if (!result?.ok) throw new Error(result?.message || "Could not update the model endpoint.");
     endpointCache.delete(JSON.stringify([model.providerID, model.id]));
-    await loadCatalog(false, true);
+    await loadCatalog(false, true, true);
   }
 
   // Lazy one-model endpoint resolution (catalog no longer ships it per row).
@@ -768,11 +797,19 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const unsubs: Array<() => void> = [];
   try {
     if (client.events?.on) {
-      unsubs.push(client.events.on("catalogUpdated", () => void loadCatalog(false)));
-      unsubs.push(client.events.on("modelEndpointUpdated", () => void loadCatalog(false, true)));
+      unsubs.push(client.events.on("catalogUpdated", () => void loadCatalog(false, false, true)));
+      unsubs.push(client.events.on("modelEndpointUpdated", () => void loadCatalog(false, true, true)));
       unsubs.push(client.events.on("providersUpdated", () => void loadProviders()));
       unsubs.push(client.events.on("verificationUpdated", () => void loadVerifications()));
-      unsubs.push(client.events.on("settingsUpdated", () => void loadSettings()));
+      unsubs.push(client.events.on("settingsUpdated", () => {
+        const previousOverrides = JSON.stringify(settings().providerDiscoverOverrides);
+        const localUpdate = settingsUpdatesInFlight > 0;
+        void loadSettings().then(() => {
+          if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
+            void loadCatalog(false, false, true);
+          }
+        });
+      }));
     }
   } catch {
     // ignore in minimal mocks

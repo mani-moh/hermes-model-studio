@@ -398,7 +398,7 @@ test("Model Studio dialog stylesheet opts back into pointer-events inside OpenCo
   assert.match(css, /\.ms-root,\s*dialog\.ms-studio-dialog\s*\{[^}]*pointer-events:\s*auto;/s);
 });
 
-test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10)", () => {
+test("Model Studio stylesheet keeps phone tables scrollable and controls reachable (F1-F6, F9, F10)", () => {
   const css = fs.readFileSync(
     path.resolve("plugins/local-model-info/src/gui/styles/studio.css"),
     "utf8",
@@ -411,8 +411,10 @@ test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-dock-toggle\s*\{[^}]*display:\s*none;/);
   // Narrow-container columns (Providers Base URL/Status) hide th and td alike
   assert.match(css, /@container \(width < 700px\)[\s\S]*\.ms-col-hide-sm\s*\{[^}]*display:\s*none;/);
-  // Tables drop their desktop min-widths at phone width
-  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-table[^{]*\{[^}]*min-width:\s*0;/);
+  // Keep every model/provider column in the horizontally scrolling table viewport
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-models-layout\s+\.ms-table\s*\{[^}]*min-width:\s*660px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-table-providers\s*\{[^}]*min-width:\s*820px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-col-hide-sm\s*\{[^}]*display:\s*table-cell;/);
   // Filter rail overlay width caps at phone widths (container, serves docked panel too)
   assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*width:\s*min\(82vw, 320px\);/);
   // Safe-area insets on the fullscreen dialog
@@ -423,9 +425,9 @@ test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10
   assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-btn-sm\s*\{[^}]*min-block-size:\s*40px;/);
   assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-chip-btn\s*\{[^}]*min-block-size:\s*40px;/);
   assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-btn-icon\s*\{[^}]*min-inline-size:\s*44px;/);
-  // Inner scrollers contain overscroll; table wrap pans vertically only under coarse pointer
+  // Inner scrollers contain overscroll; table wrap remains pannable in both axes under coarse pointer
   assert.match(css, /\.ms-table-wrap,\s*\.ms-filter-rail,\s*\.ms-drawer-body,\s*\.ms-side-list,\s*\.ms-raw-json\s*\{[^}]*overscroll-behavior:\s*contain;/);
-  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-table-wrap\s*\{[^}]*touch-action:\s*pan-y;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-table-wrap\s*\{[^}]*touch-action:\s*pan-x\s+pan-y;/);
   // Rail close button exists and is gated to overlay widths
   assert.match(css, /\.ms-filter-close\s*\{[^}]*display:\s*none;/);
   assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-close\s*\{[^}]*display:\s*inline-flex;/);
@@ -437,8 +439,14 @@ test("Model Studio stylesheet has Android/phone responsive block (F1-F6, F9, F10
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tab-count\s*\{[^}]*font-size:\s*10px;/);
   // Overlay rail must not cover the toolbar/search row (container + phone blocks)
   assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*66px;/);
-  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*92px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*120px;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-toolbar\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*7;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\);/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s+\.ms-search-wrap\s*\{[^}]*min-width:\s*0;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-header-left\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tablist\s*\{[^}]*width:\s*100%;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tab\s*\{[^}]*padding:\s*10px\s+4px;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-compare-remove\s*\{[^}]*min-inline-size:\s*40px;[^}]*min-block-size:\s*40px;/);
 });
 
 test("ModelsTab inputs carry mobile input modes (F6, F14)", () => {
@@ -452,8 +460,10 @@ test("ModelsTab inputs carry mobile input modes (F6, F14)", () => {
   assert.ok(numericInputs >= 8, "expected at least the 8 numeric filters");
   assert.match(src, /type="search"[^>]*enterkeyhint="search"/);
   assert.match(src, /const OVERSCAN = 12;/);
+  assert.match(src, /createSignal\(typeof window === "undefined" \|\| !window\.matchMedia\?\.\("\(max-width: 640px\)"\)\.matches\)/);
   // Rail close affordance wired to the existing toggle
   assert.match(src, /class="ms-btn ms-btn-ghost ms-btn-icon ms-filter-close"[^>]*aria-label="Close filters"[^>]*onClick=\{\(\) => setRailOpen\(false\)\}/s);
+  assert.match(src, /class="ms-compare-remove"/);
 });
 
 test("generateText classifies AIError reason.body without exposing its text and retries on instructions_required", async () => {

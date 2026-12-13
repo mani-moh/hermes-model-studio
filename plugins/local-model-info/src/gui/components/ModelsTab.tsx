@@ -32,7 +32,7 @@ export function ModelsTab(props: {
   readonly store: StudioClientState;
   readonly onUsed: () => void;
 }) {
-  const [railOpen, setRailOpen] = createSignal(true);
+  const [railOpen, setRailOpen] = createSignal(typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches);
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
   const [focusedIndex, setFocusedIndex] = createSignal(0);
   const [compareOpen, setCompareOpen] = createSignal(false);
@@ -957,6 +957,7 @@ export function ModelsTab(props: {
                     {m.name}
                     <button
                       type="button"
+                      class="ms-compare-remove"
                       style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", padding: "0 2px" }}
                       aria-label={`Remove ${m.name}`}
                       onClick={() => props.store.toggleCompare(modelRef(m))}

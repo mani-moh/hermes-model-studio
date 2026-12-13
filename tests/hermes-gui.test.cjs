@@ -500,3 +500,181 @@ test('native Settings confirms history removal and cancellation preserves saved 
   await until(() => Object.keys(h.records).length === 0);
   assert.equal(h.calls.filter(call => call.params?.method === 'verificationClear').length, 1);
 });
+
+test('reopening Model Studio reuses a fresh catalog and analysis while explicit refresh, invalidation and failed-load retry reload', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  const catalogCalls = () => h.calls.filter(call => call.params?.method === 'catalog').length;
+  const analysisCalls = () => h.calls.filter(call => call.params?.method === 'analysis').length;
+  const dialog = () => elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  const reopen = async () => {
+    h.registrations.get('palette:models-info').data.run();
+    await until(() => dialog()?.textContent.includes('Fixture X'));
+    await flush();
+  };
+
+  await reopen();
+  assert.equal(catalogCalls(), 1);
+  assert.equal(analysisCalls(), 1);
+
+  await click(button(dialog(), 'Close Model Studio'));
+  assert.equal(dialog(), undefined);
+  await reopen();
+  assert.equal(catalogCalls(), 1, 'Passive reopen inside the freshness window must not refetch the catalog');
+  assert.equal(analysisCalls(), 1, 'Passive reopen inside the freshness window must not refetch analysis');
+
+  await click(button(dialog(), 'Refresh'));
+  await until(() => catalogCalls() === 2 && analysisCalls() === 2);
+  await flush();
+  assert.equal(catalogCalls(), 2, 'Explicit refresh always reloads the catalog');
+  assert.equal(analysisCalls(), 2, 'Explicit refresh always reloads analysis');
+
+  h.emit({ type: 'plugin.model-studio.catalogUpdated', connectionId: 'aws', profile: 'work', payload: {} });
+  await until(() => catalogCalls() === 3);
+  await flush();
+  assert.equal(catalogCalls(), 3, 'A catalogUpdated event invalidates the cached catalog');
+
+  const beforeFailure = catalogCalls();
+  h.handlers.catalog = async () => { throw new Error('catalog down'); };
+  h.emit({ type: 'plugin.model-studio.catalogUpdated', connectionId: 'aws', profile: 'work', payload: {} });
+  await until(() => catalogCalls() === beforeFailure + 1);
+  await flush();
+  h.handlers.catalog = async () => plain(h.data);
+  await click(button(dialog(), 'Close Model Studio'));
+  await reopen();
+  assert.equal(catalogCalls(), beforeFailure + 2, 'A failed catalog load must retry on the next passive open');
+
+  await click(button(dialog(), 'Close Model Studio'));
+  await reopen();
+  assert.equal(catalogCalls(), beforeFailure + 2, 'The successful retry restarts the freshness window');
+});
+
+test('catalog-only endpoint refresh does not satisfy the next full catalog load', async t => {
+  const h = await createHermesHarness({ now: 1_000_000 });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+
+  await store.loadCatalog(false, true, true);
+  await store.loadCatalog(false);
+  const catalogCalls = h.calls.filter(call => call.params?.method === 'catalog');
+  assert.equal(catalogCalls.length, 2);
+  assert.equal(catalogCalls[0].params.input.catalogOnly, true);
+  assert.equal(catalogCalls[1].params.input.catalogOnly, undefined, 'The next passive load must fetch the full catalog');
+});
+
+test('passive catalog freshness expires at 30 seconds using the controllable clock', async t => {
+  const h = await createHermesHarness({ now: 1_000_000 });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+  const catalogCalls = () => h.calls.filter(call => call.params?.method === 'catalog').length;
+
+  await store.loadCatalog(false);
+  h.setNow(1_029_999);
+  await store.loadCatalog(false);
+  assert.equal(catalogCalls(), 1, 'A fresh catalog remains reusable before expiry');
+  h.setNow(1_030_000);
+  await store.loadCatalog(false);
+  assert.equal(catalogCalls(), 2, 'The catalog is fetched again at the 30-second boundary');
+});
+
+test('only loaded, disconnected, or cached stale analysis responses remain fresh', async t => {
+  const responses = [
+    { status: 'Loaded', models: [] },
+    { status: 'Not connected', models: [] },
+    { status: 'Artificial Analysis HTTP 429', models: [{ id: 'cached' }], stale: true },
+    { status: 'Artificial Analysis unavailable', models: [], stale: true },
+    { status: 'Loaded', models: [] },
+    { status: 'Could not resolve AA authentication', models: [] },
+    { status: 'Not connected', models: [] },
+    { status: 'Loaded', models: 'invalid' },
+    { status: 'Not connected', models: [] },
+  ];
+  const h = await createHermesHarness({ rpc: { analysis: async () => responses.shift() }, now: 1_000_000 });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+  const analysisCalls = () => h.calls.filter(call => call.params?.method === 'analysis').length;
+  const force = () => store.loadAnalysis(true);
+
+  await store.loadAnalysis();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 1, 'Loaded results are fresh');
+  await force();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 2, 'Not connected is a resolved, reusable state');
+  await force();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 3, 'Cached stale models remain reusable');
+  await force();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 5, 'Unavailable responses retry on the next passive load');
+  await force();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 7, 'Unresolved credentials retry on the next passive load');
+  await force();
+  await store.loadAnalysis();
+  assert.equal(analysisCalls(), 9, 'Malformed responses are not cached as fresh');
+});
+
+test('provider discovery setting changes reload the catalog locally and on settings events', async t => {
+  const h = await createHermesHarness();
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+  await store.loadSettings();
+  const catalogCalls = () => h.calls.filter(call => call.params?.method === 'catalog');
+
+  await store.updateSettings({ providerDiscoverOverrides: { p: false } });
+  await until(() => catalogCalls().length === 1);
+  assert.equal(catalogCalls()[0].params.input.refresh, false);
+
+  h.settings.providerDiscoverOverrides = { p: true };
+  h.emit({ type: 'plugin.model-studio.settingsUpdated', connectionId: 'aws', profile: 'work', payload: { updatedAt: 'now' } });
+  await until(() => catalogCalls().length === 2);
+  assert.equal(catalogCalls()[1].params.input.refresh, false);
+});
+
+test('refreshProviders refreshes only its requested provider and does not refresh every catalog endpoint again', async t => {
+  const h = await createHermesHarness({ rpc: { providerRefresh: async () => ({ updatedProviderIds: ['p'] }) } });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+
+  await store.loadCatalog(false);
+  await store.refreshProviders('p');
+  const calls = h.calls.filter(call => call.method === 'plugin.model-studio.call');
+  const refreshes = calls.filter(call => call.params.method === 'providerRefresh');
+  const catalogs = calls.filter(call => call.params.method === 'catalog');
+  assert.equal(refreshes.length, 1);
+  assert.deepEqual(refreshes[0].params.input, { providerID: 'p', clearCache: true });
+  assert.equal(catalogs.length, 2, 'The fresh frontend catalog cache must be bypassed after provider refresh');
+  assert.equal(catalogs[1].params.input.refresh, false, 'The catalog RPC must reuse refreshed provider metadata');
+});
+
+test('providerSave uses its discovered catalog without a second all-provider metadata refresh', async t => {
+  const h = await createHermesHarness({ rpc: { providerSave: async () => ({ ok: true }) } });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+
+  await store.loadCatalog(false);
+  await store.saveProvider({ providerID: 'p', baseURL: 'https://fixture.invalid', discover: true });
+  const calls = h.calls.filter(call => call.method === 'plugin.model-studio.call');
+  assert.equal(calls.filter(call => call.params.method === 'providerSave').length, 1);
+  assert.equal(calls.filter(call => call.params.method === 'providerRefresh').length, 0);
+  const catalogs = calls.filter(call => call.params.method === 'catalog');
+  assert.equal(catalogs.length, 2, 'The fresh frontend catalog cache must be bypassed after provider save');
+  assert.equal(catalogs[1].params.input.refresh, false, 'The catalog RPC must reuse discovered provider metadata');
+});
