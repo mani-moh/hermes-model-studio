@@ -138,6 +138,55 @@ test('large discovery round-trips every native model as an object and keeps secr
   assert.equal(JSON.stringify(result).includes('[Additional metadata omitted]'), false);
 });
 
+test('Hermes core pins one AA match per provider/model, survives fresh reads, clears and rejects malformed updates', async () => {
+  const refA = JSON.stringify(['prov-a', 'shared-x']);
+  const refB = JSON.stringify(['prov-b', 'shared-x']);
+  let state = { unrelated: { keep: true } };
+  let result = await run({ method: 'settingsUpdate', input: { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: 'aa-two' } }, state });
+  state = result.state;
+  assert.equal(result.result.aaMatches[refA], 'aa-two');
+  // A fresh core invocation reading the returned state sees the same pin.
+  result = await run({ method: 'settingsGet', input: {}, state });
+  assert.equal(result.result.aaMatches[refA], 'aa-two');
+  // The same model ID under another provider is independent.
+  result = await run({ method: 'settingsUpdate', input: { aaMatch: { providerID: 'prov-b', modelID: 'shared-x', id: 'aa-one' } }, state });
+  state = result.state;
+  assert.equal(result.result.aaMatches[refA], 'aa-two');
+  assert.equal(result.result.aaMatches[refB], 'aa-one');
+  // Malformed updates are rejected and leave saved pins untouched.
+  for (const input of [
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: 'bad\nid' } },
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: 'x'.repeat(513) } },
+    { aaMatch: { providerID: 'p'.repeat(129), modelID: 'shared-x', id: 'aa-one' } },
+    { aaMatch: { providerID: '', modelID: 'shared-x', id: 'aa-one' } },
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x' } },
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: 'aa-one', extra: true } },
+    { aaMatches: { [refA]: 'aa-replaced' } },
+    { aaMatch: { providerID: 'prov-a', modelID: 'shared-x\u007f', id: 'aa-one' } },
+  ]) await assert.rejects(() => run({ method: 'settingsUpdate', input, state }), error => error.code === 'invalid_input', JSON.stringify(input).slice(0, 80));
+  result = await run({ method: 'settingsGet', input: {}, state });
+  assert.equal(result.result.aaMatches[refA], 'aa-two');
+  assert.equal(result.result.aaMatches[refB], 'aa-one');
+  // Empty id returns that one model to automatic matching; the other pin survives.
+  result = await run({ method: 'settingsUpdate', input: { aaMatch: { providerID: 'prov-a', modelID: 'shared-x', id: '' } }, state });
+  state = result.state;
+  assert.equal(result.result.aaMatches[refA], undefined);
+  assert.equal(result.result.aaMatches[refB], 'aa-one');
+  assert.deepEqual(state.unrelated, { keep: true });
+});
+
+test('Hermes core sanitizes stored AA matches and caps their count', async () => {
+  const good = Object.fromEntries(Array.from({ length: 2005 }, (_, i) => [JSON.stringify([`p-${i}`, `m-${i}`]), `aa-${i}`]));
+  good['not-a-ref'] = 'aa-x';
+  good[JSON.stringify(['p', ''])] = 'aa-x';
+  good[JSON.stringify(['p', 'm'])] = 'bad\nid';
+  good[JSON.stringify(['', 'm'])] = 'aa-x';
+  const { result } = await run({ method: 'settingsGet', input: {}, state: { 'studio:settings:v1': { aaMatches: good } } });
+  assert.ok(Object.keys(result.aaMatches).length <= 2000);
+  assert.equal(result.aaMatches['not-a-ref'], undefined);
+  assert.equal(result.aaMatches[JSON.stringify(['p', 'm'])], undefined);
+});
+
 test('standalone core runs without installed dependencies and never echoes malformed private input', () => {
   const helper = fileURLToPath(new URL('../plugins/hermes-model-studio/dist/core.mjs', import.meta.url));
   const output = JSON.parse(execFileSync(process.execPath, [helper], { input: JSON.stringify({ method: 'settingsGet', input: {} }), encoding: 'utf8' }));

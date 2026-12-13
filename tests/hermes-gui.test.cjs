@@ -678,3 +678,187 @@ test('providerSave uses its discovered catalog without a second all-provider met
   assert.equal(catalogs.length, 2, 'The fresh frontend catalog cache must be bypassed after provider save');
   assert.equal(catalogs[1].params.input.refresh, false, 'The catalog RPC must reuse discovered provider metadata');
 });
+
+const AA_INDEX = 'artificial_analysis_intelligence_index';
+function aaRecord(overrides = {}) {
+  return { id: 'aa-one', slug: 'shared-a', name: 'Shared', creator: 'Fixture', version: '5',
+    evaluations: { [AA_INDEX]: 42 }, costPerTask: 1, speed: 10, latency: 1, releaseDate: null,
+    reasoning: false, openWeights: false, trustedAccess: false, openrouterID: null, ...overrides };
+}
+function catalogRow(base, providerID, id, name) {
+  return { ...plain(base), providerID, provider: providerID, id, name, selectionKey: `${providerID}/${id}`,
+    metadata: {}, endpoint: { mode: 'auto', effective: 'chat-completions', source: 'metadata', editable: true } };
+}
+const refOf = (providerID, id) => JSON.stringify([providerID, id]);
+function enriched(store, providerID, id) {
+  return store.enrichedModels().find(model => model.providerID === providerID && model.id === id);
+}
+
+test('manual AA pin resolves an ambiguous alias per provider, recomputes rank, and removal restores automatic matching', async t => {
+  const h = await createHermesHarness();
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'shared', 'Shared P'), catalogRow(h.data.models[0], 'q', 'shared', 'Shared Q')];
+  h.data.providers = [{ id: 'p', status: 'Loaded', limits: null }, { id: 'q', status: 'Loaded', limits: null }];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-one', slug: 'shared-a', name: 'Shared', evaluations: { [AA_INDEX]: 42 } }),
+    aaRecord({ id: 'aa-two', slug: 'shared-b', name: 'Shared', evaluations: { [AA_INDEX]: 0 } }),
+    aaRecord({ id: 'aa-dup', slug: 'dup-a', name: 'Dup A' }),
+    aaRecord({ id: 'aa-dup', slug: 'dup-b', name: 'Dup B' }),
+  ] });
+  await store.loadCatalog(false, false, true);
+  await store.loadAnalysis(true);
+  await store.loadSettings();
+  // Ambiguous exact alias: no automatic match for either provider.
+  assert.equal(enriched(store, 'p', 'shared').analysis, undefined);
+  assert.equal(enriched(store, 'q', 'shared').analysis, undefined);
+
+  await store.updateSettings({ aaMatch: { providerID: 'p', modelID: 'shared', id: 'aa-two' } });
+  const update = h.calls.filter(call => call.params?.method === 'settingsUpdate').at(-1);
+  assert.deepEqual(update.params.input, { aaMatch: { providerID: 'p', modelID: 'shared', id: 'aa-two' } });
+  const pinned = enriched(store, 'p', 'shared');
+  assert.equal(pinned.analysis.id, 'aa-two');
+  assert.equal(pinned.matchMethod, 'Manual correction');
+  assert.equal(pinned.rank, 1, 'A measured zero score ranks; it is not treated as missing');
+  assert.equal(enriched(store, 'q', 'shared').analysis, undefined, 'Pinning one provider leaves the other automatic');
+
+  // A fresh settings read keeps the pin.
+  await store.loadSettings();
+  assert.equal(store.settings().aaMatches[refOf('p', 'shared')], 'aa-two');
+
+  // Stale and nonunique saved IDs resolve to nothing: no invented score or rank.
+  await store.updateSettings({ aaMatch: { providerID: 'q', modelID: 'shared', id: 'aa-missing' } });
+  assert.equal(enriched(store, 'q', 'shared').analysis, undefined);
+  assert.equal(store.rankedModels().find(model => modelRefOf(model) === refOf('q', 'shared')).rank, null);
+  await store.updateSettings({ aaMatch: { providerID: 'q', modelID: 'shared', id: 'aa-dup' } });
+  assert.equal(enriched(store, 'q', 'shared').analysis, undefined, 'A nonunique AA ID must not resolve');
+  assert.equal(store.rankedModels().find(model => modelRefOf(model) === refOf('q', 'shared')).rank, null);
+
+  // Removal returns p to automatic (still ambiguous, so unmatched) without touching q.
+  await store.updateSettings({ aaMatch: { providerID: 'p', modelID: 'shared', id: '' } });
+  assert.equal(enriched(store, 'p', 'shared').analysis, undefined);
+  assert.equal(store.settings().aaMatches[refOf('q', 'shared')], 'aa-dup');
+});
+function modelRefOf(model) { return JSON.stringify([model.providerID, model.id]); }
+
+async function openDialogWith(h) {
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => elements(h.document).some(node => hasClass(node, 'ms-studio-dialog')));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  await until(() => dialog.textContent.includes('Fixture X') || elements(dialog).some(node => hasClass(node, 'ms-row')));
+  await flush();
+  return dialog;
+}
+const rowsOf = dialog => elements(dialog).filter(node => hasClass(node, 'ms-row'));
+const rowFor = (dialog, slug) => rowsOf(dialog).find(row => row.textContent.includes(slug));
+
+test('inspector pins an ambiguous AA entry through the filtered picker, keeps effort, and returns to automatic', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'x', 'Fixture X'), catalogRow(h.data.models[0], 'p', 'y', 'Fixture Y')];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-x1', slug: 'x-one', name: 'X One', evaluations: { [AA_INDEX]: 42 } }),
+    aaRecord({ id: 'aa-x2', slug: 'x-two', name: 'X Two', evaluations: { [AA_INDEX]: 7 } }),
+  ] });
+  const dialog = await openDialogWith(h);
+  await until(() => h.calls.filter(call => call.params?.method === 'analysis').length >= 1);
+  await flush();
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => dialog.textContent.includes('No AA match'));
+  assert.equal(elements(dialog).some(node => node.getAttribute('aria-label') === 'Artificial Analysis model for Fixture X'), false, 'Picker stays hidden until requested');
+  const analysisCalls = h.calls.filter(call => call.params?.method === 'analysis').length;
+
+  await click(button(dialog, 'Correct AA match'));
+  await input(field(dialog, 'Filter AA models for Fixture X'), 'x-two');
+  const select = field(dialog, 'Artificial Analysis model for Fixture X');
+  await until(() => elements(select).some(node => node.localName === 'option' && node.textContent.includes('x-two')));
+  assert.equal(elements(select).filter(node => node.localName === 'option' && node.textContent.includes('X One')).length, 0, 'Filter narrows the AA list');
+  await input(select, 'aa-x2');
+
+  // A pending effort choice survives the correction save (same drawer).
+  await input(field(dialog, 'Reasoning effort for Fixture X'), '2');
+  await click(button(dialog, 'Save AA match'));
+  await until(() => h.calls.some(call => call.params?.method === 'settingsUpdate' && call.params.input.aaMatch?.id === 'aa-x2'));
+  await until(() => dialog.textContent.includes('Manual correction'));
+  assert.ok(dialog.textContent.includes('X Two'));
+  assert.equal(field(dialog, 'Reasoning effort for Fixture X').value, '2', 'Chosen effort must survive the AA correction');
+  assert.equal(h.calls.filter(call => call.params?.method === 'analysis').length, analysisCalls, 'A correction uses current AA records, no extra fetch');
+  assert.equal(h.notices.filter(notice => notice.kind === 'success').length, 1);
+
+  // Row change resets pending picker state.
+  await click(button(dialog, 'Change AA match'));
+  await input(field(dialog, 'Filter AA models for Fixture X'), 'zzz-no-match');
+  await click(rowFor(dialog, 'p/y'));
+  await until(() => elements(dialog).some(node => node.getAttribute('aria-label') === 'Reasoning effort for Fixture Y'));
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => elements(dialog).some(node => node.getAttribute('aria-label') === 'Reasoning effort for Fixture X'));
+  assert.equal(elements(dialog).some(node => node.getAttribute('aria-label') === 'Filter AA models for Fixture X'), false, 'Picker closes and pending filter resets on row change');
+
+  await click(button(dialog, 'Use automatic matching'));
+  await until(() => h.settings.aaMatches[refOf('p', 'x')] === undefined);
+  await until(() => dialog.textContent.includes('No AA match'));
+});
+
+test('inspector treats a refused settings update as an error and preserves the saved choice', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'x', 'Fixture X')];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-x2', slug: 'x-two', name: 'X Two', evaluations: { [AA_INDEX]: 7 } }),
+  ] });
+  h.handlers.settingsUpdate = async () => ({ ok: false, message: 'Hermes rejected the AA match.' });
+  const dialog = await openDialogWith(h);
+  await flush();
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => dialog.textContent.includes('Artificial Analysis'));
+  await click(button(dialog, 'Correct AA match'));
+  await input(field(dialog, 'Artificial Analysis model for Fixture X'), 'aa-x2');
+  await click(button(dialog, 'Save AA match'));
+  await until(() => dialog.textContent.includes('Hermes rejected the AA match.'));
+  assert.equal(h.notices.filter(notice => notice.kind === 'success').length, 0, 'No success toast for a refused update');
+  assert.equal(h.settings.aaMatches[refOf('p', 'x')], undefined, 'Previous saved choice is preserved');
+  assert.ok(dialog.textContent.includes('No AA match'));
+});
+
+test('inspector shows an unavailable saved AA ID safely and can clear it', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.settings.aaMatches[refOf('p', 'x')] = 'aa-gone';
+  h.data.models = [catalogRow(h.data.models[0], 'p', 'x', 'Fixture X')];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [] });
+  const dialog = await openDialogWith(h);
+  await flush();
+  await click(rowFor(dialog, 'p/x'));
+  await until(() => dialog.textContent.includes('aa-gone'));
+  assert.match(dialog.textContent, /not available/i);
+  assert.ok(dialog.textContent.includes('No AA match'));
+  await click(button(dialog, 'Use automatic matching'));
+  await until(() => h.settings.aaMatches[refOf('p', 'x')] === undefined);
+});
+
+test('Models tab counts scored and matched rows separately, including zero and null scores', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.data.models = [
+    catalogRow(h.data.models[0], 'p', 'one', 'Model One'),
+    catalogRow(h.data.models[0], 'p', 'two', 'Model Two'),
+    catalogRow(h.data.models[0], 'p', 'three', 'Model Three'),
+  ];
+  h.handlers.analysis = async () => ({ status: 'Loaded', models: [
+    aaRecord({ id: 'aa-one', slug: 'one', name: 'One', evaluations: { [AA_INDEX]: 0 } }),
+    aaRecord({ id: 'aa-two', slug: 'two', name: 'Two', evaluations: { [AA_INDEX]: null }, version: null }),
+  ] });
+  const dialog = await openDialogWith(h);
+  await until(() => dialog.textContent.includes('with Intelligence Index score'));
+  assert.match(dialog.textContent, /2 AA matched · 1 with Intelligence Index score/);
+  await input(field(dialog, 'AA coverage'), 'yes');
+  await flush();
+  await until(() => rowsOf(dialog).length === 2);
+  assert.equal(rowsOf(dialog).length, 2, 'Matched filter keeps matched rows even without a measurement');
+});

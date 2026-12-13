@@ -36,6 +36,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.service.call("preferencesGet", {}), {"favorites": []})
         self.assertEqual(self.service.call("settingsGet", {})["displayStyle"], "slug")
 
+    def test_aa_match_is_profile_scoped_through_real_core(self):
+        ref = '["custom:mixed","one"]'
+        result = self.service.call("settingsUpdate", {"aaMatch": {"providerID": "custom:mixed", "modelID": "one", "id": "aa-one"}})
+        self.assertNotEqual(result.get("ok"), False, result)
+        self.assertEqual(result["aaMatches"][ref], "aa-one")
+        rejected = self.service.call("settingsUpdate", {"aaMatches": {ref: "aa-replaced"}})
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(self.service.call("settingsGet", {})["aaMatches"][ref], "aa-one")
+        self.directory = self.directory / "other"
+        self.assertEqual(self.service.call("settingsGet", {}).get("aaMatches", {}), {})
+        self.directory = self.directory.parent
+        self.assertEqual(self.service.call("settingsGet", {})["aaMatches"][ref], "aa-one")
+
     def test_invalid_rpc_is_rejected_before_config_write_or_network(self):
         for method, input in (("providerSave", {"providerID": "new", "baseURL": "https://example.test/v1", "extra": True}), ("generateText", {"prompt": "a", "model": {"providerID": "mixed", "id": "one", "variant": "invented"}}), ("unknown", {})):
             with self.subTest(method=method):

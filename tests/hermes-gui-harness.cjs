@@ -67,11 +67,22 @@ async function createHermesHarness(options = {}) {
     price: { input: 0, output: 2, currency: 'USD', source: 'Provider API' }, limit: { context: 4000, output: null }, metadata: {},
     endpoint: { mode: 'auto', effective: 'chat-completions', source: 'metadata', editable: true } }],
     providers: [{ id: 'p', status: 'Loaded', limits: null }], updatedAt: '2026-12-11T00:00:00.000Z', usage: null };
-  const settings = { aaUsePro: false, universalReasoningEfforts: true, defaultProviderScope: 'global', displayStyle: 'slug', providerDiscoverOverrides: {} };
+  const settings = { aaUsePro: false, universalReasoningEfforts: true, defaultProviderScope: 'global', displayStyle: 'slug', providerDiscoverOverrides: {}, aaMatches: {} };
   const records = {};
   const handlers = {
     catalog: async () => plain(data), analysis: async () => ({ status: 'Loaded', models: [] }), providersList: async () => ({ providers: [] }),
-    settingsGet: async () => plain(settings), settingsUpdate: async input => Object.assign(settings, input),
+    settingsGet: async () => plain(settings),
+    // Faithful server emulation: aaMatch merges one entry, aaMatches maps are never accepted.
+    settingsUpdate: async input => {
+      const { aaMatch, aaMatches: _ignored, ...rest } = input;
+      Object.assign(settings, rest);
+      if (aaMatch) {
+        settings.aaMatches ??= {};
+        const ref = JSON.stringify([aaMatch.providerID, aaMatch.modelID]);
+        if (aaMatch.id) settings.aaMatches[ref] = aaMatch.id; else delete settings.aaMatches[ref];
+      }
+      return plain(settings);
+    },
     preferencesGet: async () => ({ favorites: [] }), preferencesUpdate: async input => ({ favorites: input.favorites }),
     verificationList: async () => ({ records: plain(records) }), styleBankList: async () => ({ templates: [] }),
     verificationBegin: async () => ({ ok: true, provenance: { host: 'hermes', route: 'a'.repeat(64), endpoint: 'chat-completions' } }),
