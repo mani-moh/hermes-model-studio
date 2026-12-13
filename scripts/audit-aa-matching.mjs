@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { DEFAULT_BENCHMARK, matchAnalysis } from '../plugins/local-model-info/explorer.cjs';
+import pkg from '../plugins/local-model-info/explorer.cjs';
+const { DEFAULT_BENCHMARK, matchAnalysis } = pkg;
 
 const record = (id, overrides = {}) => ({
   id,

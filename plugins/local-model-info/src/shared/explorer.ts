@@ -22,8 +22,9 @@ const normalizeName = (value: unknown): string =>
     .replace(/(?<=\d)\.(?=\d)/g, "-")
     .replace(/[ _]+/g, "-")
     .replace(/[/,:]+/g, "-")
-    .replace(/[()]/g, "")
-    .replace(/-+/g, "-");
+    .replace(/[()]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
 
 export const modelRef = (model: { readonly providerID: string; readonly id: string }): string =>
   JSON.stringify([model.providerID, model.id]);
@@ -40,13 +41,18 @@ const variantIdentityTokens = new Set([
   "flash",
   "high",
   "instruct",
+  "lite",
   "low",
   "max",
   "medium",
+  "mini",
   "minimal",
+  "nano",
   "preview",
+  "pro",
   "reasoning",
   "thinking",
+  "ultra",
   "vision",
   "vl",
   "xhigh",
@@ -57,42 +63,81 @@ interface IdentityProfile {
   readonly numbers: Set<string>;
   readonly numberCounts: Map<string, number>;
   readonly numberSig: string;
+  readonly dates: Set<string>;
   readonly variants: Set<string>;
   readonly family: string | null;
 }
 
+// Only these exact trailing wrappers are routing/context markers, never model
+// identity; effort suffixes such as :thinking are intentionally not listed.
+const trailingWrapper = /(?:[:@](?:batch|tee|e2ee|free|eu|us|apac)|\[(?:1m|aistudio|aistuidio)\]|_(?:1m|aistudio|aistuidio)_)$/i;
+
+const suffixOf = (value: string): string => {
+  let suffix = value.slice(value.lastIndexOf("/") + 1);
+  while (trailingWrapper.test(suffix)) suffix = suffix.replace(trailingWrapper, "");
+  return suffix;
+};
+
+// Verified provider spellings whose date-like segment is not a version
+// (public source metadata); kept explicit instead of guessing at dates.
+const verifiedIdentityAliases = new Map([
+  ["mistral-small-2603", "mistral-small-4"],
+  ["gemma-4-31b-it", "gemma-4-31b"],
+  ["gemma-4-26b-a4b-it", "gemma-4-26b-a4b"],
+  ["gemma-4-e4b-it", "gemma-4-e4b"],
+  ["nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
+  ["nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
+  ["nvidia-nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
+  ["nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
+  ["nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
+  ["nvidia-nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
+  ["nemotron-3-ultra-550b-a55b", "nvidia-nemotron-3-ultra-550b-a55b"],
+  ["nemotron-3-ultra-550b-a55b-bf16", "nvidia-nemotron-3-ultra-550b-a55b"],
+  ["hy4", "tencent-hy4"],
+  ["hy4-flash", "tencent-hy4-flash"],
+  ["lfm-3-1-7b", "lfm3-1-7b"],
+]);
+
 function identityTokens(value: unknown): IdentityProfile {
   const str = String(value ?? "");
-  const suffix = str.slice(str.lastIndexOf("/") + 1);
-  const tokens = normalizeName(suffix)
-    .split("-")
-    .filter(Boolean)
-    .filter((token) => !ignoredIdentityTokens.has(token) && !/^\d{8}$/.test(token));
+  const suffix = suffixOf(str);
+  const rawTokens = normalizeName(suffix).split("-").filter(Boolean);
+  const tokens = rawTokens
+    .filter((token) => !ignoredIdentityTokens.has(token) && !/^\d{8}$/.test(token))
+    // Split attached spellings (gpt5, 4o, 32b) into letter/digit chunks so they
+    // compare equal to hyphenated forms without merging distinct numbers.
+    .flatMap((token) => token.replace(/^v(?=\d)/, "").match(/[a-z]+|\d+/g) ?? [token])
+    .filter((token) => !ignoredIdentityTokens.has(token));
+  // A trailing ".0" is the same version as the bare number (mistral-large-4-0).
+  if (tokens.length > 1 && tokens[tokens.length - 1] === "0" && /^\d+$/.test(tokens[tokens.length - 2])) tokens.pop();
   const familyToken = tokens.find((token) => /[a-z]/.test(token));
   const numberCounts = new Map<string, number>();
   const numbers = new Set<string>();
+  const numberSeq: string[] = [];
   for (const token of tokens) {
-    if (/\d/.test(token)) {
+    if (/^\d+$/.test(token)) {
       numbers.add(token);
       numberCounts.set(token, (numberCounts.get(token) ?? 0) + 1);
+      numberSeq.push(token);
     }
   }
-  const numberSig = [...numberCounts.entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("|");
+  // Ordered sequence, not sorted counts: 5.2 and 2.5 must stay distinct.
+  const numberSig = numberSeq.join(",");
   return {
     tokens: new Set(tokens),
     numbers,
     numberCounts,
     numberSig,
+    dates: new Set(rawTokens.filter((token) => /^\d{8}$/.test(token))),
     variants: new Set(tokens.filter((token) => variantIdentityTokens.has(token))),
-    family: familyToken?.replace(/\d+$/, "") || familyToken || null,
+    family: familyToken ?? null,
   };
 }
 
 function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): string[] {
   const values = [model.id].filter((value) => typeof value === "string" && value.trim());
+  const verified = verifiedIdentityAliases.get(normalizeName(suffixOf(model.id)));
+  if (verified) values.push(verified);
   const canonical = model.metadata?.canonical_slug;
   if (typeof canonical === "string" && canonical.trim()) {
     const modelIdentity = identityTokens(model.id);
@@ -103,7 +148,12 @@ function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): strin
     const sameVariants =
       modelIdentity.variants.size === canonicalIdentity.variants.size &&
       [...modelIdentity.variants].every((token) => canonicalIdentity.variants.has(token));
-    if (modelIdentity.family === canonicalIdentity.family && sameNumbers && sameVariants) values.push(canonical);
+    const datesCompatible =
+      modelIdentity.dates.size === 0 ||
+      canonicalIdentity.dates.size === 0 ||
+      (modelIdentity.dates.size === canonicalIdentity.dates.size &&
+        [...modelIdentity.dates].every((date) => canonicalIdentity.dates.has(date)));
+    if (modelIdentity.family === canonicalIdentity.family && sameNumbers && sameVariants && datesCompatible) values.push(canonical);
   }
   return values;
 }
@@ -118,10 +168,13 @@ const aliasesForRecord = (record: AAModelRecord): string[] => [
 
 function scoreIdentity(left: IdentityProfile, right: IdentityProfile): number | null {
   if (left.family && right.family && left.family !== right.family) return null;
-  if (left.numberCounts.size !== right.numberCounts.size) return null;
-  for (const [value, count] of left.numberCounts) {
-    if (right.numberCounts.get(value) !== count) return null;
-  }
+  if (left.numberSig !== right.numberSig) return null;
+  if (
+    left.dates.size > 0 &&
+    right.dates.size > 0 &&
+    (left.dates.size !== right.dates.size || ![...left.dates].every((date) => right.dates.has(date)))
+  )
+    return null;
   if (left.variants.size !== right.variants.size) return null;
   if (left.variants.size > 0 && ![...left.variants].some((value) => right.variants.has(value))) return null;
 
@@ -214,7 +267,7 @@ export function matchAnalysis(
   const index = precomputed ?? buildAAIndex(records);
 
   const explicit = model.metadata?.artificial_analysis_id;
-  if (typeof explicit === "string") {
+  if (typeof explicit === "string" && explicit.trim()) {
     const exact = index.byId.get(explicit) ?? [];
     return exact.length === 1 ? { record: exact[0], method: "Provider AA ID", confidence: 1 } : null;
   }
@@ -236,7 +289,17 @@ export function matchAnalysis(
     const [only] = exactMatches;
     return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
   }
-  if (exactMatches.size > 1) return null;
+  if (exactMatches.size > 1) {
+    // A dated sibling may share the display name; a unique slug match still wins.
+    const wanted = new Set(identities.flatMap((value) => [normalizeName(value), suffix(value)]));
+    const slugMatches = [...exactMatches].filter(
+      (record) => typeof record.slug === "string" && wanted.has(normalizeName(record.slug)),
+    );
+    if (slugMatches.length === 1) {
+      return { record: slugMatches[0], method: "Exact model alias; inspect AA configuration", confidence: 1 };
+    }
+    return null;
+  }
 
   const modelProfiles = identitiesForModel(model).map(identityTokens);
   const candidateScores = new Map<AAModelRecord, number>();

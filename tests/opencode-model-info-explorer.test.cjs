@@ -205,3 +205,26 @@ test('an empty provider AA ID falls back, an unresolved nonempty one stays unmat
     null,
   );
 });
+
+test('matches verified official-release ID equivalents only as a fallback', () => {
+  const cases = [
+    ['google/gemma-4-31B-it', aa({ id: 'aa-g31', slug: 'gemma-4-31b', name: 'Gemma 4 31B' })],
+    ['google/gemma-4-26B-A4B-it', aa({ id: 'aa-g26', slug: 'gemma-4-26b-a4b', name: 'Gemma 4 26B A4B' })],
+    ['google/gemma-4-E4B-it', aa({ id: 'aa-ge4', slug: 'gemma-4-e4b', name: 'Gemma 4 E4B' })],
+    ['nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16', aa({ id: 'aa-neml', slug: 'nemotron-3-5-lightning', name: 'Nemotron 3.5 Lightning' })],
+    ['nemotron-3.5-lightning-30b-a3b:free', aa({ id: 'aa-neml', slug: 'nemotron-3-5-lightning', name: 'Nemotron 3.5 Lightning' })],
+    ['nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16', aa({ id: 'aa-nemsv', slug: 'nemotron-3-5-super-vl', name: 'Nemotron 3.5 Super VL' })],
+    ['nemotron-3-ultra-550b-a55b', aa({ id: 'aa-nemu', slug: 'nvidia-nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B A55B' })],
+    ['hy4', aa({ id: 'aa-hy4', slug: 'tencent-hy4', name: 'Tencent Hy4' })],
+    ['hy4-flash', aa({ id: 'aa-hy4f', slug: 'tencent-hy4-flash', name: 'Tencent Hy4 Flash' })],
+    ['liquid/lfm-3-1.7b', aa({ id: 'aa-lfm', slug: 'lfm3-1-7b', name: 'LFM3 1.7B' })],
+    ['mistral-small-2603@eu', aa({ id: 'aa-ms4', slug: 'mistral-small-4', name: 'Mistral Small 4 (Reasoning)' })],
+  ];
+  for (const [id, record] of cases) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [record])?.record, record, id);
+  }
+
+  // No generic -it/-pro/date stripping: unrelated equivalents stay unmatched.
+  const gemma26 = aa({ id: 'aa-g26', slug: 'gemma-4-26b-a4b', name: 'Gemma 4 26B A4B' });
+  assert.equal(matchAnalysis({ id: 'gemma-4-31b-it', name: 'Gemma 4 31B It', providerID: 'p' }, [gemma26]), null);
+});
