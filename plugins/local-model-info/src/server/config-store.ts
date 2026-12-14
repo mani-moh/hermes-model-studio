@@ -216,14 +216,23 @@ export async function resolveConfigPath(target: ConfigTarget): Promise<{ readonl
   return { path: path.join(dir, DEFAULT_CONFIG_NAME), exists: false };
 }
 
-async function canonicalTarget(target: ConfigTarget) {
+async function canonicalTarget(target: ConfigTarget, providerID: string, removing = false) {
   const resolved = await resolveConfigPath(target);
   const dir = directoryForTarget(target);
   try {
-    if (resolved.exists) return { ...resolved, canonical: await fs.realpath(resolved.path) };
+    if (resolved.exists) {
+      const files = await configFiles(target);
+      if (removing && files.some(({ config }) => typeof config.model === "string" && config.model.startsWith(`${providerID}/`))) {
+        throw new ConfigError(`Change the default model before removing '${providerID}'.`, "default_model");
+      }
+      const owner = files.find(({ providers }) => Object.hasOwn(providers, providerID));
+      const file = owner?.file ?? resolved.path;
+      return { path: file, exists: true, canonical: await fs.realpath(file) };
+    }
     await fs.mkdir(dir, { recursive: true });
     return { ...resolved, canonical: path.join(await fs.realpath(dir), path.basename(resolved.path)) };
-  } catch {
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
     throw new ConfigError(`Config directory ${dir} is not accessible`, "invalid");
   }
 }
@@ -244,20 +253,33 @@ export function parseConfig(text: string, file: string): Record<string, unknown>
   return value as Record<string, unknown>;
 }
 
+async function configFiles(target: ConfigTarget) {
+  const files = [];
+  for (const name of CONFIG_NAMES) {
+    const file = path.join(directoryForTarget(target), name);
+    if (!(await fileExists(file))) continue;
+    const config = parseConfig(await fs.readFile(file, "utf8"), file);
+    const providers = config.providers;
+    if (providers !== undefined && (!providers || typeof providers !== "object" || Array.isArray(providers))) {
+      throw new ConfigError(`Refusing to modify ${file}: "providers" must be an object`, "malformed");
+    }
+    files.push({ file, config, providers: (providers ?? {}) as Record<string, Record<string, unknown>> });
+  }
+  return files;
+}
+
 export async function readConfigInfo(target: ConfigTarget): Promise<{
   readonly path: string | null;
   readonly providers: Record<string, Record<string, unknown>>;
   readonly defaultModel: string | null;
 }> {
-  const resolved = await resolveConfigPath(target);
-  if (!resolved.exists) return { path: null, providers: {}, defaultModel: null };
-  const config = parseConfig(await fs.readFile(resolved.path, "utf8"), resolved.path);
-  const providers =
-    typeof config.providers === "object" && config.providers !== null && !Array.isArray(config.providers)
-      ? (config.providers as Record<string, Record<string, unknown>>)
-      : {};
-  const defaultModel = typeof config.model === "string" ? config.model : null;
-  return { path: resolved.path, providers, defaultModel };
+  const files = await configFiles(target);
+  const model = files.find(({ config }) => typeof config.model === "string")?.config.model;
+  return {
+    path: files[0]?.file ?? null,
+    providers: { ...files[1]?.providers, ...files[0]?.providers },
+    defaultModel: typeof model === "string" ? model : null,
+  };
 }
 
 export async function readProviders(target: ConfigTarget): Promise<Record<string, Record<string, unknown>>> {
@@ -442,9 +464,9 @@ export async function persistProvider(
 ): Promise<{ readonly path: string; readonly created: boolean; readonly replaced: boolean }> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     throwIfAborted(options.signal);
-    const target = await canonicalTarget(targetSpec);
+    const target = await canonicalTarget(targetSpec, providerID);
     const sameTarget = async () => {
-      const again = await canonicalTarget(targetSpec);
+      const again = await canonicalTarget(targetSpec, providerID);
       return again.path === target.path && again.canonical === target.canonical && again.exists === target.exists;
     };
     const outcome = await withLock(target.canonical, () =>
@@ -484,12 +506,12 @@ export async function removeProviderFromConfig(
 ): Promise<{ readonly path: string; readonly cleanedDiscover: boolean }> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     throwIfAborted(options.signal);
-    const target = await canonicalTarget(targetSpec);
+    const target = await canonicalTarget(targetSpec, providerID, true);
     if (!target.exists) {
       throw new ConfigError(`No config file found at ${target.path}.`, "not_found");
     }
     const sameTarget = async () => {
-      const again = await canonicalTarget(targetSpec);
+      const again = await canonicalTarget(targetSpec, providerID, true);
       return again.path === target.path && again.canonical === target.canonical && again.exists === target.exists;
     };
     const outcome = await withLock(target.canonical, () =>
