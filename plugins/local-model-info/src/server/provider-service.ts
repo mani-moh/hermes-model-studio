@@ -1543,12 +1543,17 @@ export function createProviderService(
         else if (item && typeof item === "object") collect(item);
       }
     };
-    for (const model of models) {
-      collect(model.settings);
-      collect({ headers: model.headers });
-      for (const value of Object.values(model.headers ?? {})) {
+    const collectHeaders = (headers: Record<string, unknown>) => {
+      for (const [name, value] of Object.entries(headers)) {
+        // OpenCode's public client title also names its built-in provider.
+        if (name.toLowerCase() === "x-title" && value === "opencode") continue;
         if (typeof value === "string") secrets.add(value);
       }
+    };
+    for (const model of models) {
+      collect(model.settings);
+      collect(model.headers);
+      collectHeaders(model.headers ?? {});
     }
     for (const provider of providers) collect(provider.settings);
 
@@ -1569,9 +1574,7 @@ export function createProviderService(
             headers: provider.headers ?? {},
             apiKey: model?.settings?.apiKey ?? provider.settings?.apiKey,
           };
-          for (const value of Object.values(target.headers)) {
-            if (typeof value === "string") secrets.add(value);
-          }
+          collectHeaders(target.headers);
           if (typeof target.apiKey === "string") secrets.add(target.apiKey);
           if (!target.baseURL || !METADATA_COMPATIBLE_RE.test(provider.package ?? model?.package ?? "")) {
             target.skip = "No configured compatible /models endpoint";
