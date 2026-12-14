@@ -429,6 +429,12 @@ test('rejects registry links that are not the identical -fast core', () => {
     ['gpt-6.3-astra-high-fast', { canonical_model_id: 'openai/gpt-6.3-astra' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
     ['foo-20250101-fast', { canonical_model_id: 'foo-20250202' }, aa({ id: 'aa-foo-date', slug: 'foo-20250202', name: 'Foo 20250202' })],
     ['gpt-6.3-astra', { canonical_model_id: 'openai/gpt-6.3-astra-high' }, aa({ id: 'aa-astra-high', slug: 'gpt-6-3-astra-high', name: 'GPT-6.3 Astra High' })],
+    // Only an actual trailing -fast tier counts; other separators before (or
+    // after) "fast" are not the tier, and a -fast self-link is not a plain link.
+    ['gpt-6.3-astra:fast', { canonical_model_id: 'openai/gpt-6.3-astra' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
+    ['gpt-6.3-astra_fast', { canonical_model_id: 'openai/gpt-6.3-astra' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
+    ['gpt-6.3-astra-fast-', { canonical_model_id: 'openai/gpt-6.3-astra' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
+    ['openai/gpt-6.3-astra-fast', { canonical_model_id: 'openai/gpt-6.3-astra-fast' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
   ];
   for (const [id, metadata, record] of cases) {
     assert.equal(matchAnalysis({ id, name: id, providerID: 'p', metadata }, [record]), null, id);
