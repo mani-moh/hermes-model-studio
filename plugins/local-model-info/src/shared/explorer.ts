@@ -394,18 +394,18 @@ export function matchAnalysis(
 
   // Guarded registry fallback: only after every primary path missed above
   // (explicit AA id, exact/stripped ambiguity included), and only for an
-  // explicitly linked -fast tier whose normalized core is identical to the
-  // linked core apart from the tier suffix and separators. The linked id is
-  // re-resolved through this same matcher, so ambiguity and release guards
-  // apply unchanged; the link never breaks a primary collision.
+  // explicitly linked -fast tier. The tier must be a literal trailing "-fast"
+  // on the requested suffix after known outer wrappers (suffixOf); only then
+  // is its core compared, separator-normalized, to the plain linked suffix.
+  // The linked id is re-resolved through this same matcher, so ambiguity and
+  // release guards apply unchanged; the link never breaks a primary collision.
   const linked = model.metadata?.canonical_model_id;
   if (typeof linked !== "string" || !linked.trim()) return null;
-  const stripFast = (value: string): string => {
-    const normalized = normalizeName(suffixOf(value));
-    return normalized.endsWith("-fast") ? normalized.slice(0, -5) : normalized;
-  };
-  if (!normalizeName(suffixOf(model.id)).endsWith("-fast")) return null;
-  if (stripFast(model.id) !== stripFast(linked)) return null;
+  const requestedSuffix = suffixOf(model.id);
+  if (!requestedSuffix.toLowerCase().endsWith("-fast")) return null;
+  const linkedSuffix = normalizeName(suffixOf(linked));
+  if (linkedSuffix.endsWith("-fast")) return null;
+  if (normalizeName(requestedSuffix.slice(0, -5)) !== linkedSuffix) return null;
   const resolved = matchAnalysis({ id: linked, metadata: null }, records, index);
   return resolved
     ? { record: resolved.record, method: "Registry-linked -fast tier (canonical_model_id); inspect AA configuration", confidence: 1 }
