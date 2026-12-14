@@ -42,6 +42,24 @@ function storage() {
   return { async get(key) { return structuredClone(values.get(key)); }, async set(key, value) { values.set(key, structuredClone(value)); } };
 }
 
+test('public client title keeps OpenCode selectable while private headers stay redacted', async t => {
+  const options = parseOptions({});
+  const service = createProviderService({
+    model: { list: async () => ({ data: [
+      { id: 'big-pickle', providerID: 'opencode', name: 'fixture-private-header' },
+      { id: 'example', providerID: 'other', headers: { 'X-Title': 'opencode', 'X-Custom': 'fixture-private-header' } },
+    ] }) },
+    provider: { list: async () => ({ data: [
+      { id: 'opencode' }, { id: 'other', headers: { 'x-title': 'opencode' } },
+    ] }) },
+  }, options, new StudioStore(storage(), options), () => {});
+  t.after(() => service.dispose());
+  const catalog = await service.getCatalog({ catalogOnly: true });
+  assert.equal(catalog.models[0].providerID, 'opencode');
+  assert.equal(catalog.providers[0].id, 'opencode');
+  assert.ok(!JSON.stringify(catalog).includes('fixture-private-header'));
+});
+
 test('endpoint discovery requires explicit unambiguous metadata, never model names or URLs', () => {
   assert.equal(typeof discovery.detectEndpoint, 'function');
   for (const [metadata, expected] of [
