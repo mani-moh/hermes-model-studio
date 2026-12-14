@@ -10,6 +10,33 @@ import { createProviderService } from '../plugins/local-model-info/dist/server/p
 const CHAT = '@opencode/ai/providers/openai-compatible';
 const RESPONSES = `${CHAT}/responses`;
 const ref = (id) => JSON.stringify(['example', id]);
+test('passive OpenCode catalog uses exact provider registry identity without inheriting price or another provider’s alias', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-registry-'));
+  const previous = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = tmp;
+  t.after(() => {
+    if (previous === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = previous;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const id = 'openai/gpt-6.3-astra-fast';
+  const cache = path.join(tmp, 'opencode-model-studio');
+  fs.mkdirSync(cache);
+  fs.writeFileSync(path.join(cache, 'models-dev.json'), JSON.stringify({ timestamp: Date.now(), data: {
+    kilo: { models: { [id]: { id, canonical_model_id: 'openai/gpt-6.3-astra', pricing: { prompt: '3' } } } },
+  } }));
+  const models = ['kilo', 'another'].map(providerID => ({ id, providerID, cost: [{ input: 5, output: 9 }] }));
+  const options = parseOptions({});
+  const service = createProviderService({
+    model: { list: async () => ({ data: models }) },
+    provider: { list: async () => ({ data: models.map(m => ({ id: m.providerID })) }) },
+  }, options, new StudioStore(storage(), options), () => {});
+  t.after(() => service.dispose());
+  const { models: [kilo, other] } = await service.getCatalog({ catalogOnly: true });
+  assert.equal(kilo.metadata?.canonical_model_id, 'openai/gpt-6.3-astra');
+  assert.equal(other.metadata?.canonical_model_id, undefined);
+  assert.equal(kilo.price.input, 5);
+});
 function storage() {
   const values = new Map();
   return { async get(key) { return structuredClone(values.get(key)); }, async set(key, value) { values.set(key, structuredClone(value)); } };

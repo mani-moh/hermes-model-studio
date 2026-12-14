@@ -620,6 +620,10 @@ async function inspect(h, index = 0) {
 test('native command and Studio pill route to the session, render text safely and select its effort', async t => {
   const h = studio(t);
   assert.equal(h.commands[0]().slash.name, 'models-info');
+  assert.equal(h.commands[0]().bind, 'mod+shift+m');
+  const dock = h.commands.map(command => command()).find(command => command.id === 'dock-side');
+  assert.equal(dock.bind, 'mod+alt+m');
+  assert.equal(dock.slash.name, 'dock-side');
   const pill = h.pills.find(p => p.id === 'model-studio').show();
   assert.equal(pill.label, 'Model Studio');
   pill.run(); await flush();
