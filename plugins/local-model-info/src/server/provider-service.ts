@@ -26,6 +26,7 @@ import {
 import {
   applyNativeModel,
   applyUniversalVariants,
+  cachedRegistryLinks,
   clearModelsDevCache,
   discoverAndEnrich,
   fetchEndpointModelsAndMeta,
@@ -1659,18 +1660,17 @@ export function createProviderService(
     }
 
     const providerByID = new Map(providers.map((p: any) => [p.id as string, p]));
+    const registry = cachedRegistryLinks();
     // Per-row endpoint info is resolved lazily by the inspector (endpointResolve);
     // shipping it for every row cost ~110B × N on every catalog fetch.
     const rows = models
       .filter((m: RawModelLike) => m.enabled !== false)
-      .map((model: RawModelLike) =>
-        normalizeModel(
-          model,
-          (providerByID.get(model.providerID) ?? {}) as { name?: string },
-          results.get(model.providerID)?.models?.get(model.id),
-          secretList,
-        ),
-      );
+      .map((model: RawModelLike) => {
+        const remote = results.get(model.providerID)?.models?.get(model.id);
+        const linked = registry?.get(`${model.providerID}/${model.id}`);
+        const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
+        return normalizeModel(model, (providerByID.get(model.providerID) ?? {}) as { name?: string }, metadata, secretList);
+      });
 
     let usage: unknown = null;
     try {

@@ -64,6 +64,7 @@ function legacyCacheFile(): string {
 
 interface ModelsDevEntry {
   readonly id?: string;
+  readonly canonical_model_id?: string;
   readonly name?: string;
   readonly reasoning?: boolean;
   readonly temperature?: boolean;
@@ -78,9 +79,33 @@ interface ModelsDevEntry {
 }
 
 let lookup: Promise<Map<string, ModelsDevEntry>> | null = null;
+let registryLinks: { file: string; mtime: number; links: Map<string, string> } | undefined;
+
+// Registry links belong to the exact provider and full route ID, unlike the shared pricing lookup.
+export function cachedRegistryLinks(): ReadonlyMap<string, string> | undefined {
+  const file = cacheFile();
+  let stat;
+  try { stat = fs.statSync(file, { throwIfNoEntry: false }); } catch { return; }
+  if (!stat?.isFile()) return;
+  if (registryLinks?.file === file && registryLinks.mtime === stat.mtimeMs) return registryLinks.links;
+  const data = readCacheFile(file)?.data;
+  if (!data) return;
+  const links = new Map<string, string>();
+  for (const provider of ["kilo", "openrouter", "requesty", "google", "nvidia", "zai"]) {
+    for (const [id, model] of Object.entries(data[provider]?.models ?? {})) {
+      const linked = model?.canonical_model_id;
+      if (model?.id === id && typeof linked === "string" && linked !== id && linked.trim() && linked.length <= 256) {
+        links.set(`${provider}/${id}`, linked);
+      }
+    }
+  }
+  registryLinks = { file, mtime: stat.mtimeMs, links };
+  return links;
+}
 
 export function clearModelsDevCache(): void {
   lookup = null;
+  registryLinks = undefined;
   for (const file of [cacheFile(), legacyCacheFile()]) {
     try {
       fs.rmSync(file, { force: true });

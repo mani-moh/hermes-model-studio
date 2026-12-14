@@ -3,6 +3,7 @@ import { StudioRpc, rpc } from "../shared/rpc.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
 import { createProviderService } from "./provider-service.js";
+import { limitHttpHistory, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
 
@@ -212,6 +213,8 @@ const plugin = {
 
     await ctx.provider?.transform?.((editor: any) => service.transformProviders(editor));
     await ctx.model?.transform?.((editor: any) => service.transformModels(editor));
+    await ctx.session?.hook?.("http.request", limitHttpHistory);
+    await ctx.session?.hook?.("experimental.ws.send", limitSocketHistory);
 
     await ctx.tool?.transform?.((tools: any) => {
       tools.add({
