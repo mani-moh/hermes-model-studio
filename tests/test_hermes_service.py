@@ -514,8 +514,8 @@ class ServiceTests(unittest.TestCase):
             return base
 
         models = {
-            "vendor/alpha:free": entry("vendor/alpha:free", cost={"input": 0, "output": 0}),
-            "vendor/beta": entry("vendor/beta"),
+            "vendor/alpha:free": entry("vendor/alpha:free", cost={"input": 0, "output": 0}, canonical_slug="x" * 300, canonical_model_id="vendor/alpha", artificial_analysis_id="aa-alpha"),
+            "vendor/beta": entry("vendor/beta", canonical_slug="beta", canonical_model_id="vendor/beta", artificial_analysis_id=123, settings={"api_key": "fixture-secret-value"}),
             "vendor/deprecated-one": entry("vendor/deprecated-one", status="deprecated"),
             "vendor/no-tools": entry("vendor/no-tools", tool_call=False),
             "vendor/image-gen": entry("vendor/image-gen", modalities={"input": ["text"], "output": ["image"]}),
@@ -552,7 +552,7 @@ class ServiceTests(unittest.TestCase):
         nvidia_models = {
             "google/google-paligemma": entry("google/google-paligemma", tool_call=False),
             "nvidia/chat-one": entry("nvidia/chat-one"),
-            "nvidia/native-one": entry("nvidia/native-one"),
+            "nvidia/native-one": entry("nvidia/native-one", canonical_slug="native-one", canonical_model_id="nvidia/native-one", artificial_analysis_id="aa-native-one"),
             "nvidia/pic": entry("nvidia/pic", type="image", modalities={"input": ["text"], "output": ["image"]}),
             "nvidia/old-deprecated": entry("nvidia/old-deprecated", status="deprecated"),
         }
@@ -738,6 +738,65 @@ class ServiceTests(unittest.TestCase):
         # nvidia has no twin: still supplemented.
         self.assertIn("google/google-paligemma", {m["id"] for m in catalog["models"] if m["providerID"] == "nvidia"})
         self.assertEqual(self.backend.writes, 0)
+
+    def test_catalog_identity_transport_from_registry_native_and_supplemented(self):
+        # Identity evidence already read from the cached models.dev registry must
+        # survive for a native row the registry also represents and for a
+        # supplemented row, but only as short plain strings: an invalid field and
+        # unrelated private nested data never ship, native pricing/limits win.
+        fetch, hide, _ = self._openrouter_fixture()
+        self.host._backend = None
+        self.host.config = lambda: copy.deepcopy(self.backend.doc)
+        modules = self._patch_openrouter(fetch, hide)
+        with patch.dict(sys.modules, modules):
+            catalog = self.service.call("catalog", {})
+        self.assertNotEqual(catalog.get("ok"), False, catalog)
+        native = next(m for m in catalog["models"] if m["providerID"] == "nvidia" and m["id"] == "nvidia/native-one")
+        self.assertEqual(native["limit"]["context"], 32000)
+        self.assertEqual(native["metadata"]["canonical_slug"], "native-one")
+        self.assertEqual(native["metadata"]["canonical_model_id"], "nvidia/native-one")
+        self.assertEqual(native["metadata"]["artificial_analysis_id"], "aa-native-one")
+
+        beta = next(m for m in catalog["models"] if m["providerID"] == "openrouter" and m["id"] == "vendor/beta")
+        self.assertEqual(beta["metadata"]["canonical_slug"], "beta")
+        self.assertEqual(beta["metadata"]["canonical_model_id"], "vendor/beta")
+        self.assertNotIn("artificial_analysis_id", beta["metadata"])  # invalid non-string field dropped
+        self.assertNotIn("settings", beta["metadata"])
+        self.assertNotIn("fixture-secret-value", json.dumps(beta))
+
+        alpha = next(m for m in catalog["models"] if m["providerID"] == "openrouter" and m["id"] == "vendor/alpha:free")
+        self.assertNotIn("canonical_slug", alpha["metadata"])  # overlong field dropped
+        self.assertEqual(alpha["metadata"]["canonical_model_id"], "vendor/alpha")
+        self.assertEqual(alpha["metadata"]["artificial_analysis_id"], "aa-alpha")
+        self.assertEqual(alpha["price"]["input"], 0)
+        self.assertEqual(self.backend.writes, 0)
+
+    def test_catalog_identity_from_configured_model_and_stale_discovery(self):
+        # Configured model identity wins per-field over discovery evidence;
+        # invalid configured values fall through to valid discovery values.
+        # Once the provider endpoint changes, stale discovery identity (and its
+        # private nested data) must not ship, while configured identity remains.
+        from studio.service import StudioService
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["models"]["one"] = {"transport": "responses", "canonical_model_id": "vendor/one", "artificial_analysis_id": "aa-one", "canonical_slug": 123}
+        self.host.cache_discovery("custom:mixed", entry, {"nativeModels": [{"id": "one", "cost": [], "capabilities": {}}], "rawById": {"one": {"canonical_slug": "one", "canonical_model_id": "stale/one", "tool_call": True, "private": {"api_key": "fixture-secret-value"}}}})
+        catalog = self.service.call("catalog", {})
+        row = next(m for m in catalog["models"] if m["providerID"] == "custom:mixed" and m["id"] == "one")
+        self.assertEqual(row["metadata"]["canonical_model_id"], "vendor/one")
+        self.assertEqual(row["metadata"]["artificial_analysis_id"], "aa-one")
+        self.assertEqual(row["metadata"]["canonical_slug"], "one")
+        self.assertEqual(row["metadata"]["tool_call"], True)
+        self.assertNotIn("fixture-secret-value", json.dumps(row))
+
+        entry["api"] = "https://changed.test/v1"
+        fresh = StudioService(host=self.host)
+        self.addCleanup(fresh.close)
+        stale_row = next(m for m in fresh.call("catalog", {})["models"] if m["providerID"] == "custom:mixed" and m["id"] == "one")
+        self.assertEqual(stale_row["metadata"]["canonical_model_id"], "vendor/one")
+        self.assertEqual(stale_row["metadata"]["artificial_analysis_id"], "aa-one")
+        self.assertNotIn("canonical_slug", stale_row["metadata"])
+        self.assertNotIn("tool_call", stale_row["metadata"])
+        self.assertNotIn("fixture-secret-value", json.dumps(stale_row))
 
     def test_builtin_supplement_absent_when_native_row_absent(self):
         # No native payload row for a built-in -> supplement must not invent a

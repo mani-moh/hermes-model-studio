@@ -118,6 +118,28 @@ test('TokenHarbor explicitly priced per-million fields retain zero and cache pri
   assert.equal(row.metadata.pricing, undefined, 'pricing is extracted to row.price, not repeated in slim metadata');
 });
 
+test('identity metadata ships only short plain strings for the three identity fields', async () => {
+  const { normalizeModel } = await load();
+  assert.equal(typeof normalizeModel, 'function');
+  const row = normalizeModel({ id: 'x', providerID: 'p' }, {}, {
+    canonical_slug: 'vendor/x', artificial_analysis_id: 'aa-x', canonical_model_id: 'vendor/x',
+    tool_call: true, api_key: 'hidden-fixture-secret', private_nested: { secret: 'also-hidden' },
+  });
+  assert.equal(row.metadata.canonical_slug, 'vendor/x');
+  assert.equal(row.metadata.artificial_analysis_id, 'aa-x');
+  assert.equal(row.metadata.canonical_model_id, 'vendor/x');
+  assert.equal(row.metadata.tool_call, true);
+  assert.ok(!JSON.stringify(row).includes('hidden-fixture-secret'));
+  assert.ok(!JSON.stringify(row).includes('also-hidden'));
+
+  const invalid = normalizeModel({ id: 'x', providerID: 'p' }, {}, {
+    canonical_slug: 42, artificial_analysis_id: '   ', canonical_model_id: 'y'.repeat(300),
+  });
+  assert.equal(invalid.metadata.canonical_slug, undefined);
+  assert.equal(invalid.metadata.artificial_analysis_id, undefined);
+  assert.equal(invalid.metadata.canonical_model_id, undefined);
+});
+
 test('endpoint reads retain quota headers, reject redirects, errors and oversized responses', async t => {
   const { fetchMetadata } = await load();
   assert.equal(typeof fetchMetadata, 'function');

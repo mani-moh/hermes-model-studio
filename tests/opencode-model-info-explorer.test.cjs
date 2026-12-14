@@ -361,3 +361,108 @@ test('ambiguous aliases stay ambiguous after verified wrapper removal', () => {
   const dsDec = aa({ id: 'aa-ds-dec', slug: 'deepseek-v2-5', name: "DeepSeek-V2.5 (Dec '24)", releaseDate: '2024-12-10' });
   assert.equal(matchAnalysis({ id: 'deepseek-v2.5@eu', name: 'DeepSeek V2.5', providerID: 'p' }, [dsSep, dsDec]), null);
 });
+
+test('resolves an explicitly linked -fast tier only after a primary miss, with registry provenance', () => {
+  const astra = aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra (Max)' });
+  const linked = matchAnalysis(
+    { id: 'openai/gpt-6.3-astra-fast', name: 'GPT-6.3 Astra Fast', providerID: 'p', metadata: { canonical_model_id: 'openai/gpt-6.3-astra' } },
+    [astra],
+  );
+  assert.equal(linked?.record, astra);
+  assert.match(linked.method, /registry|canonical_model_id/i);
+  assert.equal(linked.confidence, 1);
+
+  // Separator-only difference in the decimal core still counts as the same core.
+  const claude = aa({ id: 'aa-claude55', slug: 'claude-opus-5-5', name: 'Claude Opus 5.5' });
+  assert.equal(
+    matchAnalysis(
+      { id: 'anthropic/claude-opus-5.5-fast', name: 'Claude Opus 5.5 Fast', providerID: 'p', metadata: { canonical_model_id: 'anthropic/claude-opus-5-5' } },
+      [claude],
+    )?.record,
+    claude,
+  );
+
+  // Verified wrappers after the tier do not change the linked core.
+  assert.equal(
+    matchAnalysis(
+      { id: 'gpt-6.3-astra-fast:batch', name: 'GPT-6.3 Astra Fast', providerID: 'p', metadata: { canonical_model_id: 'openai/gpt-6.3-astra' } },
+      [astra],
+    )?.record,
+    astra,
+  );
+
+  // No general -fast removal: without an explicit link the tier stays unmatched.
+  assert.equal(matchAnalysis({ id: 'openai/gpt-6.3-astra-fast', name: 'GPT-6.3 Astra Fast', providerID: 'p' }, [astra]), null);
+
+  // Stronger local/provider evidence wins: an exact -fast record beats the link,
+  // a known provider AA ID beats the link, and an unknown one stays unresolved.
+  const fast = aa({ id: 'aa-astra-fast', slug: 'gpt-6-3-astra-fast', name: 'GPT-6.3 Astra Fast' });
+  assert.equal(
+    matchAnalysis(
+      { id: 'openai/gpt-6.3-astra-fast', name: 'GPT-6.3 Astra Fast', providerID: 'p', metadata: { canonical_model_id: 'openai/gpt-6.3-astra' } },
+      [astra, fast],
+    )?.record,
+    fast,
+  );
+  assert.equal(
+    matchAnalysis(
+      { id: 'openai/gpt-6.3-astra-fast', name: 'GPT-6.3 Astra Fast', providerID: 'p', metadata: { canonical_model_id: 'openai/gpt-6.3-astra', artificial_analysis_id: 'aa-astra' } },
+      [astra, fast],
+    )?.record,
+    astra,
+  );
+  assert.equal(
+    matchAnalysis(
+      { id: 'openai/gpt-6.3-astra-fast', name: 'GPT-6.3 Astra Fast', providerID: 'p', metadata: { canonical_model_id: 'openai/gpt-6.3-astra', artificial_analysis_id: 'missing-id' } },
+      [astra],
+    ),
+    null,
+  );
+});
+
+test('rejects registry links that are not the identical -fast core', () => {
+  const cases = [
+    ['gemini-pro-latest', { canonical_model_id: 'google/gemini-3.1-pro-preview' }, aa({ id: 'aa-gem', slug: 'gemini-3-1-pro-preview', name: 'Gemini 3.1 Pro Preview' })],
+    ['deepseek-v3.2-thinking', { canonical_model_id: 'deepseek-v3.2' }, aa({ id: 'aa-ds', slug: 'deepseek-v3-2', name: 'DeepSeek V3.2' })],
+    ['gpt-6.2-astra-pro', { canonical_model_id: 'openai/gpt-6.2-astra' }, aa({ id: 'aa-astra62', slug: 'gpt-6-2-astra', name: 'GPT-6.2 Astra' })],
+    ['foo-31b-fast', { canonical_model_id: 'foo-30b' }, aa({ id: 'aa-foo30', slug: 'foo-30b', name: 'Foo 30B' })],
+    ['gpt-6.3-astra-high-fast', { canonical_model_id: 'openai/gpt-6.3-astra' }, aa({ id: 'aa-astra', slug: 'gpt-6-3-astra', name: 'GPT-6.3 Astra' })],
+    ['foo-20250101-fast', { canonical_model_id: 'foo-20250202' }, aa({ id: 'aa-foo-date', slug: 'foo-20250202', name: 'Foo 20250202' })],
+    ['gpt-6.3-astra', { canonical_model_id: 'openai/gpt-6.3-astra-high' }, aa({ id: 'aa-astra-high', slug: 'gpt-6-3-astra-high', name: 'GPT-6.3 Astra High' })],
+  ];
+  for (const [id, metadata, record] of cases) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p', metadata }, [record]), null, id);
+  }
+});
+
+test('registry fallback does not break alias ambiguity or collisions', () => {
+  const lingA = aa({ id: 'aa-ling-a', slug: 'ling-3-1-flash', name: 'Ling 3.1 Flash 1019', releaseDate: '2026-10-22' });
+  const lingB = aa({ id: 'aa-ling-b', slug: 'ling-3-1-flash-1001', name: 'Ling 3.1 Flash', releaseDate: '2026-10-01' });
+  const lingFast = { id: 'ling-3.1-flash-fast', name: 'Ling 3.1 Flash Fast', providerID: 'p', metadata: { canonical_model_id: 'ling-3.1-flash' } };
+  // The linked core itself is ambiguous, so the fallback must stay unresolved...
+  assert.equal(matchAnalysis(lingFast, [lingA, lingB]), null);
+  // ...while the same link resolves when the core is unambiguous.
+  assert.equal(matchAnalysis(lingFast, [lingA])?.record, lingA);
+
+  // A primary exact collision is not broken by a registry link to a third record.
+  const fastA = aa({ id: 'aa-fast-a', slug: 'qwen3-8-max-fast', name: 'Qwen3.8 Max', releaseDate: '2026-09-02' });
+  const fastB = aa({ id: 'aa-fast-b', slug: 'qwen3-8-max-0803', name: 'Qwen3.8 Max Fast', releaseDate: '2026-08-03' });
+  const base = aa({ id: 'aa-base', slug: 'qwen3-8-max', name: 'Qwen3.8 Max (0902)', releaseDate: '2026-09-02' });
+  assert.equal(
+    matchAnalysis(
+      { id: 'qwen3.8-max-fast', name: 'Qwen3.8 Max Fast', providerID: 'p', metadata: { canonical_model_id: 'qwen3.8-max' } },
+      [fastA, fastB, base],
+    ),
+    null,
+  );
+});
+
+test('matches only the verified Beam 1.0 release spelling', () => {
+  const beam = aa({ id: 'aa-beam', slug: 'reflection-beam', name: 'Reflection Beam', releaseDate: '2026-10-16' });
+  for (const id of ['reflection/beam-1.0-501b-a23b', 'beam-1.0-501b-a23b']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [beam])?.record, beam, id);
+  }
+  for (const id of ['beam', 'reflection/beam-contributor', 'beam-contributor', 'beam-2.0-501b-a23b', 'beam-1.0-502b-a23b', 'beam-1p0-501b-a23b']) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [beam]), null, id);
+  }
+});
