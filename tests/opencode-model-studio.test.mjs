@@ -87,6 +87,24 @@ test("JSONC config-store preserves comments, updates existing providers, and blo
   }
 });
 
+test('providers in both OpenCode config files stay manageable without shadowing or deleting the default', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-split-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = scopeTarget('project', dir);
+  const main = path.join(dir, 'opencode.jsonc');
+  const extra = path.join(dir, 'opencode.json');
+  const text = '// preserve this file\n{"model":"second/model","providers":{"first":{"name":"First"}}}';
+  fs.writeFileSync(main, text);
+  fs.writeFileSync(extra, JSON.stringify({ providers: { second: { name: 'Second' }, third: { name: 'Third' } } }));
+  assert.deepEqual(Object.keys(await readProviders(target)).sort(), ['first', 'second', 'third']);
+  await persistProvider(target, 'second', { name: 'Updated', baseURL: 'https://second.invalid/v1', package: 'fixture' }, { overwrite: true });
+  await assert.rejects(removeProviderFromConfig(target, 'second'), e => e.code === 'default_model');
+  await removeProviderFromConfig(target, 'third');
+  assert.equal(fs.readFileSync(main, 'utf8'), text);
+  assert.equal(JSON.parse(fs.readFileSync(extra, 'utf8')).providers.second.name, 'Updated');
+  assert.equal((await readProviders(target)).third, undefined);
+});
+
 test("verification classification detects mismatches and isConfirmedFreeModel rejects unverified config defaults", () => {
   assert.equal(
     classifyVerificationMismatch({ id: "claude-sonnet-4-5" }, { label: "Claude Sonnet 4.5", model: "claude-sonnet-4-5", probability: 0.94 }, "match"),
