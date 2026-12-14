@@ -106,6 +106,43 @@ test('normal discovery carries endpoint evidence without adding any probe reques
   assert.equal(requests.length, 2, 'only existing model discovery and metadata catalog requests');
 });
 
+test('discovery keeps saved local selections while sending the original upstream model ID', async t => {
+  const previous = globalThis.fetch;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-wire-id-'));
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = tmp;
+  discovery.clearModelsDevCache();
+  t.after(() => {
+    globalThis.fetch = previous;
+    discovery.clearModelsDevCache();
+    if (cache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = cache;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const ids = ['vendor/model[1m]:free', '~vendor/latest', 'flash-官方', 'vendor/id@eu', 'plain'];
+  globalThis.fetch = async url => Response.json(String(url).endsWith('/models')
+    ? { data: [...ids, 'secret-token[1m]'].map(id => ({ id })) } : {});
+  const result = await discovery.discoverAndEnrich('https://fixture.invalid/v1', { apiKey: 'secret-token' });
+  assert.deepEqual(result.nativeModels.map(m => m.id), ['vendor/model_1m_:free', '_vendor/latest', 'flash-__', 'vendor/id_eu', 'plain']);
+  const wire = JSON.parse(JSON.stringify(result.nativeModels)).map(model => {
+    const draft = {};
+    discovery.applyNativeModel(draft, model);
+    return draft.modelID;
+  });
+  assert.deepEqual(wire, ids);
+});
+
+test('OpenCode classifies media-only discovery without hiding multimodal chat', () => {
+  for (const [output, type] of [[['image'], 'image'], [['video'], 'video'], [['audio'], 'speech'], [['text', 'image'], undefined]]) {
+    const draft = {};
+    discovery.applyNativeModel(draft, {
+      id: 'model', name: 'Model', capabilities: { tools: false, input: ['text'], output },
+      limit: { context: 8192, output: 1024 }, cost: [], released: 0, status: 'active',
+    });
+    assert.equal(draft.type, type);
+  }
+});
+
 test('free-route discovery inherits only missing limits and respects route restrictions', async (t) => {
   const previousFetch = globalThis.fetch;
   const previousCache = process.env.XDG_CACHE_HOME;

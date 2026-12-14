@@ -378,6 +378,7 @@ function num(value: unknown): number | undefined {
 export interface NativeModelSpec {
   readonly endpoint?: EndpointProtocol;
   readonly id: string;
+  readonly upstreamID?: string;
   readonly name: string;
   readonly family?: string;
   readonly capabilities: {
@@ -511,6 +512,8 @@ export async function discoverAndEnrich(
 
     nativeModels.push({
       id,
+      // Keep local refs stable for saved selections, but route with the provider's exact ID.
+      ...(item.id !== id && /^[\p{L}\p{N}/_:.@~\[\]-]{1,1024}$/u.test(item.id) ? { upstreamID: item.id } : {}),
       ...(detectEndpoint(item) ? { endpoint: detectEndpoint(item) } : {}),
       name: options.displayStyle === "name" ? remoteName ?? meta?.name ?? id : id,
       ...(typeof meta?.family === "string" && meta.family.length > 0 ? { family: meta.family } : {}),
@@ -534,7 +537,12 @@ export async function discoverAndEnrich(
 }
 
 export function applyNativeModel(draft: Record<string, unknown>, model: NativeModelSpec): void {
-  draft.modelID = model.id;
+  draft.modelID = model.upstreamID ?? model.id;
+  const { output } = model.capabilities;
+  if (!output.includes("text")) {
+    const media = output.find(type => type === "image" || type === "video" || type === "audio");
+    if (media) draft.type = media === "audio" ? "speech" : media;
+  }
   draft.name = model.name;
   if (model.family === undefined) delete draft.family;
   else draft.family = model.family;
