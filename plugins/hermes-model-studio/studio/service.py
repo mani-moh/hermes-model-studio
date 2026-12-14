@@ -28,6 +28,24 @@ _READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBan
 # file signal (in-process pricing/Nous caches) lag at most this long. See _catalog_key.
 _CATALOG_TTL_SECONDS = 60.0
 
+_IDENTITY_FIELDS = ("canonical_slug", "artificial_analysis_id", "canonical_model_id")
+_IDENTITY_MAX_LENGTH = 256
+
+
+def _identity_metadata(*sources):
+    """First short non-empty plain string per identity field, in source order."""
+    identity = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in _IDENTITY_FIELDS:
+            if key in identity:
+                continue
+            value = source.get(key)
+            if isinstance(value, str) and value.strip() and len(value) <= _IDENTITY_MAX_LENGTH:
+                identity[key] = value
+    return identity
+
 
 class StudioService:
     def __init__(self, ctx=None, *, host=None, core=None):
@@ -571,8 +589,15 @@ class StudioService:
                     if not isinstance(_cat_models, dict):
                         continue
                     for _mid, _raw in _cat_models.items():
-                        if not isinstance(_raw, dict) or (_pid, _mid) in models:
-                            continue  # native inventory row wins; never overwrite
+                        if not isinstance(_raw, dict):
+                            continue
+                        _identity = _identity_metadata(_raw)
+                        if (_pid, _mid) in models:
+                            # Native inventory row wins for catalog fields, but
+                            # registry identity evidence still transports.
+                            if _identity:
+                                models[(_pid, _mid)]["metadata"] = _identity_metadata(models[(_pid, _mid)].get("metadata"), _raw)
+                            continue
                         if _raw.get("status") == "deprecated" or _raw.get("type") in ("image", "video"):
                             continue
                         _out = (_raw.get("modalities") or {}).get("output")
@@ -594,7 +619,7 @@ class StudioService:
                         _variants = [{"id": e} for e in _efforts]
                         if _raw.get("reasoning") and not _variants:
                             _variants = [{"id": e} for e in EFFORTS if e != "none"]
-                        models[(_pid, _mid)] = {"id": _mid, "providerID": _pid, "name": _raw.get("name") or _mid, "capabilities": {}, "limit": {"context": _lim.get("context"), "output": _lim.get("output")}, "cost": [{"input": _cost.get("input"), "output": _cost.get("output")}], "variants": _variants, "metadata": {"tool_call": _raw.get("tool_call")}}
+                        models[(_pid, _mid)] = {"id": _mid, "providerID": _pid, "name": _raw.get("name") or _mid, "capabilities": {}, "limit": {"context": _lim.get("context"), "output": _lim.get("output")}, "cost": [{"input": _cost.get("input"), "output": _cost.get("output")}], "variants": _variants, "metadata": {**_identity, "tool_call": _raw.get("tool_call")}}
         for identity, source in entries.items():
             entry = source["entry"]
             provider_protocol = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
@@ -606,7 +631,11 @@ class StudioService:
             inventory_models = {model: {} for provider, model in models if provider == identity}
             for model, model_config in (inventory_models | configured_models).items():
                 existing = models.get((identity, model), {})
-                metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), state=state, entry=entry)
+                # cached_metadata already rejects stale discovery; identity then
+                # merges per-field: configured entry, valid discovery, registry row.
+                raw_metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), state=state, entry=entry)
+                metadata_base = {k: v for k, v in raw_metadata.items() if k not in _IDENTITY_FIELDS} if isinstance(raw_metadata, dict) else {}
+                metadata = {**metadata_base, **_identity_metadata(model_config, raw_metadata, existing.get("metadata"))} or None
                 native_model = native.get(model, {})
                 cost = model_config.get("studio_cost", model_config.get("cost", native_model.get("cost") or existing.get("cost", [])))
                 if isinstance(cost, dict):

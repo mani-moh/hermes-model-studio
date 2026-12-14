@@ -148,8 +148,6 @@ export interface RawRemoteModel {
 // Endpoint detection still receives the raw remote blob server-side; this projection is output-only.
 // Pricing/limits are already extracted into row.price/row.limit above, so they are not repeated here.
 const metadataAllowlist = [
-  "canonical_slug",
-  "artificial_analysis_id",
   "tool_call",
   "reasoning",
   "supported_parameters",
@@ -175,11 +173,17 @@ function slimCapabilities(caps: Record<string, unknown> | undefined): { tools?: 
   return out;
 }
 
+const identityAllowlist = ["canonical_slug", "artificial_analysis_id", "canonical_model_id"] as const;
+
 function slimMetadata(remote: RawRemoteModel | undefined): Record<string, unknown> | null {
   if (!remote) return null;
   const slim: Record<string, unknown> = {};
   for (const key of metadataAllowlist) {
     if (remote[key] !== undefined) slim[key] = remote[key];
+  }
+  for (const key of identityAllowlist) {
+    const value = remote[key];
+    if (typeof value === "string" && value.trim() && value.length <= 256) slim[key] = value;
   }
   const architecture = remote.architecture;
   if (architecture && typeof architecture === "object" && !Array.isArray(architecture)) {

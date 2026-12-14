@@ -118,6 +118,7 @@ const verifiedIdentityAliases = new Map([
   ["ergo-1-0", "amazon-ergo"],
   ["amazon-ergo-1-0", "amazon-ergo"],
   ["muse-glimmer-30b", "muse-glimmer"],
+  ["beam-1-0-501b-a23b", "reflection-beam"],
 ]);
 
 function identityTokens(value: unknown): IdentityProfile {
@@ -171,20 +172,12 @@ function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): strin
   const verified = verifiedIdentityAliases.get(normalizeName(suffixOf(model.id)));
   if (verified) values.push(verified);
   const canonical = model.metadata?.canonical_slug;
-  if (typeof canonical === "string" && canonical.trim()) {
-    const modelIdentity = identityTokens(model.id);
-    const canonicalIdentity = identityTokens(canonical);
-    const sameTokens =
-      modelIdentity.tokens.size === canonicalIdentity.tokens.size &&
-      [...modelIdentity.tokens].every((token) => canonicalIdentity.tokens.has(token));
-    const sameNumbers = modelIdentity.numberSig === canonicalIdentity.numberSig;
-    const datesCompatible =
-      modelIdentity.dates.size === 0 ||
-      canonicalIdentity.dates.size === 0 ||
-      (modelIdentity.dates.size === canonicalIdentity.dates.size &&
-        [...modelIdentity.dates].every((date) => canonicalIdentity.dates.has(date)));
-    if (sameTokens && sameNumbers && datesCompatible) values.push(canonical);
-  }
+  if (
+    typeof canonical === "string" &&
+    canonical.trim() &&
+    equivalentIdentity(identityTokens(model.id), identityTokens(canonical))
+  )
+    values.push(canonical);
   return values;
 }
 
@@ -337,56 +330,41 @@ export function matchAnalysis(
   const identities = [model.id];
   if (typeof canonical === "string" && suffix(canonical) === suffix(model.id)) identities.push(canonical);
 
-  const exactMatches = new Map<AAModelRecord, IdentityProfile[]>();
   const identityProfiles = identities.map((value) => identityTokens(value));
   const exactDates = new Set<string>();
   for (const profile of identityProfiles) for (const date of profile.dates) exactDates.add(date);
-  identities.forEach((value, i) => {
-    for (const candidate of [value, value.slice(value.lastIndexOf("/") + 1)]) {
-      const set = index.exact.get(normalizeName(candidate));
-      if (!set) continue;
-      for (const record of set) {
-        const list = exactMatches.get(record) ?? [];
-        list.push(identityProfiles[i]);
-        exactMatches.set(record, list);
+  // One exact-lookup path for the raw and wrapper-stripped spellings. A shared
+  // key is ambiguous at either stage and must never be narrowed by eligibility
+  // filtering or later evidence; a real exact hit keeps priority over stripping.
+  const exactLookup = (transform: (value: string) => string) => {
+    const found = new Map<AAModelRecord, IdentityProfile[]>();
+    identities.forEach((value, i) => {
+      const transformed = transform(value);
+      for (const candidate of [transformed, transformed.slice(transformed.lastIndexOf("/") + 1)]) {
+        const set = index.exact.get(normalizeName(candidate));
+        if (!set) continue;
+        for (const record of set) {
+          const list = found.get(record) ?? [];
+          list.push(identityProfiles[i]);
+          found.set(record, list);
+        }
       }
-    }
-  });
-  if (exactMatches.size > 1) return null;
-  if (exactMatches.size === 1) {
-    const [only, profiles] = [...exactMatches.entries()][0];
+    });
+    return found;
+  };
+  const resolveExact = (found: Map<AAModelRecord, IdentityProfile[]>): AAMatchResult | null | undefined => {
+    if (found.size > 1) return null;
+    if (found.size !== 1) return undefined;
+    const [only, profiles] = [...found.entries()][0];
     const entry = index.entries.get(only);
-    if (entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))) {
-      return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
-    }
-    // Guarded out (dated snapshot, slug tokens, or date conflict): fall through
-    // to the equivalent-identity path, which applies the same guards.
-  }
-
-  // The same bare key may map to several records once verified wrappers are
-  // removed; surface that ambiguity here, before eligibility filtering can
-  // manufacture a unique winner. A real exact hit above keeps priority.
-  const strippedMatches = new Map<AAModelRecord, IdentityProfile[]>();
-  identities.forEach((value, i) => {
-    const stripped = stripTrailingWrappers(value);
-    for (const candidate of [stripped, stripped.slice(stripped.lastIndexOf("/") + 1)]) {
-      const set = index.exact.get(normalizeName(candidate));
-      if (!set) continue;
-      for (const record of set) {
-        const list = strippedMatches.get(record) ?? [];
-        list.push(identityProfiles[i]);
-        strippedMatches.set(record, list);
-      }
-    }
-  });
-  if (strippedMatches.size > 1) return null;
-  if (strippedMatches.size === 1) {
-    const [only, profiles] = [...strippedMatches.entries()][0];
-    const entry = index.entries.get(only);
-    if (entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))) {
-      return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
-    }
-  }
+    return entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))
+      ? { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 }
+      : undefined;
+  };
+  const exactHit = resolveExact(exactLookup((value) => value));
+  if (exactHit !== undefined) return exactHit;
+  const strippedHit = resolveExact(exactLookup(stripTrailingWrappers));
+  if (strippedHit !== undefined) return strippedHit;
 
   const modelProfiles = identitiesForModel(model).map(identityTokens);
   const modelDates = new Set<string>();
@@ -404,13 +382,34 @@ export function matchAnalysis(
     }
   }
 
-  if (matched.size !== 1) return null;
-  const [only] = matched;
-  return {
-    record: only,
-    method: "Scored fuzzy model identity (1.00 confidence)",
-    confidence: 1,
+  if (matched.size > 1) return null;
+  if (matched.size === 1) {
+    const [only] = matched;
+    return {
+      record: only,
+      method: "Scored fuzzy model identity (1.00 confidence)",
+      confidence: 1,
+    };
+  }
+
+  // Guarded registry fallback: only after every primary path missed above
+  // (explicit AA id, exact/stripped ambiguity included), and only for an
+  // explicitly linked -fast tier whose normalized core is identical to the
+  // linked core apart from the tier suffix and separators. The linked id is
+  // re-resolved through this same matcher, so ambiguity and release guards
+  // apply unchanged; the link never breaks a primary collision.
+  const linked = model.metadata?.canonical_model_id;
+  if (typeof linked !== "string" || !linked.trim()) return null;
+  const stripFast = (value: string): string => {
+    const normalized = normalizeName(suffixOf(value));
+    return normalized.endsWith("-fast") ? normalized.slice(0, -5) : normalized;
   };
+  if (!normalizeName(suffixOf(model.id)).endsWith("-fast")) return null;
+  if (stripFast(model.id) !== stripFast(linked)) return null;
+  const resolved = matchAnalysis({ id: linked, metadata: null }, records, index);
+  return resolved
+    ? { record: resolved.record, method: "Registry-linked -fast tier (canonical_model_id); inspect AA configuration", confidence: 1 }
+    : null;
 }
 
 export function metrics(
