@@ -16,6 +16,7 @@ MAX_STATE_BYTES = 32 * 1024 * 1024
 # shortcut: stat-keyed (ino, mtime_ns, size) read cache shared across ProfileStore instances; a non-cooperating in-place rewrite preserving all three could serve stale briefly.
 _CACHE_LOCK = threading.Lock()
 _CACHE = {}
+_CACHE_MAX_ENTRIES = 64
 
 
 class StoreError(RuntimeError):
@@ -105,7 +106,19 @@ class ProfileStore:
     @staticmethod
     def _set_cache(key, state, raw):
         with _CACHE_LOCK:
+            if key in _CACHE:
+                del _CACHE[key]
+            elif len(_CACHE) >= _CACHE_MAX_ENTRIES:
+                _CACHE.pop(next(iter(_CACHE)))
             _CACHE[key] = (copy.deepcopy(state), raw)
+
+    def _cached_entry(self):
+        key = self._key_for(self.path)
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit is not None:
+                return hit[0], hit[1], key
+        return None, None, key
 
     def _cached_read(self):
         key = self._key_for(self.path)
@@ -145,8 +158,20 @@ class ProfileStore:
 
     def read(self):
         with file_lock(self.directory / (self.path.name + ".lock"), self.lock_timeout):
-            state, raw = self._read_cached()
-            return copy.deepcopy(state)
+            state, _raw = self._read_cached()
+            return state
+
+    def read_keys(self, keys):
+        """Return a fresh copy containing only the requested top-level keys."""
+        key_set = tuple(keys)
+        with file_lock(self.directory / (self.path.name + ".lock"), self.lock_timeout):
+            cached, _raw, stat_key = self._cached_entry()
+            if cached is not None:
+                return {k: copy.deepcopy(cached[k]) for k in key_set if k in cached}
+            state, raw = self._read()
+            if self._key_for(self.path) == stat_key:
+                self._set_cache(stat_key, state, raw)
+            return {k: state[k] for k in key_set if k in state}
 
     def transaction(self, callback):
         with file_lock(self.directory / (self.path.name + ".lock"), self.lock_timeout):

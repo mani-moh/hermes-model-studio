@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -16,7 +18,84 @@ from .storage import ProfileStore, file_lock
 
 WORKSPACES = "hermes:workspaces:v1"
 DISCOVERY = "hermes:discovery:v1"
+PROVIDER_KEYS = "hermes:provider-keys:v1"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+_DISCOVERY_RAW_FIELDS = frozenset({
+    "id",
+    "pricing",
+    "billing_currency",
+    "context_length",
+    "context_window",
+    "context_window_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "top_provider",
+    "architecture",
+    "tool_call",
+    "reasoning",
+    "supported_parameters",
+    "api_type",
+    "apiType",
+    "endpoint",
+    "endpoint_type",
+    "supported_endpoints",
+    "supported_endpoint_types",
+    "endpoints",
+    "canonical_slug",
+    "artificial_analysis_id",
+    "canonical_model_id",
+})
+
+
+def _slim_raw_record(record):
+    if not isinstance(record, dict):
+        return record
+    slim = {}
+    for key in _DISCOVERY_RAW_FIELDS:
+        if key not in record:
+            continue
+        value = record[key]
+        if key == "architecture" and isinstance(value, dict):
+            if "input_modalities" in value:
+                slim["architecture"] = {"input_modalities": value["input_modalities"]}
+        elif key == "top_provider" and isinstance(value, dict):
+            if "max_completion_tokens" in value:
+                slim["top_provider"] = {"max_completion_tokens": value["max_completion_tokens"]}
+        else:
+            slim[key] = value
+    return slim
+
+
+def _slim_raw_by_id(raw_by_id):
+    if not isinstance(raw_by_id, dict):
+        return {}
+    return {mid: _slim_raw_record(rec) for mid, rec in raw_by_id.items() if isinstance(mid, str)}
+
+
+def mask_api_key(value):
+    if not isinstance(value, str) or not value:
+        return "••••"
+    if len(value) <= 4:
+        return "••••"
+    if len(value) <= 8:
+        return "••••" + value[-2:]
+    return value[:4] + "…" + value[-4:]
+
+
+def validate_api_key(value):
+    if not isinstance(value, str) or not value or len(value) > 8192 or re.search(r"[\r\n\x00]", value) or value.startswith("«redacted") or value == "***":
+        raise StudioError("invalid", "Enter a complete provider credential.")
+    return value
+
+
+def validate_key_label(value):
+    if not isinstance(value, str):
+        raise StudioError("invalid", "Enter a label for this API key.")
+    label = value.strip()
+    if not label or len(label) > 80 or re.search(r"[\x00-\x1f\x7f]", label):
+        raise StudioError("invalid", "API key label must be 1–80 printable characters.")
+    return label
 
 
 def provider_key(value):
@@ -126,6 +205,12 @@ class HermesHost:
     def store(self):
         return ProfileStore(self.data_dir())
 
+    def discovery_store(self):
+        return ProfileStore(self.data_dir(), filename="discovery.json")
+
+    def keys_store(self):
+        return ProfileStore(self.data_dir(), filename="keys.json")
+
     def backend(self):
         if self._backend is not None:
             return self._backend
@@ -194,7 +279,7 @@ class HermesHost:
     def overlay(self, workspace, state=None):
         if workspace is None:
             return {}
-        state = self.store().read() if state is None else state
+        state = self.store().read_keys((WORKSPACES,)) if state is None else state
         overlays = state.get(WORKSPACES, {})
         if not isinstance(overlays, dict) or not isinstance(overlays.get(workspace, {}), dict):
             raise StudioError("config_error", "Studio workspace configuration is corrupt.")
@@ -373,22 +458,289 @@ class HermesHost:
         self.cache_discovery(identity, entry, discovery, workspace=approved)
 
     def cache_discovery(self, identity, entry, discovery, *, workspace=None):
+        cache_key = json.dumps([workspace, identity], separators=(",", ":"))
+        payload = {
+            "baseURL": entry_url(entry),
+            "identity": self.discovery_identity(entry),
+            "nativeModels": discovery.get("nativeModels", []),
+            "rawById": _slim_raw_by_id(discovery.get("rawById", {})),
+            "extra": discovery.get("extra", {}),
+            "fetchedAt": discovery.get("fetchedAt"),
+        }
         def cache(state):
             caches = state.setdefault(DISCOVERY, {})
-            cache_key = json.dumps([workspace, identity], separators=(",", ":"))
-            caches[cache_key] = {"baseURL": entry_url(entry), "identity": self.discovery_identity(entry), "nativeModels": discovery.get("nativeModels", []), "rawById": discovery.get("rawById", {}), "extra": discovery.get("extra", {}), "fetchedAt": discovery.get("fetchedAt")}
-        self.store().transaction(cache)
+            caches[cache_key] = payload
+        self.discovery_store().transaction(cache)
 
-    def cached_discovery(self, identity, *, workspace=None, state=None):
-        state = self.store().read() if state is None else state
-        cache = state.get(DISCOVERY, {}).get(json.dumps([workspace, identity], separators=(",", ":")), {})
+    def cached_discovery(self, identity, *, workspace=None, state=None, discovery_state=None):
+        cache_key = json.dumps([workspace, identity], separators=(",", ":"))
+        if discovery_state is not None:
+            cache = discovery_state.get(DISCOVERY, {}).get(cache_key)
+            if isinstance(cache, dict):
+                return cache
+        else:
+            disc = self.discovery_store().read_keys((DISCOVERY,))
+            cache = disc.get(DISCOVERY, {}).get(cache_key)
+            if isinstance(cache, dict):
+                return cache
+        # Fallback for legacy state.json entries or unit tests passing an explicit state dict.
+        if state is not None:
+            cache = state.get(DISCOVERY, {}).get(cache_key, {})
+            return cache if isinstance(cache, dict) else {}
+        legacy = self.store().read_keys((DISCOVERY,))
+        cache = legacy.get(DISCOVERY, {}).get(cache_key, {})
         return cache if isinstance(cache, dict) else {}
 
-    def cached_metadata(self, identity, model, *, workspace=None, state=None, entry=None):
-        cached = self.cached_discovery(identity, workspace=workspace, state=state)
+    def cached_metadata(self, identity, model, *, workspace=None, state=None, discovery_state=None, entry=None):
+        cached = self.cached_discovery(identity, workspace=workspace, state=state, discovery_state=discovery_state)
         if entry is not None and (cached.get("baseURL") != entry_url(entry) or cached.get("identity") != self.discovery_identity(entry)):
             return None
         return cached.get("rawById", {}).get(model)
+
+    def _vault_key(self, identity, workspace=None):
+        return json.dumps([workspace, identity], separators=(",", ":"))
+
+    def _keys_summary_for(self, identity, entry, *, workspace=None, vault_map=None):
+        if vault_map is None:
+            vault_map = self.keys_store().read_keys((PROVIDER_KEYS,)).get(PROVIDER_KEYS, {})
+        bucket = vault_map.get(self._vault_key(identity, workspace)) if isinstance(vault_map, dict) else None
+        slots = list(bucket.get("keys", [])) if isinstance(bucket, dict) and isinstance(bucket.get("keys"), list) else []
+        stored_active_id = bucket.get("activeKeyId") if isinstance(bucket, dict) else None
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+
+        active_id = None
+        if current_inline is not None:
+            # Prefer stored_active_id if its secret still matches the configured api_key.
+            for slot in slots:
+                if isinstance(slot, dict) and slot.get("id") == stored_active_id and slot.get("apiKey") == current_inline:
+                    active_id = stored_active_id
+                    break
+            if active_id is None:
+                for slot in slots:
+                    if isinstance(slot, dict) and slot.get("apiKey") == current_inline:
+                        active_id = slot.get("id")
+                        break
+
+        summaries = []
+        if current_inline is not None and active_id is None and slots:
+            active_id = "inline"
+            summaries.append({
+                "id": "inline",
+                "label": "Current config key",
+                "maskedKey": mask_api_key(current_inline),
+                "active": True,
+                "source": "inline",
+            })
+        elif current_inline is not None and not slots:
+            active_id = "inline"
+            summaries.append({
+                "id": "inline",
+                "label": "Default",
+                "maskedKey": mask_api_key(current_inline),
+                "active": True,
+                "source": "inline",
+            })
+
+        for slot in slots:
+            if not isinstance(slot, dict) or not isinstance(slot.get("id"), str) or not isinstance(slot.get("apiKey"), str):
+                continue
+            summaries.append({
+                "id": slot["id"],
+                "label": str(slot.get("label") or "API Key"),
+                "maskedKey": mask_api_key(slot["apiKey"]),
+                "active": slot["id"] == active_id,
+                "source": "stored",
+                **({"createdAt": slot["createdAt"]} if isinstance(slot.get("createdAt"), (int, float)) else {}),
+            })
+        return summaries, active_id
+
+    def resolve_provider_key(self, identity, key_id, *, workspace=None):
+        if not isinstance(key_id, str) or not key_id:
+            raise StudioError("invalid", "Invalid API key ID.")
+        vault_map = self.keys_store().read_keys((PROVIDER_KEYS,)).get(PROVIDER_KEYS, {})
+        bucket = vault_map.get(self._vault_key(identity, workspace)) if isinstance(vault_map, dict) else None
+        slots = bucket.get("keys", []) if isinstance(bucket, dict) else []
+        for slot in slots:
+            if isinstance(slot, dict) and slot.get("id") == key_id and isinstance(slot.get("apiKey"), str):
+                return slot["apiKey"]
+        raise StudioError("not_found", "API key not found for this provider.")
+
+    def add_provider_key(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        label = validate_key_label(input.get("label"))
+        api_key = validate_api_key(input.get("apiKey"))
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+        activate = input.get("activate", True) is not False
+
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        entry = source["entry"]
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+
+        now_ms = int(time.time() * 1000)
+        new_id = "k_" + uuid.uuid4().hex[:10]
+        vkey = self._vault_key(identity, approved)
+
+        def save_vault(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.setdefault(vkey, {"activeKeyId": None, "keys": []})
+            slots = bucket.setdefault("keys", [])
+            if len(slots) >= 50:
+                raise StudioError("invalid", "Maximum number of API keys reached for this provider.")
+            if current_inline and not any(isinstance(s, dict) and s.get("apiKey") == current_inline for s in slots):
+                default_id = "k_" + uuid.uuid4().hex[:10]
+                slots.append({"id": default_id, "label": "Default", "apiKey": current_inline, "createdAt": now_ms})
+                if not bucket.get("activeKeyId"):
+                    bucket["activeKeyId"] = default_id
+            slots.append({"id": new_id, "label": label, "apiKey": api_key, "createdAt": now_ms})
+            if activate:
+                bucket["activeKeyId"] = new_id
+
+        self.keys_store().transaction(save_vault)
+        updated_entry = entry
+        if activate:
+            def apply_key(previous):
+                if previous is None:
+                    raise StudioError("not_found", "Provider is not configured in this scope.")
+                for field in ("key_env", "api_key_env", "key_cmd"):
+                    previous.pop(field, None)
+                previous["api_key"] = api_key
+                return previous
+            updated_entry = self._update_entry(identity, apply_key, workspace=approved)
+
+        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        added_summary = next((item for item in summaries if item["id"] == new_id), None)
+        return {
+            "ok": True,
+            "message": f"Added API key '{label}'" + (" and set as active." if activate else "."),
+            "key": added_summary,
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+        }
+
+    def select_provider_key(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        key_id = input.get("keyId")
+        if not isinstance(key_id, str) or not key_id:
+            raise StudioError("invalid", "Invalid API key ID.")
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        entry = source["entry"]
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        vkey = self._vault_key(identity, approved)
+        selected_secret = {"value": None, "label": None}
+
+        def pick_vault(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.get(vkey)
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("keys"), list):
+                raise StudioError("not_found", "API key not found for this provider.")
+            slots = bucket["keys"]
+            if current_inline and not any(isinstance(s, dict) and s.get("apiKey") == current_inline for s in slots):
+                slots.insert(0, {"id": "k_" + uuid.uuid4().hex[:10], "label": "Default", "apiKey": current_inline, "createdAt": int(time.time() * 1000)})
+            found = next((s for s in slots if isinstance(s, dict) and s.get("id") == key_id), None)
+            if found is None:
+                raise StudioError("not_found", "API key not found for this provider.")
+            bucket["activeKeyId"] = key_id
+            selected_secret["value"] = found["apiKey"]
+            selected_secret["label"] = found.get("label") or "API Key"
+
+        self.keys_store().transaction(pick_vault)
+
+        def apply_key(previous):
+            if previous is None:
+                raise StudioError("not_found", "Provider is not configured in this scope.")
+            for field in ("key_env", "api_key_env", "key_cmd"):
+                previous.pop(field, None)
+            previous["api_key"] = selected_secret["value"]
+            return previous
+
+        updated_entry = self._update_entry(identity, apply_key, workspace=approved)
+        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        return {
+            "ok": True,
+            "message": f"Switched {identity} to API key '{selected_secret['label']}'.",
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+        }
+
+    def remove_provider_key(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        key_id = input.get("keyId")
+        if not isinstance(key_id, str) or not key_id:
+            raise StudioError("invalid", "Invalid API key ID.")
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        entry = source["entry"]
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        vkey = self._vault_key(identity, approved)
+        outcome = {"removed_secret": None, "next_secret": None, "next_label": None, "was_active": False}
+
+        def drop_vault(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.get(vkey)
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("keys"), list):
+                raise StudioError("not_found", "API key not found for this provider.")
+            slots = bucket["keys"]
+            idx = next((i for i, s in enumerate(slots) if isinstance(s, dict) and s.get("id") == key_id), None)
+            if idx is None:
+                raise StudioError("not_found", "API key not found for this provider.")
+            removed = slots.pop(idx)
+            outcome["removed_secret"] = removed.get("apiKey")
+            outcome["was_active"] = (bucket.get("activeKeyId") == key_id) or (current_inline is not None and removed.get("apiKey") == current_inline)
+            if outcome["was_active"]:
+                if slots:
+                    bucket["activeKeyId"] = slots[0]["id"]
+                    outcome["next_secret"] = slots[0]["apiKey"]
+                    outcome["next_label"] = slots[0].get("label") or "API Key"
+                else:
+                    bucket["activeKeyId"] = None
+
+        self.keys_store().transaction(drop_vault)
+        updated_entry = entry
+        if outcome["was_active"]:
+            def update_key(previous):
+                if previous is None:
+                    raise StudioError("not_found", "Provider is not configured in this scope.")
+                if outcome["next_secret"]:
+                    for field in ("key_env", "api_key_env", "key_cmd"):
+                        previous.pop(field, None)
+                    previous["api_key"] = outcome["next_secret"]
+                elif previous.get("api_key") == outcome["removed_secret"]:
+                    previous.pop("api_key", None)
+                return previous
+            updated_entry = self._update_entry(identity, update_key, workspace=approved)
+
+        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        msg = f"Removed API key; switched to '{outcome['next_label']}'." if outcome["next_secret"] else "Removed API key."
+        return {
+            "ok": True,
+            "message": msg,
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+        }
 
     def discovery_identity(self, entry):
         key_env = entry.get("key_env") or entry.get("api_key_env")
@@ -423,19 +775,38 @@ class HermesHost:
         main = doc.get("model", {})
         default_provider = main.get("provider", "") if isinstance(main, dict) else ""
         default_model = main.get("default", "") if isinstance(main, dict) else main
-        state = self.store().read()
+        state = self.store().read_keys(("studio:settings:v1", DISCOVERY))
+        discovery_state = self.discovery_store().read_keys((DISCOVERY,))
+        vault_map = self.keys_store().read_keys((PROVIDER_KEYS,)).get(PROVIDER_KEYS, {})
         settings = state.get("studio:settings:v1", {})
         overrides = settings.get("providerDiscoverOverrides", {})
         rows = []
         global_entries = self.providers(config=doc)
         for identity, source in entries.items():
             entry = source["entry"]
-            dynamic = self.cached_discovery(identity, workspace=source.get("workspace"), state=state)
+            dynamic = self.cached_discovery(identity, workspace=source.get("workspace"), state=state, discovery_state=discovery_state)
             explicit = bool(models_dict(entry)) and not entry.get("models_discovered")
             override = overrides.get(identity)
             discovery = override if isinstance(override, bool) else entry.get("discover_models", not explicit)
             auth = "env" if entry.get("key_env") or entry.get("api_key_env") else "settings" if entry.get("api_key") else "credential" if entry.get("key_cmd") else "none"
-            rows.append({"id": identity, "name": str(entry.get("name") or source["key"]), "baseURL": display_url(entry_url(entry)), "package": "@opencode/ai/providers/openai-compatible", "scope": source["scope"], "inGlobalConfig": identity in global_entries, "inProjectConfig": source["scope"] == "project", "authSource": auth, "discoveryMode": "auto" if discovery else "disabled", "modelCount": len(models_dict(entry)), "dynamicModelCount": len(dynamic.get("nativeModels", [])), "status": "Hermes profile configuration", "isDefaultModelProvider": str(default_provider).removeprefix("custom:").lower() == str(source["key"]).lower(), **({"discoverOverride": override} if isinstance(override, bool) else {})})
+            api_keys, active_key_id = self._keys_summary_for(identity, entry, workspace=source.get("workspace"), vault_map=vault_map)
+            rows.append({
+                "id": identity,
+                "name": str(entry.get("name") or source["key"]),
+                "baseURL": display_url(entry_url(entry)),
+                "package": "@opencode/ai/providers/openai-compatible",
+                "scope": source["scope"],
+                "inGlobalConfig": identity in global_entries,
+                "inProjectConfig": source["scope"] == "project",
+                "authSource": auth,
+                "discoveryMode": "auto" if discovery else "disabled",
+                "modelCount": len(models_dict(entry)),
+                "dynamicModelCount": len(dynamic.get("nativeModels", [])),
+                "status": "Hermes profile configuration",
+                "isDefaultModelProvider": str(default_provider).removeprefix("custom:").lower() == str(source["key"]).lower(),
+                **({"discoverOverride": override} if isinstance(override, bool) else {}),
+                **({"apiKeys": api_keys, "activeApiKeyId": active_key_id} if api_keys else {}),
+            })
         return {"providers": rows, "globalConfigPath": self.config_path(), "projectConfigPath": self.config_path(workspace) if workspace else None, "defaultModel": str(default_provider) + "/" + str(default_model) if default_model else None}
 
     def authorize_agent_provider(self, input, *, session_id=None, workspace=None):

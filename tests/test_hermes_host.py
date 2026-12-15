@@ -213,6 +213,70 @@ class HermesHostTests(unittest.TestCase):
         self.assertNotIn("private", str(result))
         self.assertNotIn("MIXED_KEY", str(result))
 
+    def test_discovery_isolates_to_discovery_json_and_slims_raw_fields(self):
+        entry = self.backend.doc["providers"]["mixed"]
+        self.host.cache_discovery(
+            "custom:mixed",
+            entry,
+            {
+                "nativeModels": [{"id": "m1", "cost": [], "capabilities": {}}],
+                "rawById": {
+                    "m1": {
+                        "id": "m1",
+                        "context_length": 128000,
+                        "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                        "canonical_slug": "m1-canon",
+                        "description": "HUGE " * 2000,
+                        "extra_noise": {"a": [1, 2, 3]},
+                    }
+                },
+            },
+        )
+        self.assertTrue((self.host.data_dir() / "discovery.json").exists())
+        self.assertNotIn("hermes:discovery:v1", self.host.store().read())
+        cached = self.host.cached_discovery("custom:mixed")
+        self.assertIsNotNone(cached)
+        raw = cached["rawById"]["m1"]
+        self.assertEqual(raw["context_length"], 128000)
+        self.assertEqual(raw["canonical_slug"], "m1-canon")
+        self.assertNotIn("description", raw)
+        self.assertNotIn("extra_noise", raw)
+
+    def test_multi_api_keys_preserve_inline_switch_resolve_and_never_leak_raw_secrets(self):
+        self.backend.doc["providers"]["mixed"].pop("key_env", None)
+        self.backend.doc["providers"]["mixed"]["api_key"] = "sk-original-secret-1111"
+        added = self.host.add_provider_key({
+            "providerID": "custom:mixed",
+            "label": "Backup Key",
+            "apiKey": "sk-backup-secret-2222",
+            "activate": False,
+        })
+        self.assertTrue(added["ok"])
+        self.assertEqual(len(added["apiKeys"]), 2)
+        labels = [k["label"] for k in added["apiKeys"]]
+        self.assertEqual(labels, ["Default", "Backup Key"])
+        # Raw secrets must never appear in RPC summaries or list_providers output.
+        self.assertNotIn("sk-original-secret-1111", str(added))
+        self.assertNotIn("sk-backup-secret-2222", str(added))
+        listed = self.host.list_providers()
+        self.assertNotIn("sk-original-secret-1111", str(listed))
+        self.assertNotIn("sk-backup-secret-2222", str(listed))
+        mixed_row = next(p for p in listed["providers"] if p["id"] == "custom:mixed")
+        self.assertEqual(len(mixed_row["apiKeys"]), 2)
+        backup_slot = next(k for k in mixed_row["apiKeys"] if k["label"] == "Backup Key")
+        self.assertFalse(backup_slot["active"])
+        self.assertEqual(self.host.resolve_provider_key("custom:mixed", backup_slot["id"]), "sk-backup-secret-2222")
+        # Selecting the backup key updates active config.yaml api_key.
+        switched = self.host.select_provider_key({"providerID": "custom:mixed", "keyId": backup_slot["id"]})
+        self.assertTrue(switched["ok"])
+        self.assertEqual(switched["activeApiKeyId"], backup_slot["id"])
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["api_key"], "sk-backup-secret-2222")
+        # Removing active slot falls back to remaining Default slot.
+        removed = self.host.remove_provider_key({"providerID": "custom:mixed", "keyId": backup_slot["id"]})
+        self.assertTrue(removed["ok"])
+        self.assertEqual(len(removed["apiKeys"]), 1)
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["api_key"], "sk-original-secret-1111")
+
 
 if __name__ == "__main__":
     unittest.main()

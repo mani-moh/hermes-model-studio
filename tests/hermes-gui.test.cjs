@@ -948,3 +948,56 @@ test('stale or failed settings reloads retain a newer successful update', async 
   await store.loadSettings(true);
   assert.equal(store.settings().aaMatches[refOf('p', 'x')], 'aa-x2', 'A failed reload retains current settings');
 });
+
+test('switching chats on the same profile keeps Model Studio open without refetching and applies selections to the new chat', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  const dialog = await openDialogWith(h);
+  const catalogBefore = h.calls.filter(call => call.params?.method === 'catalog').length;
+  const analysisBefore = h.calls.filter(call => call.params?.method === 'analysis').length;
+  assert.equal(catalogBefore, 1);
+  assert.equal(analysisBefore, 1);
+
+  // Switch to another chat on the SAME connection/profile/workspace.
+  h.changeSession('s2');
+  await flush();
+  await until(() => h.calls.some(call => call.method === 'model.options' && call.params.session_id === 's2'));
+  await flush();
+
+  const dialogAfter = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  assert.equal(dialogAfter, dialog, 'Switching chats on the same profile must keep StudioDialog mounted and open');
+  assert.equal(h.calls.filter(call => call.params?.method === 'catalog').length, catalogBefore, 'Chat switch must not refetch catalog');
+  assert.equal(h.calls.filter(call => call.params?.method === 'analysis').length, analysisBefore, 'Chat switch must not refetch analysis');
+
+  // Clicking Use must hit the cached model.list (0 extra catalog RPCs) and target chat s2.
+  await click(button(dialogAfter, 'Use'));
+  await until(() => h.calls.some(call => call.method === 'config.set' && call.params.session_id === 's2'));
+  assert.equal(h.calls.filter(call => call.params?.method === 'catalog').length, catalogBefore, 'Using a model after catalog load must reuse cached model.list');
+  const setCall = h.calls.find(call => call.method === 'config.set' && call.params.session_id === 's2');
+  assert.match(setCall.params.value, /^x --provider p --session/);
+});
+
+test('selectModel falls back to session.mutate when config.set rejects with use_session_mutation_model', async t => {
+  const h = await createHermesHarness({
+    switchModel: async () => { throw new Error('use_session_mutation_model'); },
+  });
+  t.after(() => h.dispose());
+  const origReq = h.native.requestProfile;
+  h.native.requestProfile = async (route, method, params) => {
+    if (method === 'session.mutate') {
+      h.calls.push({ route: plain(route), method, params: plain(params) });
+      return { ok: true, provider: params.provider, model: params.model };
+    }
+    return origReq(route, method, params);
+  };
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current()?.screen.composer.model());
+  const ok = await bridge.current().screen.composer.setModel({ providerID: 'p', modelID: 'x', variant: 'high' });
+  assert.equal(ok, true);
+  const mutate = h.calls.find(call => call.method === 'session.mutate');
+  assert.ok(mutate, 'Must fall back to session.mutate');
+  assert.equal(mutate.params.operation, 'model');
+  assert.equal(mutate.params.model, 'x');
+  assert.equal(mutate.params.provider, 'p');
+  assert.equal(mutate.params.reasoning, 'high');
+});

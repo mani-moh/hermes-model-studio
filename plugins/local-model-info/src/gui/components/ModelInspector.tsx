@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef } from "../../shared/explorer.js";
+import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, metrics, modelRef } from "../../shared/explorer.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import type { ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
@@ -27,6 +27,7 @@ export function ModelInspector(props: {
   const [aaPending, setAaPending] = createSignal("");
   const [aaSaving, setAaSaving] = createSignal(false);
   const [aaError, setAaError] = createSignal("");
+  const [switchingKey, setSwitchingKey] = createSignal(false);
   // Catalog rows no longer ship endpoint info; resolve lazily (memoized in store).
   // Falls back to a freshly-fetched catalog row (post-save refresh) when present.
   const [resolvedEndpoint, setResolvedEndpoint] = createSignal<import("../../shared/endpoints.js").ModelEndpointInfo | null>(null);
@@ -76,7 +77,27 @@ export function ModelInspector(props: {
   const val = createMemo(() => metrics(props.model, { ...workload(), currency: currency() }, benchmark()));
   const intel = createMemo(() => metrics(props.model));
   const caps = createMemo(() => capabilities(props.model));
+  const subRatings = createMemo(() => benchmarkRatings(props.model));
   const providerMeta = () => props.store.catalog()?.providers.find((p) => p.id === props.model.providerID);
+  const managedProvider = createMemo(() =>
+    props.store.providersData()?.providers.find((p) => p.id === props.model.providerID) ?? null,
+  );
+
+  async function handleSwitchProviderKey(keyId: string) {
+    setSwitchingKey(true);
+    try {
+      const res = await props.store.selectProviderKey({ providerID: props.model.providerID, keyId });
+      if (!res?.ok) {
+        props.ctx.toast.show({ variant: "error", title: "Could not switch API key", description: res?.message });
+        return;
+      }
+      props.ctx.toast.show({ variant: "success", title: "Active API key updated", description: res.message });
+    } catch (error: any) {
+      props.ctx.toast.show({ variant: "error", title: "Could not switch API key", description: error?.message });
+    } finally {
+      setSwitchingKey(false);
+    }
+  }
 
   const savedAaId = createMemo(() => props.store.settings().aaMatches?.[ref()] ?? "");
   const savedAaRecords = createMemo(() => {
@@ -303,6 +324,26 @@ export function ModelInspector(props: {
               Copy ID
             </button>
           </div>
+          <Show when={(managedProvider()?.apiKeys?.length ?? 0) > 1}>
+            <label class="ms-field-label" style={{ "margin-top": "4px" }}>
+              <span>Active API Key ({managedProvider()!.name})</span>
+              <select
+                class="ms-select"
+                aria-label={`Active API key for ${props.model.providerID}`}
+                disabled={switchingKey()}
+                value={managedProvider()!.activeApiKeyId ?? managedProvider()!.apiKeys!.find((k) => k.active)?.id ?? ""}
+                onChange={(e) => void handleSwitchProviderKey(e.currentTarget.value)}
+              >
+                <For each={managedProvider()!.apiKeys}>
+                  {(k) => (
+                    <option value={k.id}>
+                      {k.label} ({k.maskedKey})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
+          </Show>
         </div>
 
         <div class="ms-card">
@@ -566,11 +607,29 @@ export function ModelInspector(props: {
                 </Show>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Selected benchmark</span>
-                  <span class="ms-kv-v">
-                    {formatCount(val().score)}
-                    {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
+                  <span class="ms-kv-v" style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                    <span>
+                      {formatCount(val().score)}
+                      {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
+                    </span>
+                    <Show when={props.model.ratingTier}>
+                      <span class={`ms-badge ${props.model.ratingTier === "S" || props.model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}>
+                        Tier {props.model.ratingTier}{props.model.percentile != null ? ` · P${props.model.percentile}` : ""}
+                      </span>
+                    </Show>
                   </span>
                 </div>
+                <Show when={subRatings().length > 1}>
+                  <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin": "4px 0" }}>
+                    <For each={subRatings().slice(0, 8)}>
+                      {(item) => (
+                        <span class="ms-badge" title={item.key}>
+                          {item.label}: {formatCount(item.score)}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Speed / TTFT</span>
                   <span class="ms-kv-v">

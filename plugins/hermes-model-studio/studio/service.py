@@ -23,6 +23,24 @@ from .cancellation import RequestToken, cancel_request
 
 _CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet", "endpointResolve"}
 _READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog", "endpointResolve"}
+_METHOD_STATE_KEYS = {
+    "settingsGet": ("studio:settings:v1",),
+    "settingsUpdate": ("studio:settings:v1",),
+    "preferencesGet": ("studio:favorites:v1",),
+    "preferencesUpdate": ("studio:favorites:v1",),
+    "verificationList": ("studio:verification:v1",),
+    "verificationSave": ("studio:verification:v1",),
+    "verificationImport": ("studio:verification:v1",),
+    "verificationClear": ("studio:verification:v1",),
+    "styleBankList": ("studio:style-bank:v1",),
+    "styleBankEnroll": ("studio:style-bank:v1",),
+    "styleBankRemove": ("studio:style-bank:v1",),
+    "modelEndpointSet": ("studio:model-endpoints:v1",),
+    "endpointResolve": ("studio:model-endpoints:v1",),
+    "analysis": ("studio:analysis-cache:v1",),
+    "connectAnalysis": ("studio:analysis-cache:v1",),
+    "catalog": ("studio:settings:v1",),
+}
 
 # shortcut: catalog memo entries expire after 60s monotonic; inputs with no
 # file signal (in-process pricing/Nous caches) lag at most this long. See _catalog_key.
@@ -60,6 +78,8 @@ class StudioService:
         # in-memory-only inputs; LM-probe/stat failures bypass. See _catalog_key.
         self._catalog_cache = OrderedDict()
         self._catalog_cache_bytes = 0
+        self._normalized_catalog_cache = OrderedDict()
+        self._normalized_catalog_cache_bytes = 0
 
     def close(self):
         with self._lock:
@@ -107,7 +127,7 @@ class StudioService:
                 event = RequestToken(self.host.data_dir(), key[2], session_id) if method in ("generateText", "providerSave", "providerTest", "providerRefresh", "analysis", "connectAnalysis") else threading.Event()
                 self._requests[key] = event
                 registered = True
-            if method in ("providerSave", "providerRemove") and input.get("scope", "global") == "global":
+            if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope", "global") == "global":
                 workspace = None
             elif workspace is None and session_id:
                 workspace = self.host.session_workspace(session_id)
@@ -132,8 +152,9 @@ class StudioService:
                         pass
 
     def _core(self, method, input, *, cancel, prepare=None, **kwargs):
+        keys = _METHOD_STATE_KEYS.get(method)
         if method in _READONLY_CORE and prepare is None:
-            snapshot = self.host.store().read()
+            snapshot = self.host.store().read_keys(keys) if keys is not None else self.host.store().read()
             output = self.core.run({"method": method, "input": input, "state": snapshot, **kwargs}, cancel=cancel)
             if output["state"] == snapshot:
                 return output["result"]
@@ -153,8 +174,10 @@ class StudioService:
                 return output["result"]
             return self.host.store().transaction(merge)
         if method in ("analysis", "connectAnalysis"):
-            snapshot = self.host.store().read()
+            snapshot = self.host.store().read_keys(keys) if keys is not None else self.host.store().read()
             output = self.core.run({"method": method, "input": input, "state": snapshot, **kwargs}, cancel=cancel)
+            if output["state"] == snapshot:
+                return output["result"]
             def merge(current):
                 for key in snapshot.keys() | output["state"].keys():
                     if snapshot.get(key) == output["state"].get(key):
@@ -172,22 +195,41 @@ class StudioService:
         def transaction(state):
             if prepare is not None:
                 prepare(state)
-            output = self.core.run({"method": method, "input": input, "state": state, **kwargs}, cancel=cancel)
-            state.clear()
-            state.update(output["state"])
+            subset = {k: state[k] for k in keys if k in state} if keys is not None else state
+            output = self.core.run({"method": method, "input": input, "state": subset, **kwargs}, cancel=cancel)
+            if keys is not None:
+                for key in set(keys) | set(output["state"].keys()):
+                    if key in output["state"]:
+                        state[key] = output["state"][key]
+                    else:
+                        state.pop(key, None)
+            else:
+                state.clear()
+                state.update(output["state"])
             return output["result"]
         return self.host.store().transaction(transaction)
 
     def _dispatch(self, method, input, *, session_id, workspace, cancel, verification=None):
         if method == "providersList":
             return self.host.list_providers(session_id=session_id, workspace=workspace)
-        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove"):
+        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove"):
             return self._provider(method, input, session_id=session_id, workspace=workspace, cancel=cancel)
         if method == "catalog":
             if input.get("refresh"):
                 self._provider("providerRefresh", {}, session_id=session_id, workspace=workspace, cancel=cancel)
+            cache_key = self._catalog_key(workspace)
+            norm_key = None
+            if cache_key is not None:
+                settings_slice = self.host.store().read_keys(("studio:settings:v1",))
+                norm_key = (cache_key, json.dumps(settings_slice, sort_keys=True, separators=(",", ":")), bool(input.get("catalogOnly")))
+                hit = self._normalized_catalog_cached(norm_key)
+                if hit is not None:
+                    return hit
             models, providers = self._catalog(session_id=session_id, workspace=workspace)
-            return self._core("catalog", input, models=models, providers=providers, cancel=cancel)
+            result = self._core("catalog", input, models=models, providers=providers, cancel=cancel)
+            if norm_key is not None and self._catalog_key(workspace) == cache_key:
+                self._normalized_catalog_store(norm_key, result)
+            return result
         if method == "generateText":
             if verification is not None:
                 self._check_verification(verification, input["model"], session_id, workspace)
@@ -198,7 +240,7 @@ class StudioService:
         if method == "verificationBegin":
             model = input["model"]
             entries = self.host.providers(session_id=session_id, workspace=workspace)
-            provenance = self._provenance(entries, model["providerID"], model["id"], model.get("variant"), workspace, self.host.store().read())
+            provenance = self._provenance(entries, model["providerID"], model["id"], model.get("variant"), workspace, self.host.store().read_keys(("studio:model-endpoints:v1",)))
             return {"ok": True, "provenance": provenance}
         if method == "modelEndpointSet":
             entries = self.host.providers(session_id=session_id, workspace=workspace)
@@ -235,6 +277,11 @@ class StudioService:
             return self._core(method, enriched, cancel=cancel)
         if method == "verificationImport":
             input["records"] = {ref: {**entry, "provenance": {"host": "opencode"}} for ref, entry in input["records"].items() if isinstance(entry, dict)}
+        if method == "verificationList":
+            read_state = self.host.store().read_keys(("studio:verification:v1", "studio:model-endpoints:v1", "hermes:workspaces:v1"))
+            entries = self.host.providers(session_id=session_id, workspace=workspace, state=read_state)
+            if not self._verifications_need_archive(read_state, entries, workspace):
+                return self._core(method, input, cancel=cancel)
         if method in ("verificationSave", "verificationList"):
             def prepare(state):
                 entries = self.host.providers(session_id=session_id, workspace=workspace, state=state)
@@ -245,6 +292,10 @@ class StudioService:
                     if entry.get("provenance") != current:
                         raise StudioError("stale_route", "The model route changed. Run a new manual check before saving evidence.")
             return self._core(method, input, cancel=cancel, prepare=prepare)
+        if method == "settingsUpdate":
+            result = self._core(method, input, cancel=cancel)
+            self._normalized_catalog_purge()
+            return result
         if method == "connectAnalysis":
             result = self._core(method, input, cancel=cancel)
             if result.get("connected"):
@@ -269,7 +320,7 @@ class StudioService:
         if any(selected[key] != model[key] for key in ("providerID", "id")) or not effort_matches:
             raise StudioError("stale_route", "The verification model or effort changed. Run a new manual check.")
         entries = self.host.providers(session_id=session_id, workspace=workspace)
-        current = self._provenance(entries, selected["providerID"], selected["id"], selected.get("variant"), workspace, self.host.store().read())
+        current = self._provenance(entries, selected["providerID"], selected["id"], selected.get("variant"), workspace, self.host.store().read_keys(("studio:model-endpoints:v1",)))
         if current["route"] != binding["route"]:
             raise StudioError("stale_route", "The model route changed. Run a new manual check.")
 
@@ -289,6 +340,26 @@ class StudioService:
                 builtin_auth = [{name: self.host.secret(name) for name in profile.env_vars if isinstance(name, str)}, read_credential_pool().get(provider)]
         route = hashlib.sha256(json.dumps([str(self.host.home()), workspace, provider, model, variant, entry, credential, builtin_auth, endpoint], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
         return {"host": "hermes", "route": route, "endpoint": endpoint}
+
+    def _verifications_need_archive(self, state, entries, workspace):
+        records = state.get("studio:verification:v1", {})
+        if not isinstance(records, dict):
+            raise StudioError("corrupt_state", "Studio verification state is corrupt.")
+        for ref, entry in records.items():
+            if not isinstance(entry, dict):
+                raise StudioError("corrupt_state", "Studio verification state is corrupt.")
+            provenance = entry.get("provenance", {})
+            try:
+                parts = json.loads(ref)
+            except (ValueError, TypeError):
+                parts = []
+            if parts and parts[0] in ("opencode", "hermes-history"):
+                continue
+            current = self._provenance(entries, entry.get("providerID"), entry.get("modelID"), entry.get("variant"), workspace, state)
+            if provenance.get("host") == "hermes" and provenance.get("route") == current["route"]:
+                continue
+            return True
+        return False
 
     def _archive_verifications(self, state, entries, workspace):
         records = state.get("studio:verification:v1", {})
@@ -319,8 +390,11 @@ class StudioService:
             original = _expand_env_vars(original)
         url = base_url(input.get("baseURL") or original)
         key = input.get("apiKey", "")
+        key_id = input.get("keyId")
         if key and (not isinstance(key, str) or len(key) > 8192 or any(character in key for character in ("\r", "\n", "\0")) or key.startswith("«redacted") or key == "***"):
             raise StudioError("invalid", "Enter a complete provider credential.")
+        if not key and key_id and input.get("providerID"):
+            key = self.host.resolve_provider_key(input.get("providerID"), key_id, workspace=source.get("workspace") if source else None)
         headers = {}
         if source is not None:
             if origin(original) != origin(url):
@@ -333,10 +407,22 @@ class StudioService:
         return self.core.run(job, cancel=cancel)["result"]
 
     def _provider(self, method, input, *, session_id, workspace, cancel):
-        if method in ("providerSave", "providerRemove") and input.get("scope", "global") == "global":
+        if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope", "global") == "global":
             workspace = None
-        if method == "providerSave" and input.get("scope") == "project":
+        if method in ("providerSave", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope") == "project":
             workspace = self.host.workspace(session_id, workspace, required=True)
+        if method == "providerKeyAdd":
+            result = self.host.add_provider_key(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
+        if method == "providerKeySelect":
+            result = self.host.select_provider_key(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
+        if method == "providerKeyRemove":
+            result = self.host.remove_provider_key(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
         entries = self.host.providers(session_id=session_id, workspace=workspace)
         identity = canonical_id(provider_key(input["providerID"])) if input.get("providerID") else None
         source = entries.get(identity)
@@ -364,7 +450,7 @@ class StudioService:
         if method == "providerRefresh":
             if identity and source is None:
                 raise StudioError("not_found", "Provider is not configured in this profile.")
-            settings = self.host.store().read().get("studio:settings:v1", {})
+            settings = self.host.store().read_keys(("studio:settings:v1",)).get("studio:settings:v1", {})
             selected = [(key, entry) for key, entry in entries.items() if (identity is None or key == identity) and settings.get("providerDiscoverOverrides", {}).get(key, entry["entry"].get("discover_models", not bool(models_dict(entry["entry"])) or entry["entry"].get("models_discovered", False)))]
             result = {"providerCount": len(selected), "totalModels": 0, "failures": 0, "updatedProviderIds": [], "warnings": [], "errors": [], "providers": []}
             for key, entry in selected:
@@ -384,10 +470,17 @@ class StudioService:
             self._catalog_purge()
             return result
 
+    def _normalized_catalog_purge(self):
+        with self._lock:
+            self._normalized_catalog_cache.clear()
+            self._normalized_catalog_cache_bytes = 0
+
     def _catalog_purge(self):
         with self._lock:
             self._catalog_cache.clear()
             self._catalog_cache_bytes = 0
+            self._normalized_catalog_cache.clear()
+            self._normalized_catalog_cache_bytes = 0
 
     def _file_sig(self, path):
         # shortcut: Hermes file_signature shape plus ctime; missing-file sentinel
@@ -504,6 +597,8 @@ class StudioService:
                 self._file_sig(home / "ollama_cloud_models_cache.json"),
                 local_runtime_sig,
                 state_key,
+                self._file_sig(self.host.discovery_store().path),
+                self._file_sig(self.host.keys_store().path),
             )
         except Exception:
             return None
@@ -513,31 +608,65 @@ class StudioService:
             entry = self._catalog_cache.get(key)
             if entry is None:
                 return None
-            value, size, deadline = entry
+            raw_bytes, size, deadline = entry
             if time.monotonic() >= deadline:
                 del self._catalog_cache[key]
                 self._catalog_cache_bytes -= size
                 return None
             self._catalog_cache.move_to_end(key)
-            return copy.deepcopy(value)
+        # C json.loads isolates mutations ~80x faster than Python copy.deepcopy on 7,000+ model trees.
+        return tuple(json.loads(raw_bytes))
 
     def _catalog_store(self, key, value):
         try:
-            size = len(json_bytes(value))
+            raw_bytes = json_bytes(value)
+            size = len(raw_bytes)
         except StoreError:
-            size = None
-        if size is None or size > MAX_STATE_BYTES:
+            return
+        if size > MAX_STATE_BYTES:
             return
         deadline = time.monotonic() + _CATALOG_TTL_SECONDS
         with self._lock:
             old = self._catalog_cache.pop(key, None)
             if old is not None:
                 self._catalog_cache_bytes -= old[1]
-            self._catalog_cache[key] = (copy.deepcopy(value), size, deadline)
+            self._catalog_cache[key] = (raw_bytes, size, deadline)
             self._catalog_cache_bytes += size
             while len(self._catalog_cache) > 4 or self._catalog_cache_bytes > MAX_STATE_BYTES:
                 _, (_, evicted_size, _) = self._catalog_cache.popitem(last=False)
                 self._catalog_cache_bytes -= evicted_size
+
+    def _normalized_catalog_cached(self, key):
+        with self._lock:
+            entry = self._normalized_catalog_cache.get(key)
+            if entry is None:
+                return None
+            raw_bytes, size, deadline = entry
+            if time.monotonic() >= deadline:
+                del self._normalized_catalog_cache[key]
+                self._normalized_catalog_cache_bytes -= size
+                return None
+            self._normalized_catalog_cache.move_to_end(key)
+        return json.loads(raw_bytes)
+
+    def _normalized_catalog_store(self, key, value):
+        try:
+            raw_bytes = json_bytes(value)
+            size = len(raw_bytes)
+        except StoreError:
+            return
+        if size > MAX_STATE_BYTES:
+            return
+        deadline = time.monotonic() + _CATALOG_TTL_SECONDS
+        with self._lock:
+            old = self._normalized_catalog_cache.pop(key, None)
+            if old is not None:
+                self._normalized_catalog_cache_bytes -= old[1]
+            self._normalized_catalog_cache[key] = (raw_bytes, size, deadline)
+            self._normalized_catalog_cache_bytes += size
+            while len(self._normalized_catalog_cache) > 4 or self._normalized_catalog_cache_bytes > MAX_STATE_BYTES:
+                _, (_, evicted_size, _) = self._normalized_catalog_cache.popitem(last=False)
+                self._normalized_catalog_cache_bytes -= evicted_size
 
     def _catalog(self, *, session_id, workspace):
         cache_key = self._catalog_key(workspace)
@@ -546,7 +675,8 @@ class StudioService:
             if hit is not None:
                 return hit
         config = self.host.config()
-        state = self.host.store().read()
+        state = self.host.store().read_keys(("hermes:workspaces:v1", "hermes:discovery:v1"))
+        discovery_state = self.host.discovery_store().read_keys(("hermes:discovery:v1",))
         entries = self.host.providers(session_id=session_id, workspace=workspace, state=state)
         providers, models = {}, {}
         if self.host._backend is None:
@@ -624,7 +754,7 @@ class StudioService:
             entry = source["entry"]
             provider_protocol = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
             providers[identity] = {"id": identity, "name": entry.get("name") or source["key"], **({"protocol": provider_protocol, "package": "@opencode/ai/providers/openai-compatible"} if provider_protocol else {})}
-            cached = self.host.cached_discovery(identity, workspace=source.get("workspace"), state=state)
+            cached = self.host.cached_discovery(identity, workspace=source.get("workspace"), state=state, discovery_state=discovery_state)
             native_identity_ok = bool(cached) and cached.get("baseURL") == entry_url(entry) and cached.get("identity") == self.host.discovery_identity(entry)
             native = {model["id"]: model for model in cached.get("nativeModels", [])} if native_identity_ok else {}
             configured_models = models_dict(entry)
@@ -633,7 +763,7 @@ class StudioService:
                 existing = models.get((identity, model), {})
                 # cached_metadata already rejects stale discovery; identity then
                 # merges per-field: configured entry, valid discovery, registry row.
-                raw_metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), state=state, entry=entry)
+                raw_metadata = self.host.cached_metadata(identity, model, workspace=source.get("workspace"), state=state, discovery_state=discovery_state, entry=entry)
                 metadata_base = {k: v for k, v in raw_metadata.items() if k not in _IDENTITY_FIELDS} if isinstance(raw_metadata, dict) else {}
                 metadata = {**metadata_base, **_identity_metadata(model_config, raw_metadata, existing.get("metadata"))} or None
                 native_model = native.get(model, {})

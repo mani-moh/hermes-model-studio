@@ -1,11 +1,12 @@
 import { Show, createEffect, createRoot, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { Portal, render } from "solid-js/web";
-import type { Context } from "@opencode/plugin/gui";
+import type { Context, MountedSession } from "@opencode/plugin/gui";
 import { host, pluginSettingsHref, writeClipboardText, type PluginContext } from "@hermes/plugin-sdk";
 import { CheckModelPopover } from "../gui/components/CheckModelPopover.js";
 import { SettingsPageView } from "../gui/components/SettingsPage.js";
 import { SidePanel } from "../gui/components/SidePanel.js";
 import { StudioDialog, type StudioTabId } from "../gui/components/StudioDialog.js";
+import { StudioRpc } from "../shared/rpc.js";
 import { shortFailureReason } from "../gui/services/detector.js";
 import { getStudioStore, type StudioClientState } from "../gui/services/studioStore.js";
 import { createHermesHost, type HermesStudioTarget } from "./host.js";
@@ -13,26 +14,116 @@ import { hermesWidgets } from "./widgets.js";
 import studioCss from "../gui/styles/studio.css?inline";
 
 type ConfirmRequest = { title: string; description: string; confirm?: string; settle: (accepted: boolean) => void };
+type OwnerStoreEntry = {
+  readonly ownerKey: string;
+  readonly state: StudioClientState;
+  bind(target: HermesStudioTarget): void;
+  dispose(): void;
+};
 
 export function createHermesStudio(plugin: PluginContext) {
   return createRoot(disposeRoot => {
     const bridge = createHermesHost(plugin);
-    const [dialog, setDialog] = createSignal<{ target: HermesStudioTarget; tab: StudioTabId }>();
+    const [dialog, setDialog] = createSignal<{ readonly ownerKey: string; readonly tab: StudioTabId }>();
     const [confirmation, setConfirmation] = createSignal<ConfirmRequest>();
-    const stores = new Map<HermesStudioTarget, StudioClientState>();
+    // Key stores by (connectionId, profile, targetProfile, workspace) so switching chats
+    // on the same Hermes profile never disposes catalog/AA/verification state or refetches.
+    const stores = new Map<string, OwnerStoreEntry>();
     const mounts = new Set<() => void>();
     const subscribers = new Set<() => void>();
     let disposed = false;
     let dock: (() => void) | undefined;
     let renderDock: (() => any) | undefined;
 
+    function ensureStore(target: HermesStudioTarget): OwnerStoreEntry {
+      const existing = stores.get(target.ownerKey);
+      if (existing) return existing;
+
+      const ownerKey = target.ownerKey;
+      const listeners = new Map<string, Set<(data: unknown) => void>>();
+      const targetUnsubs: Array<() => void> = [];
+      const forwardEvent = (name: string, data: unknown) => {
+        for (const fn of listeners.get(name) ?? []) fn(data);
+      };
+      const on = (name: string, fn: (data: unknown) => void) => {
+        const set = listeners.get(name) ?? new Set();
+        set.add(fn);
+        listeners.set(name, set);
+        return () => set.delete(fn);
+      };
+      let boundTarget: HermesStudioTarget = target;
+      const liveTarget = () => {
+        const current = bridge.current();
+        if (!current || current.ownerKey !== ownerKey) {
+          throw new Error("The active Hermes session changed. Re-open Model Studio in this chat.");
+        }
+        return current;
+      };
+      const EVENT_NAMES = ["catalogUpdated", "modelEndpointUpdated", "providersUpdated", "verificationUpdated", "settingsUpdated"] as const;
+      const bind = (next: HermesStudioTarget) => {
+        if (boundTarget === next && targetUnsubs.length > 0) return;
+        for (const unsub of targetUnsubs.splice(0)) unsub();
+        boundTarget = next;
+        const nextRpc = (next.session.server.client as any).rpc();
+        if (nextRpc?.events?.on) {
+          for (const eventName of EVENT_NAMES) {
+            targetUnsubs.push(nextRpc.events.on(eventName, (data: unknown) => forwardEvent(eventName, data)));
+          }
+        }
+      };
+
+      const proxyRpc = Object.fromEntries(
+        Object.keys(StudioRpc.methods).map(method => [
+          method,
+          (input: unknown, options?: any) => liveTarget().call(method as any, input, options),
+        ]),
+      );
+      Object.assign(proxyRpc, { events: { on }, on });
+
+      const proxyClient = {
+        rpc: () => proxyRpc,
+        studioPreferences: {
+          get: () => liveTarget().call("preferencesGet", {}),
+          set: (input: { favorites: string[] }) => liveTarget().call("preferencesUpdate", input),
+        },
+        studioVerification: (selected: any, signal: AbortSignal) =>
+          (liveTarget().session.server.client as any).studioVerification(selected, signal),
+        get studioSignal() {
+          const cur = bridge.current();
+          return cur?.ownerKey === ownerKey ? (cur.session.server.client as any).studioSignal : undefined;
+        },
+        model: {
+          list: (input: unknown, options?: { signal?: AbortSignal }) =>
+            (liveTarget().session.server.client as any).model.list(input, options),
+        },
+      };
+
+      const ownerSession = {
+        key: target.session.server.id,
+        id: target.sessionID,
+        visit: {},
+        directory: target.session.directory,
+        location: { directory: target.session.directory },
+        server: { id: target.session.server.id, client: proxyClient },
+      } as unknown as MountedSession;
+
+      bind(target);
+      const state = getStudioStore(ownerSession);
+      const entry: OwnerStoreEntry = {
+        ownerKey,
+        state,
+        bind,
+        dispose() {
+          for (const unsub of targetUnsubs.splice(0)) unsub();
+          listeners.clear();
+        },
+      };
+      stores.set(ownerKey, entry);
+      return entry;
+    }
+
     function store(target: HermesStudioTarget) {
-      let state = stores.get(target);
-      if (!state) {
-        state = getStudioStore(target.session);
-        stores.set(target, state);
-      }
-      return state;
+      return ensureStore(target).state;
     }
     function changed() { for (const listener of subscribers) listener(); }
     function open(tab: StudioTabId = "models", expectedSessionID?: string) {
@@ -42,7 +133,7 @@ export function createHermesStudio(plugin: PluginContext) {
         return;
       }
       store(target);
-      setDialog({ target, tab });
+      setDialog({ ownerKey: target.ownerKey, tab });
     }
     function openDock() {
       if (!bridge.current()) { open(); return; }
@@ -50,7 +141,8 @@ export function createHermesStudio(plugin: PluginContext) {
       dock?.();
       dock = host.openWorkspace("model-studio:studio", { title: "Model Studio", render: renderDock, surface: "tool-panel" });
     }
-    function context(target: HermesStudioTarget): Context {
+    function context(ownerOrTarget: string | HermesStudioTarget): Context {
+      const ownerKey = typeof ownerOrTarget === "string" ? ownerOrTarget : ownerOrTarget.ownerKey;
       // Only the host doors actually used by the shared Solid views are implemented here.
       return {
         id: "model-studio",
@@ -60,8 +152,9 @@ export function createHermesStudio(plugin: PluginContext) {
         system: { copy: writeClipboardText },
         layout: { open: openDock, settings: () => host.navigate(pluginSettingsHref("model-studio")) },
         toast: { show: (toast: { variant?: string; title: string; description?: string }) => {
-          if (bridge.current() !== target || disposed) return;
-          if (target.confirmationHandled() && toast.title === "Could not select model") return;
+          const cur = bridge.current();
+          if (!cur || cur.ownerKey !== ownerKey || disposed) return;
+          if (cur.confirmationHandled() && toast.title === "Could not select model") return;
           host.notify({ kind: toast.variant === "error" ? "error" : toast.variant === "success" ? "success" : "info",
             message: [toast.title, toast.description].filter(Boolean).join(" — ") });
         } },
@@ -79,18 +172,33 @@ export function createHermesStudio(plugin: PluginContext) {
       return cleanup;
     }
 
+    let previousTarget: HermesStudioTarget | undefined;
     createEffect(() => {
       const target = bridge.current();
       untrack(() => {
-        setDialog(previous => previous?.target === target ? previous : undefined);
-        confirmation()?.settle(false);
-        for (const [previous, state] of stores) {
-          if (previous === target) continue;
-          previous.cancelChecks();
-          state.dispose();
-          stores.delete(previous);
+        const prev = previousTarget;
+        previousTarget = target;
+        const sameOwner = Boolean(target && prev && target.ownerKey === prev.ownerKey);
+        if (!sameOwner) {
+          setDialog(previous => (target && previous?.ownerKey === target.ownerKey) ? previous : undefined);
+          confirmation()?.settle(false);
+          if (prev) prev.cancelChecks();
+          for (const [key, entry] of stores) {
+            if (target && key === target.ownerKey) continue;
+            entry.state.dispose();
+            entry.dispose();
+            stores.delete(key);
+          }
+        } else if (prev && prev !== target) {
+          // Chat changed within the same Hermes profile/workspace: cancel old chat's
+          // in-flight checks and confirm prompts, but keep store & open dialog alive.
+          prev.cancelChecks();
+          confirmation()?.settle(false);
         }
-        if (target) store(target);
+        if (target) {
+          const entry = ensureStore(target);
+          entry.bind(target);
+        }
         changed();
       });
     });
@@ -100,8 +208,21 @@ export function createHermesStudio(plugin: PluginContext) {
       if (!target) return;
       const state = store(target);
       // The native model menu re-runs pure row decorators only when their registration changes.
-      JSON.stringify(state.verifications);
-      JSON.stringify(state.activeChecks);
+      // Touch reactive fields directly instead of JSON.stringify-ing full verification history.
+      for (const key of Object.keys(state.verifications)) {
+        const rec = state.verifications[key];
+        void rec?.checkedAt;
+        void rec?.decision;
+        void rec?.mismatch;
+        void rec?.label;
+        void rec?.probability;
+        void rec?.ccfp?.decision;
+      }
+      for (const key of Object.keys(state.activeChecks)) {
+        const chk = state.activeChecks[key];
+        void chk?.stage;
+        void chk?.samplesDone;
+      }
       changed();
     });
 
@@ -111,7 +232,10 @@ export function createHermesStudio(plugin: PluginContext) {
       confirmation()?.settle(false);
       dock?.();
       for (const fn of [...mounts]) fn();
-      for (const state of stores.values()) state.dispose();
+      for (const entry of stores.values()) {
+        entry.state.dispose();
+        entry.dispose();
+      }
       stores.clear();
       subscribers.clear();
       bridge.dispose();
@@ -150,8 +274,17 @@ export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
       .ms-hermes-confirm { max-width: min(90vw, 480px); padding: 20px; border: 1px solid var(--ms-border); border-radius: 12px; color: var(--ms-text); background: var(--ms-bg); }
       .ms-hermes-confirm::backdrop { background: #0008; }
     `}</style>
-    <Show when={studio.dialog()} keyed>{dialog => <StudioDialog ctx={studio.context(dialog.target)} session={dialog.target.session}
-      screen={dialog.target.screen} initialTab={dialog.tab} hostDialog={{ close: studio.close } as any} />}</Show>
+    <Show when={studio.dialog()} keyed>{dialog => (
+      <Show when={studio.current()?.ownerKey === dialog.ownerKey}>
+        <StudioDialog
+          ctx={studio.context(dialog.ownerKey)}
+          session={studio.current()!.session}
+          screen={studio.current()!.screen}
+          initialTab={dialog.tab}
+          hostDialog={{ close: studio.close } as any}
+        />
+      </Show>
+    )}</Show>
     <Show when={studio.confirmation()} keyed>{request => <Confirmation request={request} />}</Show>
   </div></Portal>, element));
 }
@@ -171,12 +304,20 @@ function Confirmation(props: { request: ConfirmRequest }) {
 }
 
 export function mountHermesSurface(element: HTMLElement, studio: HermesStudio, surface: "settings" | "side" | "composer", sessionID?: string | null) {
-  return studio.track(render(() => <Show when={studio.current()} keyed fallback={surface === "composer" ? null : <div class="ms-root">Open and focus a live Hermes chat to use Model Studio.</div>}>
-    {target => <Show when={surface !== "composer" || target.sessionID === sessionID}>
-      {surface === "settings" ? <SettingsPageView ctx={studio.context(target)} onOpenStudio={studio.open} /> :
-        surface === "side" ? <SidePanel ctx={studio.context(target)} session={target.session} screen={target.screen} onExpandStudio={studio.open} /> :
-          <Composer studio={studio} target={target} />}
-    </Show>}
+  if (surface === "composer") {
+    return studio.track(render(() => <Show when={studio.current()} keyed>
+      {target => <Show when={target.sessionID === sessionID}><Composer studio={studio} target={target} /></Show>}
+    </Show>, element));
+  }
+  const activeOwner = () => studio.current()?.ownerKey;
+  return studio.track(render(() => <Show when={activeOwner()} keyed fallback={<div class="ms-root">Open and focus a live Hermes chat to use Model Studio.</div>}>
+    {ownerKey => {
+      const cur = studio.current();
+      if (cur) studio.store(cur);
+      return surface === "settings"
+        ? <SettingsPageView ctx={studio.context(ownerKey)} onOpenStudio={studio.open} />
+        : <SidePanel ctx={studio.context(ownerKey)} session={studio.current()!.session} screen={studio.current()!.screen} onExpandStudio={studio.open} />;
+    }}
   </Show>, element));
 }
 

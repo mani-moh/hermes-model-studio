@@ -73,6 +73,18 @@ class ProfileStoreTests(unittest.TestCase):
             self.store.transaction(lambda state: state.update({"bad": float("nan")}))
         self.assertEqual(json.loads(self.store.path.read_text()), {"kept": 1})
 
+    def test_read_keys_returns_isolated_slice_without_mutating_cache(self):
+        self.store.transaction(lambda state: state.update({
+            "a": {"nested": [1, 2]},
+            "b": {"huge": "x" * 1000},
+            "c": 42,
+        }))
+        sliced = self.store.read_keys(("a", "missing"))
+        self.assertEqual(sliced, {"a": {"nested": [1, 2]}})
+        sliced["a"]["nested"].append(99)
+        self.assertEqual(self.store.read_keys(("a",))["a"]["nested"], [1, 2])
+        self.assertEqual(self.store.read()["c"], 42)
+
 
 if __name__ == "__main__":
     unittest.main()

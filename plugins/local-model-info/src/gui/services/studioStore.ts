@@ -21,6 +21,7 @@ import type {
   EnrichedModel,
   ExplorerFilters,
   ManagedProviderInfo,
+  ProviderKeyResult,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
@@ -113,7 +114,10 @@ export interface StudioClientState {
   ) => Promise<StyleTemplate | null>;
   removeStyleReference: (id: string) => Promise<void>;
   clearVerifications: (ref?: string) => Promise<void>;
-  testProvider: (input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string }) => Promise<ProviderTestResult>;
+  testProvider: (input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string }) => Promise<ProviderTestResult>;
+  addProviderKey: (input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) => Promise<ProviderKeyResult>;
+  selectProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
+  removeProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
   saveProvider: (input: {
     readonly providerID: string;
     readonly baseURL: string;
@@ -764,8 +768,32 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     await client.verificationClear(ref ? { ref } : {}, locationOpt).catch(() => {});
   }
 
-  async function testProvider(input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string }) {
+  async function testProvider(input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string }) {
     return (await client.providerTest(input, locationOpt)) as ProviderTestResult;
+  }
+
+  async function addProviderKey(input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) {
+    const res = (await client.providerKeyAdd(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
+  }
+
+  async function selectProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
+    const res = (await client.providerKeySelect(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
+  }
+
+  async function removeProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
+    const res = (await client.providerKeyRemove(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
   }
 
   async function saveProvider(input: {
@@ -891,6 +919,9 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     removeStyleReference,
     clearVerifications,
     testProvider,
+    addProviderKey,
+    selectProviderKey,
+    removeProviderKey,
     saveProvider,
     removeProvider,
     refreshProviders,

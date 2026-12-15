@@ -101,8 +101,50 @@ export const StudioRpc = Rpc.define({
           providerID: { type: "string", maxLength: 128 },
           baseURL: { type: "string", minLength: 1, maxLength: 2048 },
           apiKey: { type: "string", maxLength: 8192 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
         },
         required: ["baseURL"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyAdd: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          label: { type: "string", minLength: 1, maxLength: 80 },
+          apiKey: { type: "string", minLength: 1, maxLength: 8192 },
+          scope: { type: "string", enum: ["global", "project"] },
+          activate: { type: "boolean" },
+        },
+        required: ["providerID", "label", "apiKey"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeySelect: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "keyId"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyRemove: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "keyId"],
         additionalProperties: false,
       },
       output: { type: "object" },

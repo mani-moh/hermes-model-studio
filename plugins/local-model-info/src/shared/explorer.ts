@@ -99,9 +99,18 @@ const suffixOf = (value: string): string => stripTrailingWrappers(value.slice(va
 // (public source metadata); kept explicit instead of guessing at dates.
 const verifiedIdentityAliases = new Map([
   ["mistral-small-2603", "mistral-small-4"],
+  ["mistral-small-24b-instruct-2501", "mistral-small-3"],
+  ["mistral-small-3-1-24b-instruct", "mistral-small-3-1"],
+  ["mistral-small-3-2-24b-instruct", "mistral-small-3-2"],
+  ["mistral-large-2512", "mistral-large-3"],
+  ["gemma-3-27b-it", "gemma-3-27b"],
+  ["gemma-3-12b-it", "gemma-3-12b"],
+  ["gemma-3-4b-it", "gemma-3-4b"],
   ["gemma-4-31b-it", "gemma-4-31b"],
   ["gemma-4-26b-a4b-it", "gemma-4-26b-a4b"],
   ["gemma-4-e4b-it", "gemma-4-e4b"],
+  ["nemotron-3-super-120b-a12b", "nvidia-nemotron-3-super-120b-a12b"],
+  ["nemotron-3-super-120b-a12b-bf16", "nvidia-nemotron-3-super-120b-a12b"],
   ["nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
   ["nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
   ["nvidia-nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
@@ -110,6 +119,7 @@ const verifiedIdentityAliases = new Map([
   ["nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
   ["nvidia-nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
   ["nvidia-nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
+  ["nemotron-3-ultra", "nvidia-nemotron-3-ultra-550b-a55b"],
   ["nemotron-3-ultra-550b-a55b", "nvidia-nemotron-3-ultra-550b-a55b"],
   ["nemotron-3-ultra-550b-a55b-bf16", "nvidia-nemotron-3-ultra-550b-a55b"],
   ["hy4", "tencent-hy4"],
@@ -442,11 +452,61 @@ export function metrics(
   };
 }
 
+export type RatingTier = "S" | "A" | "B" | "C" | "D";
+
+export function ratingTierFromPercentile(percentile: number): RatingTier {
+  if (percentile >= 90) return "S";
+  if (percentile >= 75) return "A";
+  if (percentile >= 50) return "B";
+  if (percentile >= 25) return "C";
+  return "D";
+}
+
+const PRIORITY_BENCHMARKS = [
+  "artificial_analysis_intelligence_index",
+  "artificial_analysis_coding_index",
+  "artificial_analysis_math_index",
+];
+
+export function formatBenchmarkLabel(key: string): string {
+  return key
+    .replace(/^artificial_analysis_|^aa_/, "")
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function benchmarkRatings(model: {
+  readonly analysis?: AAModelRecord;
+}): Array<{ readonly key: string; readonly label: string; readonly score: number }> {
+  const evals = model.analysis?.evaluations;
+  if (!evals) return [];
+  const entries: Array<{ key: string; label: string; score: number }> = [];
+  for (const [key, value] of Object.entries(evals)) {
+    if (finite(value)) {
+      entries.push({ key, label: formatBenchmarkLabel(key), score: value });
+    }
+  }
+  entries.sort((a, b) => {
+    const ai = PRIORITY_BENCHMARKS.indexOf(a.key);
+    const bi = PRIORITY_BENCHMARKS.indexOf(b.key);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+    return a.label.localeCompare(b.label);
+  });
+  return entries;
+}
+
 export function rankModels<T extends EnrichedModel>(
   models: readonly T[],
   benchmark = DEFAULT_BENCHMARK,
   scoreOrder: "high" | "low" = "high",
-): Array<T & { readonly rank: number | null; readonly rankTotal: number }> {
+): Array<
+  T & {
+    readonly rank: number | null;
+    readonly rankTotal: number;
+    readonly percentile: number | null;
+    readonly ratingTier: RatingTier | null;
+  }
+> {
   // Group by (version, trustedAccess) without JSON keys; sort each group once and binary-search the rank.
   const groups = new Map<string | null | undefined, Map<boolean, Map<string, number>>>();
   for (const model of models) {
@@ -485,7 +545,15 @@ export function rankModels<T extends EnrichedModel>(
       }
       rank = 1 + lo;
     }
-    return { ...model, rank, rankTotal: groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0 };
+    const rankTotal = groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0;
+    const percentile =
+      rank != null && rankTotal > 0
+        ? rankTotal <= 1
+          ? 100
+          : Math.round(((rankTotal - rank) / (rankTotal - 1)) * 100)
+        : null;
+    const ratingTier = percentile != null ? ratingTierFromPercentile(percentile) : null;
+    return { ...model, rank, rankTotal, percentile, ratingTier };
   });
 }
 
@@ -600,7 +668,10 @@ export function filterModels<T extends EnrichedModel>(
     if (filters.version && aa?.version !== filters.version) return false;
     if (filters.favorites && !favSet?.has(ref)) return false;
     if (filters.compareOnly && !compareSet?.has(ref)) return false;
-    if (filters.matched && (filters.matched === "yes" ? !aa : Boolean(aa))) return false;
+    if (filters.matched === "yes" && !aa) return false;
+    if (filters.matched === "no" && Boolean(aa)) return false;
+    if (filters.matched === "scored" && (!aa || !finite(value.score))) return false;
+    if (filters.matched === "unscored" && (!aa || finite(value.score))) return false;
     if (filters.freeOnly && !isConfirmedFreeModel(model)) return false;
     if (filters.verification && verifications) {
       const rec = verifications[ref];

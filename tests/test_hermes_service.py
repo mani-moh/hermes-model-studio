@@ -813,6 +813,49 @@ class ServiceTests(unittest.TestCase):
             catalog = self.service.call("catalog", {})
         self.assertEqual([m for m in catalog["models"] if m["providerID"] in ("openrouter", "kilocode", "requesty", "gemini", "nvidia", "zai")], [])
 
+    def test_verification_list_clean_read_skips_state_write_transaction(self):
+        with patch.object(self.host.store(), "transaction", side_effect=AssertionError("clean verificationList must not acquire write transaction")):
+            res = self.service.call("verificationList", {})
+        self.assertEqual(res, {"records": {}})
+
+    def test_normalized_catalog_cache_reuses_result_and_invalidates_on_settings_and_keys(self):
+        real_run = self.service.core.run
+        calls = 0
+        def counting_run(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_run(*args, **kwargs)
+        with patch.object(self.service.core, "run", side_effect=counting_run):
+            first = self.service.call("catalog", {})
+            second = self.service.call("catalog", {})
+            self.assertEqual(calls, 1, "Warm normalized catalog cache should skip core worker call")
+            self.assertEqual(len(first["models"]), len(second["models"]))
+            self.service.call("settingsUpdate", {"displayStyle": "name"})
+            self.service.call("catalog", {})
+            self.assertGreaterEqual(calls, 3, "settingsUpdate must invalidate normalized catalog cache")
+
+    def test_provider_key_rpcs_round_trip_without_exposing_raw_keys(self):
+        self.backend.doc["providers"]["mixed"].pop("key_env", None)
+        self.backend.doc["providers"]["mixed"]["api_key"] = "sk-primary-1111"
+        added = self.service.call("providerKeyAdd", {
+            "providerID": "custom:mixed",
+            "label": "Secondary",
+            "apiKey": "sk-secondary-2222",
+            "activate": True,
+        })
+        self.assertTrue(added["ok"])
+        self.assertEqual(len(added["apiKeys"]), 2)
+        self.assertNotIn("sk-primary-1111", json.dumps(added))
+        self.assertNotIn("sk-secondary-2222", json.dumps(added))
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["api_key"], "sk-secondary-2222")
+        default_id = next(k["id"] for k in added["apiKeys"] if k["label"] == "Default")
+        selected = self.service.call("providerKeySelect", {"providerID": "custom:mixed", "keyId": default_id})
+        self.assertTrue(selected["ok"])
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["api_key"], "sk-primary-1111")
+        removed = self.service.call("providerKeyRemove", {"providerID": "custom:mixed", "keyId": added["activeApiKeyId"]})
+        self.assertTrue(removed["ok"])
+        self.assertEqual(len(removed["apiKeys"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

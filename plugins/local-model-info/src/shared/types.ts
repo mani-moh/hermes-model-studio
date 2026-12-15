@@ -106,6 +106,8 @@ export interface EnrichedModel extends CatalogModel {
   readonly matchConfidence?: number;
   readonly rank?: number | null;
   readonly rankTotal?: number;
+  readonly percentile?: number | null;
+  readonly ratingTier?: "S" | "A" | "B" | "C" | "D" | null;
 }
 
 export interface ModelMetrics {
@@ -136,7 +138,7 @@ export interface ExplorerFilters {
   readonly favorites?: boolean;
   readonly compareOnly?: boolean;
   readonly compared?: readonly string[];
-  readonly matched?: "" | "yes" | "no";
+  readonly matched?: "" | "yes" | "scored" | "unscored" | "no";
   readonly freeOnly?: boolean;
   readonly verification?: VerificationFilter;
   readonly tools?: boolean;
@@ -157,6 +159,15 @@ export type ProviderScope = ConfigScope | "builtin";
 export type AuthSource = "credential" | "env" | "settings" | "none";
 export type DiscoveryMode = "auto" | "opt-in" | "explicit" | "native" | "disabled";
 
+export interface ProviderApiKeySummary {
+  readonly id: string;
+  readonly label: string;
+  readonly maskedKey: string;
+  readonly active: boolean;
+  readonly source?: "stored" | "inline";
+  readonly createdAt?: number;
+}
+
 export interface ManagedProviderInfo {
   readonly id: string;
   readonly name: string;
@@ -175,6 +186,17 @@ export interface ManagedProviderInfo {
   readonly refreshedAt?: number;
   readonly pending?: boolean;
   readonly isDefaultModelProvider?: boolean;
+  readonly apiKeys?: readonly ProviderApiKeySummary[];
+  readonly activeApiKeyId?: string | null;
+}
+
+export interface ProviderKeyResult {
+  readonly ok: boolean;
+  readonly code?: "invalid" | "not_found" | "config_error" | "conflict" | "cancelled";
+  readonly message: string;
+  readonly key?: ProviderApiKeySummary;
+  readonly apiKeys?: readonly ProviderApiKeySummary[];
+  readonly activeApiKeyId?: string | null;
 }
 
 export interface ProvidersListResponse {

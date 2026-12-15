@@ -132,13 +132,23 @@ export function ModelsTab(props: {
     props.store.setFilters((prev) => ({ ...prev, ...patch }));
   }
 
-  function applyPreset(preset: "all" | "free" | "verified" | "mismatch" | "intel" | "fast" | "context") {
+  const codingBenchmark = createMemo(() =>
+    benchmarkOptions().find((b) => /coding/i.test(b.id))?.id ?? null,
+  );
+  const mathBenchmark = createMemo(() =>
+    benchmarkOptions().find((b) => /math/i.test(b.id))?.id ?? null,
+  );
+
+  function applyPreset(preset: "all" | "free" | "verified" | "mismatch" | "intel" | "value" | "coding" | "math" | "fast" | "context") {
     const base: ExplorerFilters = { currency: currency(), benchmark: DEFAULT_BENCHMARK };
     if (preset === "all") props.store.setFilters({ ...base, sort: "name" });
     else if (preset === "free") props.store.setFilters({ ...base, freeOnly: true, sort: "score" });
     else if (preset === "verified") props.store.setFilters({ ...base, verification: "verified", sort: "score" });
     else if (preset === "mismatch") props.store.setFilters({ ...base, verification: "mismatch", sort: "name" });
-    else if (preset === "intel") props.store.setFilters({ ...base, sort: "score", matched: "yes" });
+    else if (preset === "intel") props.store.setFilters({ ...base, sort: "score", matched: "scored" });
+    else if (preset === "value") props.store.setFilters({ ...base, sort: "costPerPoint", sortDirection: "asc", matched: "scored" });
+    else if (preset === "coding" && codingBenchmark()) props.store.setFilters({ ...base, benchmark: codingBenchmark()!, sort: "score", matched: "scored" });
+    else if (preset === "math" && mathBenchmark()) props.store.setFilters({ ...base, benchmark: mathBenchmark()!, sort: "score", matched: "scored" });
     else if (preset === "fast") props.store.setFilters({ ...base, sort: "speed", matched: "yes" });
     else if (preset === "context") props.store.setFilters({ ...base, sort: "context", minContext: 128000 });
   }
@@ -341,11 +351,39 @@ export function ModelsTab(props: {
             <button
               type="button"
               class="ms-chip-btn"
-              aria-pressed={filters().sort === "score" && filters().matched === "yes"}
+              aria-pressed={filters().sort === "score" && (filters().matched === "yes" || filters().matched === "scored") && benchmark() === DEFAULT_BENCHMARK}
               onClick={() => applyPreset("intel")}
             >
               Top AA
             </button>
+            <button
+              type="button"
+              class="ms-chip-btn"
+              aria-pressed={filters().sort === "costPerPoint" && filters().matched === "scored"}
+              onClick={() => applyPreset("value")}
+            >
+              Best Value
+            </button>
+            <Show when={codingBenchmark()}>
+              <button
+                type="button"
+                class="ms-chip-btn"
+                aria-pressed={filters().sort === "score" && benchmark() === codingBenchmark()}
+                onClick={() => applyPreset("coding")}
+              >
+                Top Coding
+              </button>
+            </Show>
+            <Show when={mathBenchmark()}>
+              <button
+                type="button"
+                class="ms-chip-btn"
+                aria-pressed={filters().sort === "score" && benchmark() === mathBenchmark()}
+                onClick={() => applyPreset("math")}
+              >
+                Top Math
+              </button>
+            </Show>
             <button
               type="button"
               class="ms-chip-btn"
@@ -546,6 +584,8 @@ export function ModelsTab(props: {
               >
                 <option value="">All</option>
                 <option value="yes">Matched</option>
+                <option value="scored">Matched (Scored)</option>
+                <option value="unscored">Matched (Unscored)</option>
                 <option value="no">Unmatched</option>
               </select>
             </label>
@@ -814,7 +854,7 @@ export function ModelsTab(props: {
                     const verification = () => props.store.verifications[rowRef];
                     const checkProg = () => props.store.activeChecks[rowRef];
                     const caps = capabilities(model);
-                    const aaScore = metrics(model).score;
+                    const aaScore = metrics(model, undefined, benchmark()).score;
                     const initials = model.provider
                       .split(/\s+/)
                       .filter(Boolean)
@@ -878,10 +918,23 @@ export function ModelsTab(props: {
                             when={model.analysis}
                             fallback={<span style={{ color: "var(--ms-faint)" }}>—</span>}
                           >
-                            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                            <div style={{ display: "flex", "align-items": "center", gap: "5px", "flex-wrap": "wrap" }}>
+                              <Show when={model.ratingTier}>
+                                <span
+                                  class={`ms-badge ${model.ratingTier === "S" || model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}
+                                  title={model.rank != null ? `Rank #${model.rank}/${model.rankTotal}${model.percentile != null ? ` (P${model.percentile})` : ""}` : undefined}
+                                >
+                                  {model.ratingTier}
+                                </span>
+                              </Show>
                               <span style={{ "font-weight": 600 }}>
                                 {aaScore == null ? "—" : formatCount(aaScore)}
                               </span>
+                              <Show when={model.rank != null}>
+                                <span style={{ "font-size": "10.5px", color: "var(--ms-faint)" }}>
+                                  #{model.rank}
+                                </span>
+                              </Show>
                               <Show when={model.analysis?.speed != null}>
                                 <span style={{ "font-size": "11px", color: "var(--ms-muted)" }}>
                                   {formatCount(model.analysis!.speed)} t/s

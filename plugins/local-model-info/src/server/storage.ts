@@ -1,4 +1,5 @@
-import type { AAMatchPatch, ConfigScope, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
+import { randomUUID } from "node:crypto";
+import type { AAMatchPatch, ConfigScope, ProviderApiKeySummary, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
@@ -9,6 +10,8 @@ const SETTINGS_KEY = "studio:settings:v1";
 const MODEL_ENDPOINTS_KEY = "studio:model-endpoints:v1";
 const VERIFICATION_KEY = "studio:verification:v1";
 const STYLE_BANK_KEY = "studio:style-bank:v1";
+const PROVIDER_KEYS_KEY = "studio:provider-keys:v1";
+const PROVIDER_KEYS_PER_PROVIDER_LIMIT = 32;
 const VERIFICATION_LIMIT = 5000;
 const STYLE_BANK_LIMIT = 500;
 const HISTORY_LIMIT = 10;
@@ -265,12 +268,52 @@ function normalizeStyleTemplate(raw: unknown): StyleTemplate | null {
   };
 }
 
+interface StoredProviderKeySlot {
+  readonly id: string;
+  readonly label: string;
+  readonly key: string;
+  readonly createdAt: number;
+}
+
+interface StoredProviderKeyBucket {
+  activeId: string | null;
+  keys: StoredProviderKeySlot[];
+}
+
+export function maskApiKey(raw: string): string {
+  const text = String(raw ?? "").trim();
+  if (!text) return "";
+  if (text.length <= 8) return `${text.slice(0, 2)}••••`;
+  const prefix = text.slice(0, Math.min(6, text.length - 4));
+  const suffix = text.slice(-4);
+  return `${prefix}…${suffix}`;
+}
+
+function summarizeKeyBucket(bucket: StoredProviderKeyBucket | undefined): {
+  readonly activeApiKeyId: string | null;
+  readonly apiKeys: ProviderApiKeySummary[];
+} {
+  if (!bucket || bucket.keys.length === 0) return { activeApiKeyId: null, apiKeys: [] };
+  const activeId = bucket.keys.some((k) => k.id === bucket.activeId) ? bucket.activeId : bucket.keys[0].id;
+  return {
+    activeApiKeyId: activeId,
+    apiKeys: bucket.keys.map((slot) => ({
+      id: slot.id,
+      label: slot.label,
+      maskedKey: maskApiKey(slot.key),
+      active: slot.id === activeId,
+      createdAt: slot.createdAt,
+    })),
+  };
+}
+
 export class StudioStore {
   private readonly backend: StorageBackendLike | undefined;
   private readonly defaults: StudioSettings;
   private settingsCache: StudioSettings | null = null;
   private verificationCache: Record<string, VerificationRecord> | null = null;
   private styleBankCache: Record<string, StyleTemplate> | null = null;
+  private providerKeysCache: Record<string, StoredProviderKeyBucket> | null = null;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(backend: StorageBackendLike | undefined, options: PluginOptionsSnapshot) {
@@ -546,6 +589,162 @@ export class StudioStore {
         if (this.backend) await this.backend.set(STYLE_BANK_KEY, userBank).catch(() => {});
       }
       return this.listStyleBank();
+    });
+  }
+
+  private async loadProviderKeysRaw(): Promise<Record<string, StoredProviderKeyBucket>> {
+    if (this.providerKeysCache) return this.providerKeysCache;
+    const loaded: Record<string, StoredProviderKeyBucket> = {};
+    if (this.backend) {
+      try {
+        const raw = await this.backend.get(PROVIDER_KEYS_KEY);
+        if (isRecord(raw)) {
+          for (const [providerID, bucket] of Object.entries(raw)) {
+            if (!isRecord(bucket) || !Array.isArray(bucket.keys)) continue;
+            const keys: StoredProviderKeySlot[] = [];
+            for (const slot of bucket.keys) {
+              if (!isRecord(slot) || typeof slot.id !== "string" || typeof slot.key !== "string" || !slot.key.trim()) continue;
+              keys.push({
+                id: slot.id,
+                label: typeof slot.label === "string" && slot.label.trim() ? slot.label.trim().slice(0, 64) : "Key",
+                key: slot.key,
+                createdAt: typeof slot.createdAt === "number" && Number.isFinite(slot.createdAt) ? slot.createdAt : Date.now(),
+              });
+            }
+            if (keys.length > 0) {
+              const activeId = typeof bucket.activeId === "string" && keys.some((k) => k.id === bucket.activeId)
+                ? bucket.activeId
+                : keys[0].id;
+              loaded[providerID] = { activeId, keys };
+            }
+          }
+        }
+      } catch {
+        // start empty on read failure
+      }
+    }
+    this.providerKeysCache = loaded;
+    return loaded;
+  }
+
+  private async persistProviderKeys(next: Record<string, StoredProviderKeyBucket>): Promise<void> {
+    this.providerKeysCache = next;
+    if (this.backend) {
+      await this.backend.set(PROVIDER_KEYS_KEY, next);
+    }
+  }
+
+  async listProviderKeys(): Promise<Record<string, { readonly activeApiKeyId: string | null; readonly apiKeys: ProviderApiKeySummary[] }>> {
+    const raw = await this.loadProviderKeysRaw();
+    const out: Record<string, { readonly activeApiKeyId: string | null; readonly apiKeys: ProviderApiKeySummary[] }> = {};
+    for (const [providerID, bucket] of Object.entries(raw)) {
+      const summary = summarizeKeyBucket(bucket);
+      if (summary.apiKeys.length > 0) out[providerID] = summary;
+    }
+    return out;
+  }
+
+  async resolveProviderKey(providerID: string, keyId: string): Promise<string | null> {
+    const raw = await this.loadProviderKeysRaw();
+    const slot = raw[providerID]?.keys.find((k) => k.id === keyId);
+    return slot?.key ?? null;
+  }
+
+  async addProviderKey(
+    providerID: string,
+    input: { readonly label: string; readonly apiKey: string; readonly activate?: boolean },
+    existingActiveKey?: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly activeKeyValue: string | null;
+  }> {
+    return this.serialize(async () => {
+      const label = boundedId(input.label?.trim(), 64);
+      const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+      if (!label) throw new Error("API key label is required (max 64 characters).");
+      if (!apiKey || apiKey.length > 4096 || CONTROL_CHARS.test(apiKey)) {
+        throw new Error("Invalid API key value.");
+      }
+      const raw = await this.loadProviderKeysRaw();
+      const bucket: StoredProviderKeyBucket = raw[providerID]
+        ? { activeId: raw[providerID].activeId, keys: [...raw[providerID].keys] }
+        : { activeId: null, keys: [] };
+      if (existingActiveKey && existingActiveKey.trim() && !bucket.keys.some((k) => k.key === existingActiveKey.trim())) {
+        const preservedId = randomUUID();
+        bucket.keys.push({ id: preservedId, label: "Default", key: existingActiveKey.trim(), createdAt: Date.now() - 1 });
+        if (!bucket.activeId) bucket.activeId = preservedId;
+      }
+      if (bucket.keys.length >= PROVIDER_KEYS_PER_PROVIDER_LIMIT) {
+        throw new Error(`Maximum of ${PROVIDER_KEYS_PER_PROVIDER_LIMIT} API keys reached for '${providerID}'.`);
+      }
+      const newId = randomUUID();
+      bucket.keys.push({ id: newId, label, key: apiKey, createdAt: Date.now() });
+      const shouldActivate = input.activate !== false || !bucket.activeId;
+      if (shouldActivate) bucket.activeId = newId;
+      const next = { ...raw, [providerID]: bucket };
+      await this.persistProviderKeys(next);
+      const summary = summarizeKeyBucket(bucket);
+      const activeSlot = bucket.keys.find((k) => k.id === summary.activeApiKeyId);
+      return { ...summary, activeKeyValue: activeSlot?.key ?? null };
+    });
+  }
+
+  async selectProviderKey(
+    providerID: string,
+    keyId: string,
+    existingActiveKey?: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly selectedKeyValue: string;
+  }> {
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket) throw new Error(`No saved API keys found for '${providerID}'.`);
+      const target = bucket.keys.find((k) => k.id === keyId);
+      if (!target) throw new Error("Selected API key was not found.");
+      const keys = [...bucket.keys];
+      if (existingActiveKey && existingActiveKey.trim() && !keys.some((k) => k.key === existingActiveKey.trim())) {
+        keys.push({ id: randomUUID(), label: "Previous", key: existingActiveKey.trim(), createdAt: Date.now() - 1 });
+      }
+      const updatedBucket: StoredProviderKeyBucket = { activeId: target.id, keys };
+      await this.persistProviderKeys({ ...raw, [providerID]: updatedBucket });
+      return { ...summarizeKeyBucket(updatedBucket), selectedKeyValue: target.key };
+    });
+  }
+
+  async removeProviderKey(
+    providerID: string,
+    keyId: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly nextActiveKeyValue: string | null;
+    readonly removedWasActive: boolean;
+  }> {
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket || !bucket.keys.some((k) => k.id === keyId)) {
+        throw new Error("API key was not found.");
+      }
+      const removedWasActive = bucket.activeId === keyId;
+      const remaining = bucket.keys.filter((k) => k.id !== keyId);
+      const next = { ...raw };
+      if (remaining.length === 0) {
+        delete next[providerID];
+        await this.persistProviderKeys(next);
+        return { activeApiKeyId: null, apiKeys: [], nextActiveKeyValue: null, removedWasActive };
+      }
+      const activeId = removedWasActive ? remaining[0].id : (bucket.activeId ?? remaining[0].id);
+      const updatedBucket: StoredProviderKeyBucket = { activeId, keys: remaining };
+      next[providerID] = updatedBucket;
+      await this.persistProviderKeys(next);
+      const summary = summarizeKeyBucket(updatedBucket);
+      const activeSlot = remaining.find((k) => k.id === summary.activeApiKeyId);
+      return { ...summary, nextActiveKeyValue: activeSlot?.key ?? null, removedWasActive };
     });
   }
 }

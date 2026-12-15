@@ -34,6 +34,12 @@ export function CompareModal(props: {
     const nums = props.models.map((m) => m.analysis?.speed).filter((v): v is number => v != null);
     return nums.length ? Math.max(...nums) : null;
   };
+  const bestCostPerPoint = () => {
+    const nums = props.models
+      .map((m) => metrics(m, { ...workload(), currency: currency() }, benchmark()).costPerPoint)
+      .filter((v): v is number => v != null);
+    return nums.length ? Math.min(...nums) : null;
+  };
 
   function exportComparison() {
     const csv = toCSV(props.models, { ...workload(), currency: currency() }, benchmark());
@@ -92,6 +98,25 @@ export function CompareModal(props: {
       },
     },
     {
+      label: "Rank & Rating Tier",
+      render: (m) =>
+        m.rank != null ? (
+          <span style={{ display: "inline-flex", "align-items": "center", gap: "6px" }}>
+            <Show when={m.ratingTier}>
+              <span class={`ms-badge ${m.ratingTier === "S" || m.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}>
+                Tier {m.ratingTier}
+              </span>
+            </Show>
+            <span>
+              #{m.rank}/{m.rankTotal}
+              {m.percentile != null ? ` (P${m.percentile})` : ""}
+            </span>
+          </span>
+        ) : (
+          "—"
+        ),
+    },
+    {
       label: "Selected AA Score",
       render: (m) => formatCount(metrics(m, { ...workload(), currency: currency() }, benchmark()).score),
     },
@@ -117,7 +142,15 @@ export function CompareModal(props: {
     },
     {
       label: "Cost / Index point",
-      render: (m) => formatPrice(metrics(m, { ...workload(), currency: currency() }, benchmark()).costPerPoint, currency()),
+      render: (m) => {
+        const cpp = metrics(m, { ...workload(), currency: currency() }, benchmark()).costPerPoint;
+        const isBest = cpp != null && cpp === bestCostPerPoint();
+        return (
+          <span style={{ color: isBest ? "var(--ms-success-fg)" : undefined, "font-weight": isBest ? 600 : undefined }}>
+            {formatPrice(cpp, currency())}
+          </span>
+        );
+      },
     },
   ];
 

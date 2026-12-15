@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { DEFAULT_BENCHMARK, matchAnalysis } = require('../plugins/local-model-info/explorer.cjs');
+const explorer = require('../plugins/local-model-info/explorer.cjs');
+const { DEFAULT_BENCHMARK, matchAnalysis } = explorer;
 
 const aa = (overrides = {}) => ({
   id: 'aa-gpt-5.2',
@@ -470,5 +471,89 @@ test('matches only the verified Beam 1.0 release spelling', () => {
   }
   for (const id of ['beam', 'reflection/beam-contributor', 'beam-contributor', 'beam-2.0-501b-a23b', 'beam-1.0-502b-a23b', 'beam-1p0-501b-a23b']) {
     assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, [beam]), null, id);
+  }
+});
+
+test('rankModels computes percentile and rating tiers from measured scores and leaves unscored null', () => {
+  const mk = (id, score, extra = {}) => ({
+    providerID: 'p',
+    id,
+    name: id,
+    provider: 'P',
+    price: { input: 1, output: 2, currency: 'USD', source: 'Provider API', unit: 'per 1M tokens' },
+    limit: { context: 128000, output: 8192 },
+    variants: [],
+    analysis: score === undefined ? undefined : aa({
+      id: `aa-${id}`,
+      slug: id,
+      name: id,
+      evaluations: score === null ? {} : { artificial_analysis_intelligence_index: score, ...extra },
+    }),
+  });
+  const ranked = explorer.rankModels([
+    mk('top', 95, { artificial_analysis_coding_index: 90 }),
+    mk('high', 80),
+    mk('mid', 60),
+    mk('low', 40),
+    mk('bottom', 10),
+    mk('matched-unscored', null),
+    mk('unmatched', undefined),
+  ]);
+  const byId = Object.fromEntries(ranked.map(m => [m.id, m]));
+  assert.equal(byId.top.rank, 1);
+  assert.equal(byId.top.percentile, 100);
+  assert.equal(byId.top.ratingTier, 'S');
+  assert.equal(byId.high.rank, 2);
+  assert.equal(byId.high.percentile, 75);
+  assert.equal(byId.high.ratingTier, 'A');
+  assert.equal(byId.mid.percentile, 50);
+  assert.equal(byId.mid.ratingTier, 'B');
+  assert.equal(byId.low.percentile, 25);
+  assert.equal(byId.low.ratingTier, 'C');
+  assert.equal(byId.bottom.percentile, 0);
+  assert.equal(byId.bottom.ratingTier, 'D');
+  assert.equal(byId['matched-unscored'].rank, null);
+  assert.equal(byId['matched-unscored'].percentile, null);
+  assert.equal(byId['matched-unscored'].ratingTier, null);
+  assert.equal(byId.unmatched.ratingTier, null);
+
+  assert.deepEqual(explorer.filterModels(ranked, { matched: 'scored' }).map(m => m.id).sort(), ['bottom', 'high', 'low', 'mid', 'top']);
+  assert.deepEqual(explorer.filterModels(ranked, { matched: 'unscored' }).map(m => m.id), ['matched-unscored']);
+  assert.deepEqual(explorer.filterModels(ranked, { matched: 'no' }).map(m => m.id), ['unmatched']);
+
+  const ratings = explorer.benchmarkRatings(byId.top);
+  assert.equal(ratings[0].key, 'artificial_analysis_intelligence_index');
+  assert.equal(ratings[1].key, 'artificial_analysis_coding_index');
+  assert.equal(ratings[1].score, 90);
+});
+
+test('matches newly verified Gemma 3 Instruct, Nemotron 3 Super/Ultra, and Mistral 3 release aliases strictly', () => {
+  const records = [
+    aa({ id: 'aa-g3-27', slug: 'gemma-3-27b', name: 'Gemma 3 27B Instruct', releaseDate: '2025-03-12' }),
+    aa({ id: 'aa-g3-12', slug: 'gemma-3-12b', name: 'Gemma 3 12B Instruct', releaseDate: '2025-03-12' }),
+    aa({ id: 'aa-g3-4', slug: 'gemma-3-4b', name: 'Gemma 3 4B Instruct', releaseDate: '2025-03-12' }),
+    aa({ id: 'aa-n3-sup', slug: 'nvidia-nemotron-3-super-120b-a12b', name: 'Nemotron 3 Super 120B A12B (Reasoning)', releaseDate: '2026-03-11' }),
+    aa({ id: 'aa-n3-ult', slug: 'nvidia-nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B A55B (Reasoning)', releaseDate: '2026-06-04' }),
+    aa({ id: 'aa-ms3', slug: 'mistral-small-3', name: 'Mistral Small 3', releaseDate: '2025-01-30' }),
+    aa({ id: 'aa-ms31', slug: 'mistral-small-3-1', name: 'Mistral Small 3.1', releaseDate: '2025-03-17' }),
+    aa({ id: 'aa-ms32', slug: 'mistral-small-3-2', name: 'Mistral Small 3.2', releaseDate: '2025-06-20' }),
+    aa({ id: 'aa-ml3', slug: 'mistral-large-3', name: 'Mistral Large 3', releaseDate: '2025-12-02' }),
+  ];
+  const expected = [
+    ['google/gemma-3-27b-it', 'aa-g3-27'],
+    ['google/gemma-3-12b-it', 'aa-g3-12'],
+    ['google/gemma-3-4b-it', 'aa-g3-4'],
+    ['nvidia/nemotron-3-super-120b-a12b', 'aa-n3-sup'],
+    ['nemotron-3-ultra', 'aa-n3-ult'],
+    ['mistral/mistral-small-24b-instruct-2501', 'aa-ms3'],
+    ['@cf/mistralai/mistral-small-3.1-24b-instruct', 'aa-ms31'],
+    ['mistral/mistral-small-3.2-24b-instruct', 'aa-ms32'],
+    ['mistral/mistral-large-2512', 'aa-ml3'],
+  ];
+  for (const [id, aaId] of expected) {
+    assert.equal(matchAnalysis({ id, name: id, providerID: 'p' }, records)?.record.id, aaId, id);
+  }
+  for (const negative of ['gemma-3-27b-pt', 'mistral-large-2511', 'mistral-small-3.3-24b-instruct', 'nemotron-3-super-70b']) {
+    assert.equal(matchAnalysis({ id: negative, name: negative, providerID: 'p' }, records), null, negative);
   }
 });

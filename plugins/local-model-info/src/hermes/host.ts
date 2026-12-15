@@ -9,6 +9,7 @@ type CallOptions = { signal?: AbortSignal; location?: { directory: string }; ver
 type Model = { providerID: string; modelID: string; variant?: string };
 
 export interface HermesStudioTarget {
+  readonly ownerKey: string;
   readonly route: PluginProfileRoute | null;
   readonly sessionID: string;
   readonly session: MountedSession;
@@ -23,8 +24,13 @@ export function createHermesHost(ctx: PluginContext) {
     const [current, setCurrent] = createSignal<HermesStudioTarget>();
     const targets = new Set<() => void>();
     const unsubs: Array<() => void> = [];
+    // Shared per-profile/workspace catalog model cache so clicking "Use model"
+    // never blocks on a full catalog RPC when catalog rows are already loaded.
+    const catalogListCache = new Map<string, { readonly models: Array<{ id: string; providerID: string; variants: Array<{ id: string }> }>; readonly loadedAt: number }>();
+    const CATALOG_LIST_TTL_MS = 60_000;
     let disposed = false;
     let identity = "";
+    let currentCapturedProfile = "";
     let epoch = 0;
     let retire: (() => void) | undefined;
 
@@ -37,6 +43,7 @@ export function createHermesHost(ctx: PluginContext) {
       const workspace = ownsWorkspace ? host.state.cwd.get() || "" : "";
       const storedID = host.state.focusedStoredSessionId.get();
       return { owner: { ...owner }, sessionID, workspace,
+        capturedProfile: JSON.stringify([owner.connectionId, owner.profile]),
         key: JSON.stringify([owner.connectionId, owner.profile, sessionID, storedID, workspace]) };
     }
 
@@ -48,17 +55,32 @@ export function createHermesHost(ctx: PluginContext) {
       retire = undefined;
       identity = key;
       const visit = ++epoch;
-      setCurrent(undefined);
+      // Switching chats within the same (connectionId, profile) fires focusedSessionId,
+      // activeSessionId, and focusedStoredSessionId sequentially in one tick. Keep the
+      // current owner mounted across the async profileRoutes hop so torn intermediate
+      // workspace states never flash undefined or close Model Studio; old visit handles
+      // are still retired above and missing/ambiguous routes fail closed below.
+      const sameProfile = Boolean(captured && currentCapturedProfile && captured.capturedProfile === currentCapturedProfile);
+      if (!sameProfile) {
+        currentCapturedProfile = "";
+        setCurrent(undefined);
+      }
       if (!captured) return;
       let route: PluginProfileRoute | null = null;
       try {
         const matches = (await host.profileRoutes()).filter(item =>
           item.connectionId === captured.owner.connectionId && item.profile === captured.owner.profile);
-        if (matches.length !== 1) return;
+        if (matches.length !== 1) {
+          if (visit === epoch) { currentCapturedProfile = ""; setCurrent(undefined); }
+          return;
+        }
         route = Object.freeze({ ...matches[0] });
       } catch {
         // Webapp has no Desktop registry; its exact ambient owner can use the SDK's bound REST door.
-        if (host.state.connectionId.get() !== captured.owner.connectionId || host.state.profile.get() !== captured.owner.profile) return;
+        if (host.state.connectionId.get() !== captured.owner.connectionId || host.state.profile.get() !== captured.owner.profile) {
+          if (visit === epoch) { currentCapturedProfile = ""; setCurrent(undefined); }
+          return;
+        }
       }
       if (disposed || visit !== epoch || capture()?.key !== key) return;
       const active = () => !disposed && epoch === visit && capture()?.key === key;
@@ -102,6 +124,18 @@ export function createHermesHost(ctx: PluginContext) {
       // StudioDialog and the store. Mutations and signaled calls pass through.
       const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve"]);
       const inFlight = new Map<string, Promise<any>>();
+      const ownerKey = JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile, captured.workspace]);
+      const cacheCatalogModels = (result: any) => {
+        if (!Array.isArray(result?.models)) return;
+        catalogListCache.set(ownerKey, {
+          models: result.models.map((item: any) => ({
+            id: item.id,
+            providerID: item.providerID,
+            variants: (item.variants ?? []).map((id: string) => ({ id })),
+          })),
+          loadedAt: Date.now(),
+        });
+      };
       const invoke = async (method: StudioMethod, input: unknown = {}, options?: CallOptions): Promise<any> => {
         const requestID = crypto.randomUUID();
         const timeoutMs = method === "generateText" ? 240_000 : 120_000;
@@ -120,7 +154,12 @@ export function createHermesHost(ctx: PluginContext) {
             : (assertAmbient(), ctx.rest<any>("/rpc", { method: "POST", body, timeoutMs }));
           const result = await Promise.race([operation, aborted]);
           assertActive();
+          if (method === "catalog") cacheCatalogModels(result);
+          if (["providerSave", "providerRemove", "providerRefresh", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "settingsUpdate"].includes(method)) {
+            catalogListCache.delete(ownerKey);
+          }
           const event = ({ providerSave: "providersUpdated", providerRemove: "providersUpdated", providerRefresh: "providersUpdated",
+            providerKeyAdd: "providersUpdated", providerKeySelect: "providersUpdated", providerKeyRemove: "providersUpdated",
             modelEndpointSet: "modelEndpointUpdated", settingsUpdate: "settingsUpdated", verificationImport: "verificationUpdated",
             verificationClear: "verificationUpdated", verificationSave: "verificationUpdated" } as Record<string, string>)[method];
           if (event && result?.ok !== false) emit(event, input);
@@ -155,23 +194,29 @@ export function createHermesHost(ctx: PluginContext) {
       const [model, setModel] = createSignal<Model>();
       let pickEpoch = 0;
       let refreshEpoch = 0;
+      let refreshInFlight: Promise<void> | undefined;
       let queued = false;
       let confirmationHandled = false;
       async function refreshModel() {
+        if (refreshInFlight) return refreshInFlight;
         const read = ++refreshEpoch;
-        try {
-          const [result, effort] = await Promise.all([
-            native<{ model?: string; provider?: string }>("model.options", { session_id: captured.sessionID, explicit_only: true }),
-            native<{ value?: string }>("config.get", { key: "reasoning", session_id: captured.sessionID }),
-          ]);
-          const selected = model();
-          const confirmsQueued = selected && selected.modelID === result.model && selected.providerID === result.provider &&
-            (!selected.variant || selected.variant === effort.value);
-          if (active() && read === refreshEpoch && (!queued || confirmsQueued) && result.model && result.provider) {
-            queued = false;
-            setModel({ providerID: result.provider, modelID: result.model, ...(effort.value ? { variant: effort.value } : {}) });
-          }
-        } catch { /* The active route stays unknown until its own metadata is available. */ }
+        const run = (async () => {
+          try {
+            const [result, effort] = await Promise.all([
+              native<{ model?: string; provider?: string }>("model.options", { session_id: captured.sessionID, explicit_only: true }),
+              native<{ value?: string }>("config.get", { key: "reasoning", session_id: captured.sessionID }),
+            ]);
+            const selected = model();
+            const confirmsQueued = selected && selected.modelID === result.model && selected.providerID === result.provider &&
+              (!selected.variant || selected.variant === effort.value);
+            if (active() && read === refreshEpoch && (!queued || confirmsQueued) && result.model && result.provider) {
+              queued = false;
+              setModel({ providerID: result.provider, modelID: result.model, ...(effort.value ? { variant: effort.value } : {}) });
+            }
+          } catch { /* The active route stays unknown until its own metadata is available. */ }
+        })();
+        refreshInFlight = run.finally(() => { if (refreshInFlight === run) refreshInFlight = undefined; });
+        return refreshInFlight;
       }
       async function setVariant(variant?: string) {
         assertActive();
@@ -198,13 +243,31 @@ export function createHermesHost(ctx: PluginContext) {
         ++refreshEpoch;
         const before = model();
         const stale = () => !active() || token !== pickEpoch || JSON.stringify(model()) !== JSON.stringify(before);
-        const request = (confirmed = false) => {
+        const request = async (confirmed = false): Promise<GuardedModelSwitchResult> => {
           assertActive();
           if (token !== pickEpoch) throw new Error("A newer model selection replaced this request.");
-          return native<GuardedModelSwitchResult>("config.set", { session_id: captured.sessionID, key: "model",
-            value: `${selection.modelID} --provider ${selection.providerID} --session${selection.variant ? ` --reasoning ${selection.variant}` : ""}`,
-            ...(confirmed ? { confirm_expensive_model: true } : {}),
-          });
+          const value = `${selection.modelID} --provider ${selection.providerID} --session${selection.variant ? ` --reasoning ${selection.variant}` : ""}`;
+          try {
+            return await native<GuardedModelSwitchResult>("config.set", { session_id: captured.sessionID, key: "model",
+              value,
+              ...(confirmed ? { confirm_expensive_model: true } : {}),
+            });
+          } catch (error: any) {
+            const msg = String(error?.message ?? error ?? "");
+            if (/use_session_mutation_model/i.test(msg)) {
+              assertActive();
+              if (token !== pickEpoch) throw new Error("A newer model selection replaced this request.");
+              return native<GuardedModelSwitchResult>("session.mutate", {
+                session_id: captured.sessionID,
+                operation: "model",
+                model: selection.modelID,
+                provider: selection.providerID,
+                ...(selection.variant ? { reasoning: selection.variant } : {}),
+                ...(confirmed ? { confirm_expensive_model: true } : {}),
+              });
+            }
+            throw error;
+          }
         };
         const finish = (result?: GuardedModelSwitchResult) => {
           if (!active() || token !== pickEpoch) return;
@@ -245,14 +308,20 @@ export function createHermesHost(ctx: PluginContext) {
         } };
         return { provenance: started.provenance, session: { directory: captured.workspace, server: { client: { rpc: () => scopedRpc } } } };
       }, get studioSignal() { return verificationController.signal; }, model: { list: async (_input: unknown, options?: { signal?: AbortSignal }) => {
+        assertActive();
+        const cached = catalogListCache.get(ownerKey);
+        if (cached && Date.now() - cached.loadedAt < CATALOG_LIST_TTL_MS) {
+          return { data: cached.models };
+        }
         const catalog = await call("catalog", { catalogOnly: true }, options);
+        cacheCatalogModels(catalog);
         return { data: catalog.models.map((item: any) => ({ id: item.id, providerID: item.providerID, variants: (item.variants ?? []).map((id: string) => ({ id })) })) };
       } } };
       const serverID = `hermes:${JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile])}`;
       const session = { key: `${serverID}\n${captured.sessionID}`, id: captured.sessionID, visit: {}, directory: captured.workspace,
         location: { directory: captured.workspace }, server: { id: serverID, client },
       } as unknown as MountedSession;
-      const target: HermesStudioTarget = { route, sessionID: captured.sessionID, session, screen, call, confirmationHandled: () => confirmationHandled,
+      const target: HermesStudioTarget = { ownerKey, route, sessionID: captured.sessionID, session, screen, call, confirmationHandled: () => confirmationHandled,
         cancelChecks: () => {
           verificationController.abort();
           verificationController = new AbortController();
@@ -271,7 +340,11 @@ export function createHermesHost(ctx: PluginContext) {
         }
         if (event.type.startsWith("plugin.model-studio.") && connectionID === captured.owner.connectionId &&
             (event.profile === captured.owner.profile || event.profile === route?.targetProfile)) {
-          emit(event.type.slice("plugin.model-studio.".length), data);
+          const eventName = event.type.slice("plugin.model-studio.".length);
+          if (eventName === "catalogUpdated" || eventName === "providersUpdated" || eventName === "settingsUpdated") {
+            catalogListCache.delete(ownerKey);
+          }
+          emit(eventName, data);
         }
       });
       const dispose = () => {
@@ -283,6 +356,7 @@ export function createHermesHost(ctx: PluginContext) {
       };
       retire = dispose;
       targets.add(dispose);
+      currentCapturedProfile = captured.capturedProfile;
       setCurrent(target);
       void refreshModel();
     }

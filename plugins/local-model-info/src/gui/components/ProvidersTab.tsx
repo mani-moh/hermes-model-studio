@@ -26,8 +26,20 @@ export function ProvidersTab(props: {
   const [reloadingId, setReloadingId] = createSignal<string | null>(null);
   const [removingId, setRemovingId] = createSignal<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = createSignal<string | null>(null);
+  const [switchingKeyProvider, setSwitchingKeyProvider] = createSignal<string | null>(null);
+  const [newKeyLabel, setNewKeyLabel] = createSignal("");
+  const [newKeyValue, setNewKeyValue] = createSignal("");
+  const [showNewKey, setShowNewKey] = createSignal(false);
+  const [newKeyActivate, setNewKeyActivate] = createSignal(true);
+  const [keyBusy, setKeyBusy] = createSignal(false);
+  const [keyNotice, setKeyNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
 
   const providers = () => props.store.providersData()?.providers ?? [];
+  const editingProvider = createMemo(() => {
+    if (drawerMode() !== "edit") return null;
+    const id = formId();
+    return providers().find((p) => p.id === id) ?? null;
+  });
   const defaultModel = () => props.store.providersData()?.defaultModel;
 
   const stats = createMemo(() => {
@@ -77,7 +89,95 @@ export function ProvidersTab(props: {
     setFormDiscover(p.discoveryMode === "auto" || p.discoveryMode === "opt-in");
     setTestResult(null);
     setSaveError(null);
+    setNewKeyLabel("");
+    setNewKeyValue("");
+    setShowNewKey(false);
+    setNewKeyActivate(true);
+    setKeyNotice(null);
     setDrawerMode("edit");
+  }
+
+  async function handleSelectKey(providerID: string, keyId: string) {
+    setSwitchingKeyProvider(providerID);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.selectProviderKey({ providerID, keyId });
+      if (!res?.ok) {
+        const msg = res?.message || "Could not switch API key.";
+        setKeyNotice({ ok: false, text: msg });
+        props.ctx.toast.show({ variant: "error", title: "API key switch failed", description: msg });
+        return;
+      }
+      setKeyNotice({ ok: true, text: res.message || "Active API key updated." });
+      props.ctx.toast.show({ variant: "success", title: "Active API key switched", description: res.message });
+    } catch (err: any) {
+      const msg = err?.message || "Could not switch API key.";
+      setKeyNotice({ ok: false, text: msg });
+      props.ctx.toast.show({ variant: "error", title: "API key switch failed", description: msg });
+    } finally {
+      setSwitchingKeyProvider(null);
+    }
+  }
+
+  async function handleAddKey() {
+    const providerID = formId().trim();
+    const label = newKeyLabel().trim();
+    const apiKey = newKeyValue().trim();
+    if (!providerID || !label || !apiKey) return;
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.addProviderKey({
+        providerID,
+        label,
+        apiKey,
+        activate: newKeyActivate(),
+      });
+      if (!res?.ok) {
+        setKeyNotice({ ok: false, text: res?.message || "Could not save API key." });
+        return;
+      }
+      setNewKeyLabel("");
+      setNewKeyValue("");
+      setShowNewKey(false);
+      setKeyNotice({ ok: true, text: res.message || "API key added." });
+      props.ctx.toast.show({ variant: "success", title: "API key saved", description: res.message });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Could not save API key." });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleTestKey(providerID: string, baseURL: string, keyId: string, label: string) {
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.testProvider({ providerID, baseURL, keyId });
+      setKeyNotice({ ok: Boolean(res?.ok), text: `[${label}] ${res?.message || (res?.ok ? "OK" : "Failed")}` });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: `[${label}] ${err?.message || "Test failed."}` });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleRemoveKey(providerID: string, keyId: string) {
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.removeProviderKey({ providerID, keyId });
+      if (!res?.ok) {
+        setKeyNotice({ ok: false, text: res?.message || "Could not remove API key." });
+        return;
+      }
+      setKeyNotice({ ok: true, text: res.message || "API key removed." });
+      props.ctx.toast.show({ variant: "success", title: "API key removed", description: res.message });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Could not remove API key." });
+    } finally {
+      setKeyBusy(false);
+    }
   }
 
   async function handleTest() {
@@ -292,10 +392,35 @@ export function ProvidersTab(props: {
                               <Show when={p.authSource !== "none"}>
                                 <span class="ms-badge">{p.authSource}</span>
                               </Show>
+                              <Show when={(p.apiKeys?.length ?? 0) > 1}>
+                                <span class="ms-badge ms-badge-info" title={`${p.apiKeys!.length} saved API keys`}>
+                                  {p.apiKeys!.length} keys
+                                </span>
+                              </Show>
                             </div>
                             <span style={{ "font-size": "11px", color: "var(--ms-faint)", "font-family": "var(--ms-font-mono)" }}>
                               {p.id}
                             </span>
+                            <Show when={(p.apiKeys?.length ?? 0) > 1}>
+                              <div style={{ display: "flex", "align-items": "center", gap: "6px", "margin-top": "4px" }}>
+                                <select
+                                  class="ms-select"
+                                  style={{ "font-size": "11px", padding: "2px 6px", "max-width": "220px" }}
+                                  aria-label={`Active API key for ${p.name}`}
+                                  disabled={switchingKeyProvider() === p.id}
+                                  value={p.activeApiKeyId ?? p.apiKeys!.find((k) => k.active)?.id ?? ""}
+                                  onChange={(e) => void handleSelectKey(p.id, e.currentTarget.value)}
+                                >
+                                  <For each={p.apiKeys}>
+                                    {(k) => (
+                                      <option value={k.id}>
+                                        {k.label} ({k.maskedKey})
+                                      </option>
+                                    )}
+                                  </For>
+                                </select>
+                              </div>
+                            </Show>
                           </div>
                         </td>
                         <td class="ms-col-hide-sm" style={{ "font-family": "var(--ms-font-mono)", "font-size": "11.5px", color: "var(--ms-muted)" }} title={p.baseURL}>
@@ -520,6 +645,138 @@ export function ProvidersTab(props: {
 
             <Show when={saveError()}>
               <div class="ms-alert ms-alert-danger">{saveError()}</div>
+            </Show>
+
+            <Show when={drawerMode() === "edit" && formId().trim()}>
+              <div class="ms-card" style={{ "margin-top": "12px" }}>
+                <div class="ms-card-title">
+                  <span>API Keys ({editingProvider()?.apiKeys?.length ?? 0})</span>
+                  <span style={{ "font-size": "11px", "font-weight": 400, color: "var(--ms-muted)" }}>
+                    Select active key per provider
+                  </span>
+                </div>
+                <Show
+                  when={(editingProvider()?.apiKeys?.length ?? 0) > 0}
+                  fallback={
+                    <div style={{ "font-size": "11.5px", color: "var(--ms-muted)" }}>
+                      No named keys saved yet. Add keys below to switch between multiple API keys for this provider.
+                    </div>
+                  }
+                >
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
+                    <For each={editingProvider()?.apiKeys ?? []}>
+                      {(k) => (
+                        <div
+                          style={{
+                            display: "flex",
+                            "align-items": "center",
+                            "justify-content": "space-between",
+                            gap: "6px",
+                            padding: "6px 8px",
+                            border: "1px solid var(--ms-border)",
+                            "border-radius": "6px",
+                          }}
+                        >
+                          <div style={{ "min-width": 0, flex: "1" }}>
+                            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                              <strong style={{ "font-size": "12px" }}>{k.label}</strong>
+                              <Show when={k.active}>
+                                <span class="ms-badge ms-badge-success">active</span>
+                              </Show>
+                            </div>
+                            <div style={{ "font-size": "11px", "font-family": "var(--ms-font-mono)", color: "var(--ms-muted)" }}>
+                              {k.maskedKey}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
+                            <Show when={!k.active}>
+                              <button
+                                type="button"
+                                class="ms-btn ms-btn-sm ms-btn-primary"
+                                disabled={keyBusy() || switchingKeyProvider() === formId()}
+                                onClick={() => void handleSelectKey(formId(), k.id)}
+                              >
+                                Use
+                              </button>
+                            </Show>
+                            <Show when={formUrl().trim()}>
+                              <button
+                                type="button"
+                                class="ms-btn ms-btn-sm ms-btn-ghost"
+                                disabled={keyBusy()}
+                                onClick={() => void handleTestKey(formId(), formUrl().trim(), k.id, k.label)}
+                              >
+                                Test
+                              </button>
+                            </Show>
+                            <button
+                              type="button"
+                              class="ms-btn ms-btn-sm ms-btn-ghost ms-btn-ghost-danger"
+                              disabled={keyBusy()}
+                              onClick={() => void handleRemoveKey(formId(), k.id)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px", "padding-top": "8px", "border-top": "1px solid var(--ms-border)" }}>
+                  <div style={{ "font-size": "11.5px", "font-weight": 600 }}>Add another API key</div>
+                  <input
+                    type="text"
+                    class="ms-input"
+                    aria-label="New API key label"
+                    placeholder="Label (e.g. Primary, Backup, Team)"
+                    value={newKeyLabel()}
+                    onInput={(e) => setNewKeyLabel(e.currentTarget.value)}
+                  />
+                  <div style={{ display: "flex", gap: "6px" }}>
+                    <input
+                      type={showNewKey() ? "text" : "password"}
+                      class="ms-input"
+                      style={{ flex: "1" }}
+                      autocomplete="off"
+                      aria-label="New API key value"
+                      placeholder="sk-..."
+                      value={newKeyValue()}
+                      onInput={(e) => setNewKeyValue(e.currentTarget.value)}
+                    />
+                    <button type="button" class="ms-btn ms-btn-sm" onClick={() => setShowNewKey((v) => !v)}>
+                      {showNewKey() ? "Hide" : "Show"}
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+                    <label style={{ display: "flex", "align-items": "center", gap: "6px", "font-size": "11.5px", color: "var(--ms-muted)" }}>
+                      <input
+                        type="checkbox"
+                        checked={newKeyActivate()}
+                        onChange={(e) => setNewKeyActivate(e.currentTarget.checked)}
+                      />
+                      <span>Set active immediately</span>
+                    </label>
+                    <button
+                      type="button"
+                      class="ms-btn ms-btn-sm ms-btn-primary"
+                      disabled={keyBusy() || !newKeyLabel().trim() || !newKeyValue().trim()}
+                      onClick={() => void handleAddKey()}
+                    >
+                      {keyBusy() ? "Saving…" : "+ Add key"}
+                    </button>
+                  </div>
+                </div>
+
+                <Show when={keyNotice()}>
+                  {(notice) => (
+                    <div class={`ms-alert ${notice().ok ? "ms-alert-success" : "ms-alert-danger"}`} style={{ "margin-top": "6px" }}>
+                      {notice().text}
+                    </div>
+                  )}
+                </Show>
+              </div>
             </Show>
           </form>
         </aside>

@@ -363,8 +363,17 @@ const plugin = {
       providersList() {
         return service.listManagedProviders();
       },
-      providerTest(input: { providerID?: string; baseURL: string; apiKey?: string }, context?: { signal?: AbortSignal }) {
+      providerTest(input: { providerID?: string; baseURL: string; apiKey?: string; keyId?: string }, context?: { signal?: AbortSignal }) {
         return service.testProvider(input, context?.signal);
+      },
+      providerKeyAdd(input: { providerID: string; label: string; apiKey: string; activate?: boolean }) {
+        return service.addProviderKey(input);
+      },
+      providerKeySelect(input: { providerID: string; keyId: string }) {
+        return service.selectProviderKey(input);
+      },
+      providerKeyRemove(input: { providerID: string; keyId: string }) {
+        return service.removeProviderKey(input);
       },
       providerSave(input: unknown, context?: { signal?: AbortSignal }) {
         const parsed = parseAddProviderInput(input, true);

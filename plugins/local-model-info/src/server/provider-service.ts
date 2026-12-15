@@ -9,6 +9,7 @@ import type {
   ConfigScope,
   DiscoveryMode,
   ManagedProviderInfo,
+  ProviderKeyResult,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
@@ -1029,7 +1030,7 @@ export function createProviderService(
   }
 
   async function testProvider(
-    input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string },
+    input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string },
     callerSignal?: AbortSignal,
   ): Promise<ProviderTestResult> {
     const signal = link(callerSignal);
@@ -1041,12 +1042,18 @@ export function createProviderService(
       const fact = facts.get(input.providerID);
       const approved = originOf(fact?.baseURL);
       if (approved === checked.url.origin) {
-        const cred = await executionCredential({
-          id: input.providerID,
-          integrationID: fact?.integrationID ?? input.providerID,
-          settingsKey: fact?.settingsKey,
-        }).catch(() => ({ identity: "none", key: undefined }));
-        apiKey = cred.key;
+        if (input.keyId) {
+          const resolved = await store.resolveProviderKey(input.providerID, input.keyId);
+          if (!resolved) return { ok: false, message: "Selected API key was not found." };
+          apiKey = resolved;
+        } else {
+          const cred = await executionCredential({
+            id: input.providerID,
+            integrationID: fact?.integrationID ?? input.providerID,
+            settingsKey: fact?.settingsKey,
+          }).catch(() => ({ identity: "none", key: undefined }));
+          apiKey = cred.key;
+        }
       }
     }
     const secrets = [apiKey, ...urlSecrets(baseURL)].filter((v): v is string => Boolean(v));
@@ -1419,12 +1426,95 @@ export function createProviderService(
     );
   }
 
+  async function addProviderKey(input: {
+    readonly providerID: string;
+    readonly label: string;
+    readonly apiKey: string;
+    readonly activate?: boolean;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.addProviderKey(input.providerID, input, existingCred.key);
+      if (input.activate !== false && res.activeKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Added API key '${input.label.trim()}' for '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error, [input.apiKey]) };
+    }
+  }
+
+  async function selectProviderKey(input: { readonly providerID: string; readonly keyId: string }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.selectProviderKey(input.providerID, input.keyId, existingCred.key);
+      await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue });
+      metadataCache.delete(input.providerID);
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Switched active API key for '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function removeProviderKey(input: { readonly providerID: string; readonly keyId: string }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const res = await store.removeProviderKey(input.providerID, input.keyId);
+      if (res.removedWasActive && res.nextActiveKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.nextActiveKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Removed API key from '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
   async function listManagedProviders(): Promise<ProvidersListResponse> {
-    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings] = await Promise.all([
+    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings, savedKeys] = await Promise.all([
       host.provider?.list() ?? Promise.resolve({ data: [] }),
       host.model?.list() ?? Promise.resolve({ data: [] }),
       readAllConfiguredProviders(),
       store.getSettings(),
+      store.listProviderKeys(),
     ]);
     syncSettingsCache(currentSettings);
 
@@ -1512,6 +1602,9 @@ export function createProviderService(
           ...(inv?.refreshedAt ? { refreshedAt: inv.refreshedAt } : {}),
           ...(pending.has(id) ? { pending: true } : {}),
           ...(defaultProviderId === id ? { isDefaultModelProvider: true } : {}),
+          ...(savedKeys[id]?.apiKeys.length
+            ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId }
+            : {}),
         };
       }),
     );
@@ -1756,6 +1849,9 @@ export function createProviderService(
     addProvider,
     removeProvider,
     testProvider,
+    addProviderKey,
+    selectProviderKey,
+    removeProviderKey,
     listManagedProviders,
     getCatalog,
     syncSettingsCache,
