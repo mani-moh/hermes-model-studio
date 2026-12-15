@@ -1,7 +1,46 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import type { Context } from "@opencode/plugin/gui";
-import type { ConfigScope, ManagedProviderInfo, ProviderTestResult } from "../../shared/types.js";
+import type { ConfigScope, ManagedProviderInfo, ProviderApiKeyHealth, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
+
+function keyHealthBadge(health: ProviderApiKeyHealth | undefined): { readonly label: string; readonly cls: string } | null {
+  if (!health) return null;
+  const now = Date.now();
+  if (health.cooldownUntil && health.cooldownUntil > now) {
+    const secs = Math.max(1, Math.ceil((health.cooldownUntil - now) / 1000));
+    return { label: `Cooldown ${secs}s`, cls: "ms-badge-warning" };
+  }
+  switch (health.status) {
+    case "ok":
+      return { label: health.latencyMs != null ? `OK ${health.latencyMs}ms` : "OK", cls: "ms-badge-success" };
+    case "rate_limited":
+      return { label: "429 Rate limited", cls: "ms-badge-warning" };
+    case "billing_required":
+      return { label: "402 Quota", cls: "ms-badge-danger" };
+    case "auth_failed":
+      return { label: "401 Auth", cls: "ms-badge-danger" };
+    case "error":
+      return { label: "Error", cls: "ms-badge-danger" };
+    default:
+      return null;
+  }
+}
+
+function parseBulkKeyLines(raw: string): Array<{ readonly label: string; readonly apiKey: string }> {
+  const entries: Array<{ label: string; apiKey: string }> = [];
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx > 0 && eqIdx < trimmed.length - 1) {
+      entries.push({ label: trimmed.slice(0, eqIdx).trim(), apiKey: trimmed.slice(eqIdx + 1).trim() });
+    } else {
+      entries.push({ label: `Key ${entries.length + 1}`, apiKey: trimmed });
+    }
+  }
+  return entries;
+}
 
 export function ProvidersTab(props: {
   readonly ctx: Context;
@@ -33,6 +72,12 @@ export function ProvidersTab(props: {
   const [newKeyActivate, setNewKeyActivate] = createSignal(true);
   const [keyBusy, setKeyBusy] = createSignal(false);
   const [keyNotice, setKeyNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
+  const [showBulkImport, setShowBulkImport] = createSignal(false);
+  const [bulkText, setBulkText] = createSignal("");
+
+  onMount(() => {
+    void props.store.loadBridgeHealth();
+  });
 
   const providers = () => props.store.providersData()?.providers ?? [];
   const editingProvider = createMemo(() => {
@@ -175,6 +220,69 @@ export function ProvidersTab(props: {
       props.ctx.toast.show({ variant: "success", title: "API key removed", description: res.message });
     } catch (err: any) {
       setKeyNotice({ ok: false, text: err?.message || "Could not remove API key." });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleTestAllKeys(providerID: string) {
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.testAllProviderKeys({ providerID });
+      setKeyNotice({ ok: Boolean(res?.ok), text: res?.message || (res?.ok ? "All keys tested." : "Key test failed.") });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Could not test keys." });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleRotateKey(providerID: string) {
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.rotateProviderKey({ providerID, reason: "manual" });
+      setKeyNotice({ ok: Boolean(res?.ok), text: res?.message || (res?.ok ? "Rotated active key." : "Rotation failed.") });
+      if (res?.ok) props.ctx.toast.show({ variant: "success", title: "API key rotated", description: res.message });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Could not rotate key." });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleKeyPolicyChange(providerID: string, rotation: ProviderKeyRotationMode) {
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.setProviderKeyPolicy({ providerID, rotation });
+      setKeyNotice({ ok: Boolean(res?.ok), text: res?.message || "Policy updated." });
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Could not update rotation policy." });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function handleBulkImport(providerID: string) {
+    const entries = parseBulkKeyLines(bulkText());
+    if (!entries.length) {
+      setKeyNotice({ ok: false, text: "Paste one or more lines: Label=sk-... or Label=$ENV_VAR" });
+      return;
+    }
+    setKeyBusy(true);
+    setKeyNotice(null);
+    try {
+      const res = await props.store.importProviderKeys({ providerID, entries, activateFirst: false });
+      setKeyNotice({ ok: Boolean(res?.ok), text: res?.message || "Import finished." });
+      if (res?.ok) {
+        setBulkText("");
+        setShowBulkImport(false);
+        props.ctx.toast.show({ variant: "success", title: "API keys imported", description: res.message });
+      }
+    } catch (err: any) {
+      setKeyNotice({ ok: false, text: err?.message || "Bulk import failed." });
     } finally {
       setKeyBusy(false);
     }
@@ -349,6 +457,37 @@ export function ProvidersTab(props: {
               Default model: <strong style={{ "font-family": "var(--ms-font-mono)" }}>{defaultModel()}</strong>
             </span>
             <span>Global config: {props.store.providersData()?.globalConfigPath || "~/.config/opencode/opencode.jsonc"}</span>
+          </div>
+        </Show>
+
+        <Show when={(props.store.bridgeHealth()?.bridges.length ?? 0) > 0}>
+          <div class="ms-status-strip" style={{ "flex-wrap": "wrap", gap: "8px", "align-items": "center" }}>
+            <strong style={{ "font-size": "11.5px" }}>Local bridges:</strong>
+            <For each={props.store.bridgeHealth()?.bridges ?? []}>
+              {(b) => (
+                <span
+                  class={`ms-badge ${
+                    b.status === "online"
+                      ? "ms-badge-success"
+                      : b.status === "quota_exhausted" || b.status === "auth_required"
+                        ? "ms-badge-warning"
+                        : "ms-badge-danger"
+                  }`}
+                  title={`${b.baseURL}${b.message ? ` — ${b.message}` : ""}`}
+                >
+                  {b.name}: {b.status === "online" ? `OK${b.latencyMs != null ? ` ${b.latencyMs}ms` : ""}${b.modelCount != null ? ` (${b.modelCount})` : ""}` : b.message || b.status}
+                </span>
+              )}
+            </For>
+            <button
+              type="button"
+              class="ms-btn ms-btn-ghost ms-btn-sm"
+              style={{ "margin-left": "auto" }}
+              disabled={props.store.bridgeHealthLoading()}
+              onClick={() => void props.store.loadBridgeHealth()}
+            >
+              {props.store.bridgeHealthLoading() ? "Checking…" : "Check bridges"}
+            </button>
           </div>
         </Show>
 
@@ -649,83 +788,163 @@ export function ProvidersTab(props: {
 
             <Show when={drawerMode() === "edit" && formId().trim()}>
               <div class="ms-card" style={{ "margin-top": "12px" }}>
-                <div class="ms-card-title">
+                <div class="ms-card-title" style={{ "flex-wrap": "wrap", gap: "6px" }}>
                   <span>API Keys ({editingProvider()?.apiKeys?.length ?? 0})</span>
-                  <span style={{ "font-size": "11px", "font-weight": 400, color: "var(--ms-muted)" }}>
-                    Select active key per provider
-                  </span>
+                  <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+                    <Show when={(editingProvider()?.apiKeys?.length ?? 0) >= 1}>
+                      <button
+                        type="button"
+                        class="ms-btn ms-btn-sm ms-btn-ghost"
+                        disabled={keyBusy()}
+                        onClick={() => void handleTestAllKeys(formId())}
+                      >
+                        Test all
+                      </button>
+                    </Show>
+                    <Show when={(editingProvider()?.apiKeys?.length ?? 0) >= 2}>
+                      <button
+                        type="button"
+                        class="ms-btn ms-btn-sm ms-btn-ghost"
+                        disabled={keyBusy()}
+                        onClick={() => void handleRotateKey(formId())}
+                      >
+                        Rotate now
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="ms-btn ms-btn-sm ms-btn-ghost"
+                      onClick={() => setShowBulkImport((v) => !v)}
+                    >
+                      {showBulkImport() ? "Hide import" : "Bulk import"}
+                    </button>
+                  </div>
                 </div>
+                <Show when={(editingProvider()?.apiKeys?.length ?? 0) >= 2}>
+                  <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "margin-bottom": "8px", "font-size": "11.5px" }}>
+                    <span style={{ color: "var(--ms-muted)" }}>Key rotation policy</span>
+                    <select
+                      class="ms-select"
+                      style={{ "font-size": "11.5px", padding: "3px 6px", width: "auto" }}
+                      aria-label="Key rotation policy"
+                      disabled={keyBusy()}
+                      value={editingProvider()?.keyRotation ?? "manual"}
+                      onChange={(e) => void handleKeyPolicyChange(formId(), e.currentTarget.value as ProviderKeyRotationMode)}
+                    >
+                      <option value="manual">Manual</option>
+                      <option value="failover">Auto-failover (401/402/429)</option>
+                      <option value="round-robin">Round-robin + failover</option>
+                    </select>
+                  </div>
+                </Show>
                 <Show
                   when={(editingProvider()?.apiKeys?.length ?? 0) > 0}
                   fallback={
                     <div style={{ "font-size": "11.5px", color: "var(--ms-muted)" }}>
-                      No named keys saved yet. Add keys below to switch between multiple API keys for this provider.
+                      No named keys saved yet. Add literal keys or $ENV_VAR references below to switch or rotate between credentials.
                     </div>
                   }
                 >
                   <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
                     <For each={editingProvider()?.apiKeys ?? []}>
-                      {(k) => (
-                        <div
-                          style={{
-                            display: "flex",
-                            "align-items": "center",
-                            "justify-content": "space-between",
-                            gap: "6px",
-                            padding: "6px 8px",
-                            border: "1px solid var(--ms-border)",
-                            "border-radius": "6px",
-                          }}
-                        >
-                          <div style={{ "min-width": 0, flex: "1" }}>
-                            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                              <strong style={{ "font-size": "12px" }}>{k.label}</strong>
-                              <Show when={k.active}>
-                                <span class="ms-badge ms-badge-success">active</span>
+                      {(k) => {
+                        const hb = keyHealthBadge(k.health);
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              "align-items": "center",
+                              "justify-content": "space-between",
+                              gap: "6px",
+                              padding: "6px 8px",
+                              border: "1px solid var(--ms-border)",
+                              "border-radius": "6px",
+                            }}
+                          >
+                            <div style={{ "min-width": 0, flex: "1" }}>
+                              <div style={{ display: "flex", "align-items": "center", gap: "5px", "flex-wrap": "wrap" }}>
+                                <strong style={{ "font-size": "12px" }}>{k.label}</strong>
+                                <Show when={k.active}>
+                                  <span class="ms-badge ms-badge-success">active</span>
+                                </Show>
+                                <Show when={k.source === "env"}>
+                                  <span class="ms-badge ms-badge-info" title="Environment variable reference">$ENV</span>
+                                </Show>
+                                <Show when={hb}>
+                                  {(badge) => (
+                                    <span class={`ms-badge ${badge().cls}`} title={k.health?.message ?? badge().label}>
+                                      {badge().label}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
+                              <div style={{ "font-size": "11px", "font-family": "var(--ms-font-mono)", color: "var(--ms-muted)" }}>
+                                {k.maskedKey}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
+                              <Show when={!k.active}>
+                                <button
+                                  type="button"
+                                  class="ms-btn ms-btn-sm ms-btn-primary"
+                                  disabled={keyBusy() || switchingKeyProvider() === formId()}
+                                  onClick={() => void handleSelectKey(formId(), k.id)}
+                                >
+                                  Use
+                                </button>
                               </Show>
-                            </div>
-                            <div style={{ "font-size": "11px", "font-family": "var(--ms-font-mono)", color: "var(--ms-muted)" }}>
-                              {k.maskedKey}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
-                            <Show when={!k.active}>
+                              <Show when={formUrl().trim()}>
+                                <button
+                                  type="button"
+                                  class="ms-btn ms-btn-sm ms-btn-ghost"
+                                  disabled={keyBusy()}
+                                  onClick={() => void handleTestKey(formId(), formUrl().trim(), k.id, k.label)}
+                                >
+                                  Test
+                                </button>
+                              </Show>
                               <button
                                 type="button"
-                                class="ms-btn ms-btn-sm ms-btn-primary"
-                                disabled={keyBusy() || switchingKeyProvider() === formId()}
-                                onClick={() => void handleSelectKey(formId(), k.id)}
-                              >
-                                Use
-                              </button>
-                            </Show>
-                            <Show when={formUrl().trim()}>
-                              <button
-                                type="button"
-                                class="ms-btn ms-btn-sm ms-btn-ghost"
+                                class="ms-btn ms-btn-sm ms-btn-ghost ms-btn-ghost-danger"
                                 disabled={keyBusy()}
-                                onClick={() => void handleTestKey(formId(), formUrl().trim(), k.id, k.label)}
+                                onClick={() => void handleRemoveKey(formId(), k.id)}
                               >
-                                Test
+                                Remove
                               </button>
-                            </Show>
-                            <button
-                              type="button"
-                              class="ms-btn ms-btn-sm ms-btn-ghost ms-btn-ghost-danger"
-                              disabled={keyBusy()}
-                              onClick={() => void handleRemoveKey(formId(), k.id)}
-                            >
-                              Remove
-                            </button>
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      }}
                     </For>
                   </div>
                 </Show>
 
+                <Show when={showBulkImport()}>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px", "padding-top": "8px", "border-top": "1px solid var(--ms-border)" }}>
+                    <div style={{ "font-size": "11.5px", "font-weight": 600 }}>Bulk import keys (one per line)</div>
+                    <textarea
+                      class="ms-input"
+                      rows={4}
+                      style={{ "font-family": "var(--ms-font-mono)", "font-size": "11px", resize: "vertical" }}
+                      placeholder={"Primary=sk-...\nBackup=$MY_PROVIDER_KEY_2"}
+                      value={bulkText()}
+                      onInput={(e) => setBulkText(e.currentTarget.value)}
+                    />
+                    <div style={{ display: "flex", "justify-content": "flex-end", gap: "6px" }}>
+                      <button
+                        type="button"
+                        class="ms-btn ms-btn-sm ms-btn-primary"
+                        disabled={keyBusy() || !bulkText().trim()}
+                        onClick={() => void handleBulkImport(formId())}
+                      >
+                        {keyBusy() ? "Importing…" : "Import keys"}
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+
                 <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px", "padding-top": "8px", "border-top": "1px solid var(--ms-border)" }}>
-                  <div style={{ "font-size": "11.5px", "font-weight": 600 }}>Add another API key</div>
+                  <div style={{ "font-size": "11.5px", "font-weight": 600 }}>Add another API key or $ENV_VAR</div>
                   <input
                     type="text"
                     class="ms-input"
@@ -741,7 +960,7 @@ export function ProvidersTab(props: {
                       style={{ flex: "1" }}
                       autocomplete="off"
                       aria-label="New API key value"
-                      placeholder="sk-..."
+                      placeholder="sk-... or $ENV_VAR_NAME"
                       value={newKeyValue()}
                       onInput={(e) => setNewKeyValue(e.currentTarget.value)}
                     />

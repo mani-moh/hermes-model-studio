@@ -122,10 +122,25 @@ export function VerificationBadge(props: {
   readonly record?: VerificationRecord;
   readonly progress?: CheckProgress;
   readonly compact?: boolean;
+  readonly currentRouteFingerprint?: string | null;
 }) {
+  const isRouteStale = () => {
+    const recFp = props.record?.provenance?.routeFingerprint;
+    const curFp = props.currentRouteFingerprint;
+    return Boolean(recFp && curFp && recFp !== curFp);
+  };
   return (
     <Show when={props.progress || props.record}>
       {(() => {
+        const staleTag = isRouteStale() ? (
+          <span
+            class="ms-badge ms-badge-warn"
+            style={{ "margin-left": "4px" }}
+            title="Provider URL, active API key, or protocol changed since this model was verified — re-verify."
+          >
+            {props.compact ? "⟳ Stale" : "⟳ Stale route — re-verify"}
+          </span>
+        ) : null;
         const prog = props.progress;
         if (prog) {
           const prefix =
@@ -164,12 +179,15 @@ export function VerificationBadge(props: {
           }
           const cls = rec.mismatch === "low_confidence" ? "ms-badge ms-badge-warn" : "ms-badge ms-badge-success";
           return (
-            <span
-              class={cls}
-              title={`Dubias match: ${rec.label} (${pct}%) · checked ${when} · closed-set estimate, not proof of identity`}
-            >
-              {props.compact ? `✓ ${rec.label} ${pct}%` : `✓ ${rec.label} · ${pct}%`}
-            </span>
+            <>
+              <span
+                class={cls}
+                title={`Dubias match: ${rec.label} (${pct}%) · checked ${when} · closed-set estimate, not proof of identity`}
+              >
+                {props.compact ? `✓ ${rec.label} ${pct}%` : `✓ ${rec.label} · ${pct}%`}
+              </span>
+              {staleTag}
+            </>
           );
         }
         if (rec.decision === "partial" && rec.label) {

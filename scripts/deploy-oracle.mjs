@@ -193,7 +193,7 @@ echo "ROLLED_BACK_TO=$TARGET"
   if (!opts.noBuild) {
     console.log("Building Hermes Model Studio bundle...");
     if (!opts.dryRun) {
-      execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
+      execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts", "build-hermes.mjs")], {
         cwd: LOCAL_PKG_DIR,
         stdio: "inherit",
       });
@@ -236,7 +236,7 @@ rm -rf "$LIVE.old"
 # Keep the 4 newest releases on disk
 ls -1 "$REL_ROOT" | sort | head -n -4 | while read -r old; do rm -rf "$REL_ROOT/$old"; done || true
 
-/home/ubuntu/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3 -u -c '
+/home/ubuntu/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3 -u -IB - << 'PYEOF'
 import os, sys, time
 sys.path.insert(0, "/home/ubuntu/.hermes/plugins/model-studio")
 sys.path.insert(0, "/home/ubuntu/.hermes/hermes-agent")
@@ -248,10 +248,11 @@ try:
     t0 = time.monotonic(); c1 = svc.call("catalog", {}); dt1 = (time.monotonic()-t0)*1000
     t1 = time.monotonic(); c2 = svc.call("catalog", {}); dt2 = (time.monotonic()-t1)*1000
     t2 = time.monotonic(); svc.call("settingsGet", {}); dt3 = (time.monotonic()-t2)*1000
-    print(f"SMOKE catalog_cold={dt1:.1f}ms catalog_warm={dt2:.1f}ms settingsGet={dt3:.1f}ms models={len(c1.get(\x27models\x27) or [])}", flush=True)
+    mcount = len(c1.get("models") or [])
+    print(f"SMOKE catalog_cold={dt1:.1f}ms catalog_warm={dt2:.1f}ms settingsGet={dt3:.1f}ms models={mcount}", flush=True)
 finally:
     svc.close()
-'
+PYEOF
 ${opts.skipRestart ? 'echo "SKIP_RESTART=1"' : 'sudo -n systemctl restart hermes-gateway.service && sleep 4'}
 for svc in hermes-gateway.service cloudflared-hermes.service hermes-argonaut.service hermes-clixad.service hermes-perch.service hermes-scoutcode.service; do
   printf "SVC %s=%s\\n" "$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"

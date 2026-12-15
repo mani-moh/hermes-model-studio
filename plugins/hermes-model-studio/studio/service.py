@@ -11,10 +11,14 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
 
 from .errors import StudioError, generation_failure
-from .host import EFFORTS, HermesHost, canonical_id, entry_url, models_dict, provider_key
+from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, models_dict, provider_key, route_fingerprint
 from .process import NodeCore, process_env, run_json_process
 from .routing import configured_protocol, endpoint_info, protocol
 from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
@@ -48,6 +52,28 @@ _CATALOG_TTL_SECONDS = 60.0
 
 _IDENTITY_FIELDS = ("canonical_slug", "artificial_analysis_id", "canonical_model_id")
 _IDENTITY_MAX_LENGTH = 256
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _classify_key_error(message):
+    text = str(message or "").lower()
+    if any(tok in text for tok in ("401", "403", "unauthoriz", "invalid api key", "invalid_api_key", "forbidden", "authentication")):
+        return "auth_failed"
+    if any(tok in text for tok in ("402", "insufficient", "quota", "credit", "billing", "payment required")):
+        return "billing_required"
+    if any(tok in text for tok in ("429", "rate limit", "rate-limit", "too many requests")):
+        return "rate_limited"
+    return "error"
+
+
+def _is_loopback_url(value):
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    except (TypeError, ValueError):
+        return False
 
 
 def _identity_metadata(*sources):
@@ -124,10 +150,10 @@ class StudioService:
                     raise StudioError("cancelled", "Model Studio is unloading.")
                 if key in self._requests:
                     raise StudioError("conflict", "This Model Studio request is already running.")
-                event = RequestToken(self.host.data_dir(), key[2], session_id) if method in ("generateText", "providerSave", "providerTest", "providerRefresh", "analysis", "connectAnalysis") else threading.Event()
+                event = RequestToken(self.host.data_dir(), key[2], session_id) if method in ("generateText", "providerSave", "providerTest", "providerRefresh", "providerKeysTestAll", "bridgeHealth", "analysis", "connectAnalysis") else threading.Event()
                 self._requests[key] = event
                 registered = True
-            if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope", "global") == "global":
+            if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
                 workspace = None
             elif workspace is None and session_id:
                 workspace = self.host.session_workspace(session_id)
@@ -212,7 +238,9 @@ class StudioService:
     def _dispatch(self, method, input, *, session_id, workspace, cancel, verification=None):
         if method == "providersList":
             return self.host.list_providers(session_id=session_id, workspace=workspace)
-        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove"):
+        if method == "bridgeHealth":
+            return self._bridge_health(session_id=session_id, workspace=workspace, cancel=cancel)
+        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet"):
             return self._provider(method, input, session_id=session_id, workspace=workspace, cancel=cancel)
         if method == "catalog":
             if input.get("refresh"):
@@ -227,8 +255,17 @@ class StudioService:
                     return hit
             models, providers = self._catalog(session_id=session_id, workspace=workspace)
             result = self._core("catalog", input, models=models, providers=providers, cancel=cancel)
-            if norm_key is not None and self._catalog_key(workspace) == cache_key:
-                self._normalized_catalog_store(norm_key, result)
+            post_key = self._catalog_key(workspace) if norm_key is not None else None
+            if post_key is not None and (post_key == cache_key or (
+                # If build_models_payload refreshed an ephemeral disk cache (indices 10..17)
+                # while config, credentials, state, discovery, and keys stayed unchanged,
+                # cache the freshly computed catalog under post_key so call #2 hits in <60ms.
+                len(post_key) == len(cache_key)
+                and post_key[:10] == cache_key[:10]
+                and post_key[18:] == cache_key[18:]
+            )):
+                store_norm_key = (post_key, norm_key[1], norm_key[2])
+                self._normalized_catalog_store(store_norm_key, result)
             return result
         if method == "generateText":
             if verification is not None:
@@ -339,7 +376,11 @@ class StudioService:
                 endpoint = protocol(profile.api_mode_for_model(model, api_key=None) or profile.api_mode)
                 builtin_auth = [{name: self.host.secret(name) for name in profile.env_vars if isinstance(name, str)}, read_credential_pool().get(provider)]
         route = hashlib.sha256(json.dumps([str(self.host.home()), workspace, provider, model, variant, entry, credential, builtin_auth, endpoint], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-        return {"host": "hermes", "route": route, "endpoint": endpoint}
+        fp = None
+        if source is not None:
+            _, active_key_id, _ = self.host._keys_summary_for(provider, entry, workspace=source.get("workspace"))
+            fp = route_fingerprint(entry, active_key_id=active_key_id, protocol_name=endpoint)
+        return {"host": "hermes", "route": route, "endpoint": endpoint, **({"routeFingerprint": fp} if fp else {})}
 
     def _verifications_need_archive(self, state, entries, workspace):
         records = state.get("studio:verification:v1", {})
@@ -406,10 +447,83 @@ class StudioService:
         job = {"method": "discover", "input": {"baseURL": url, **({"apiKey": key} if key else {}), **({"headers": headers} if headers else {})}, "secrets": [value for value in [key, *headers.values()] if isinstance(value, str)]}
         return self.core.run(job, cancel=cancel)["result"]
 
+    def _bridge_health(self, *, session_id, workspace, cancel):
+        entries = self.host.providers(session_id=session_id, workspace=workspace)
+        targets = []
+        for identity, source in entries.items():
+            raw_url = entry_url(source["entry"])
+            if not raw_url:
+                continue
+            if self.host._backend is None:
+                try:
+                    from hermes_cli.config import _expand_env_vars
+                    raw_url = _expand_env_vars(raw_url)
+                except Exception:
+                    pass
+            if not _is_loopback_url(raw_url):
+                continue
+            targets.append((identity, source, raw_url.rstrip("/")))
+        now_ms = int(time.time() * 1000)
+        if not targets:
+            return {"checkedAt": now_ms, "bridges": []}
+
+        def probe_one(item):
+            identity, source, raw_url = item
+            entry = source["entry"]
+            name = str(entry.get("name") or source["key"])
+            if cancel.is_set():
+                return {"providerID": identity, "name": name, "baseURL": display_url(raw_url), "ok": False, "status": "offline", "checkedAt": int(time.time() * 1000), "message": "Cancelled"}
+            cred = ""
+            try:
+                cred = self.host.credential(identity, source)
+            except Exception:
+                cred = ""
+            headers = {"Accept": "application/json"}
+            if cred:
+                headers["Authorization"] = f"Bearer {cred}"
+            req = urllib.request.Request(raw_url + "/models", headers=headers, method="GET")
+            started = time.perf_counter()
+            try:
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    body = resp.read(256 * 1024)
+                    latency = int((time.perf_counter() - started) * 1000)
+                    model_count = None
+                    try:
+                        parsed = json.loads(body)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                            model_count = len(parsed["data"])
+                    except Exception:
+                        pass
+                    return {
+                        "providerID": identity,
+                        "name": name,
+                        "baseURL": display_url(raw_url),
+                        "ok": True,
+                        "status": "online",
+                        "latencyMs": latency,
+                        **({"modelCount": model_count} if model_count is not None else {}),
+                        "checkedAt": int(time.time() * 1000),
+                        "message": "Online",
+                    }
+            except urllib.error.HTTPError as err:
+                latency = int((time.perf_counter() - started) * 1000)
+                code = int(getattr(err, "code", 0) or 0)
+                status = "auth_required" if code in (401, 403) else "quota_exhausted" if code == 402 else "offline"
+                msg = "OAuth / login required" if status == "auth_required" else "Free quota exhausted (HTTP 402)" if status == "quota_exhausted" else f"HTTP {code}"
+                return {"providerID": identity, "name": name, "baseURL": display_url(raw_url), "ok": False, "status": status, "latencyMs": latency, "checkedAt": int(time.time() * 1000), "message": msg}
+            except Exception:
+                latency = int((time.perf_counter() - started) * 1000)
+                return {"providerID": identity, "name": name, "baseURL": display_url(raw_url), "ok": False, "status": "offline", "latencyMs": latency, "checkedAt": int(time.time() * 1000), "message": "Bridge unreachable"}
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            bridges = list(pool.map(probe_one, targets))
+        bridges.sort(key=lambda b: b["providerID"])
+        return {"checkedAt": int(time.time() * 1000), "bridges": bridges}
+
     def _provider(self, method, input, *, session_id, workspace, cancel):
-        if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope", "global") == "global":
+        if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
             workspace = None
-        if method in ("providerSave", "providerKeyAdd", "providerKeySelect", "providerKeyRemove") and input.get("scope") == "project":
+        if method in ("providerSave", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope") == "project":
             workspace = self.host.workspace(session_id, workspace, required=True)
         if method == "providerKeyAdd":
             result = self.host.add_provider_key(input, session_id=session_id, workspace=workspace)
@@ -423,16 +537,90 @@ class StudioService:
             result = self.host.remove_provider_key(input, session_id=session_id, workspace=workspace)
             self._catalog_purge()
             return result
+        if method == "providerKeysImport":
+            result = self.host.import_provider_keys(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
+        if method == "providerKeyPolicySet":
+            result = self.host.set_provider_key_policy(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
+        if method == "providerKeyRotate":
+            result = self.host.rotate_provider_key(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
         entries = self.host.providers(session_id=session_id, workspace=workspace)
         identity = canonical_id(provider_key(input["providerID"])) if input.get("providerID") else None
         source = entries.get(identity)
+        if method == "providerKeysTestAll":
+            if source is None:
+                raise StudioError("not_found", "Provider is not configured in this scope.")
+            summaries, _, _ = self.host._keys_summary_for(identity, source["entry"], workspace=source.get("workspace"))
+            slots = [s for s in summaries if s.get("id")]
+            if not slots:
+                raise StudioError("not_found", "No API keys configured for this provider.")
+
+            def test_slot(slot):
+                now_ms = int(time.time() * 1000)
+                slot_label = str(slot.get("label") or "API Key")
+                if cancel.is_set():
+                    return {"keyId": slot["id"], "label": slot_label, "ok": False, "status": "unknown", "message": "Cancelled"}
+                req = {"providerID": identity}
+                if slot.get("source") != "inline":
+                    req["keyId"] = slot["id"]
+                try:
+                    output = self._discover(req, source, cancel=cancel)
+                    items = output.get("nativeModels", [])
+                    ok = bool(items)
+                    latency = output.get("latencyMs")
+                    status = "ok" if ok else "error"
+                    msg = f"{len(items)} models" if ok else "No models returned"
+                    health = {"status": status, "checkedAt": now_ms, **({"latencyMs": int(latency)} if isinstance(latency, (int, float)) else {}), "message": msg}
+                    self.host.record_provider_key_health(identity, slot["id"], health, workspace=source.get("workspace"))
+                    return {"keyId": slot["id"], "label": slot_label, "ok": ok, "status": status, **({"latencyMs": int(latency)} if isinstance(latency, (int, float)) else {}), "message": msg}
+                except (StudioError, StoreError) as err:
+                    status = _classify_key_error(str(err))
+                    health = {"status": status, "checkedAt": now_ms, "message": str(err)[:160]}
+                    self.host.record_provider_key_health(identity, slot["id"], health, workspace=source.get("workspace"))
+                    return {"keyId": slot["id"], "label": slot_label, "ok": False, "status": status, "message": str(err)[:160]}
+
+            with ThreadPoolExecutor(max_workers=min(4, len(slots))) as pool:
+                results = list(pool.map(test_slot, slots))
+            refreshed, active_id, rotation = self.host._keys_summary_for(identity, source["entry"], workspace=source.get("workspace"))
+            ok_count = sum(1 for item in results if item.get("ok"))
+            return {
+                "ok": True,
+                "message": f"Tested {len(results)} key(s): {ok_count} healthy.",
+                "apiKeys": refreshed,
+                "activeApiKeyId": active_id,
+                "keyRotation": rotation,
+                "results": results,
+            }
         if method == "providerRemove":
             result = self.host.remove_provider(input, session_id=session_id, workspace=workspace)
             self._catalog_purge()
             return result
         if method == "providerTest":
-            output = self._discover({**input, "providerID": identity}, source, cancel=cancel)
+            key_id = input.get("keyId")
+            try:
+                output = self._discover({**input, "providerID": identity}, source, cancel=cancel)
+            except (StudioError, StoreError) as err:
+                if identity and key_id and source is not None:
+                    self.host.record_provider_key_health(
+                        identity,
+                        key_id,
+                        {"status": _classify_key_error(str(err)), "checkedAt": int(time.time() * 1000), "message": str(err)[:160]},
+                        workspace=source.get("workspace"),
+                    )
+                raise
             items = output.get("nativeModels", [])
+            if identity and key_id and source is not None:
+                self.host.record_provider_key_health(
+                    identity,
+                    key_id,
+                    {"status": "ok" if items else "error", "checkedAt": int(time.time() * 1000), **({"latencyMs": int(output["latencyMs"])} if isinstance(output.get("latencyMs"), (int, float)) else {}), "message": f"{len(items)} models" if items else "No models"},
+                    workspace=source.get("workspace"),
+                )
             return {"ok": bool(items), "modelCount": len(items), "sampleModels": [item["id"] for item in items[:5]], "latencyMs": output.get("latencyMs"), "pricingDetected": any(item.get("cost") for item in items), "message": "Provider model discovery completed." if items else "Provider returned no models."}
         if method == "providerSave":
             if source and input.get("overwrite") is not True:
@@ -780,7 +968,7 @@ class StudioService:
             self._catalog_store(cache_key, result)
         return result
 
-    def _generate(self, input, *, session_id, workspace, cancel):
+    def _generate(self, input, *, session_id, workspace, cancel, _allow_failover=True):
         model = input["model"]
         if model.get("variant") is not None and model["variant"] not in EFFORTS:
             raise StudioError("invalid", "Unsupported reasoning effort.")
@@ -806,4 +994,34 @@ class StudioService:
             if name in os.environ:
                 env[name] = os.environ[name]
         job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(hermes_cli.__file__).resolve().parent.parent)}
-        return run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=60, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
+        result = run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=60, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
+        source = entries.get(model["providerID"])
+        if source is not None and isinstance(result, dict):
+            api_keys, _, rotation = self.host._keys_summary_for(model["providerID"], source["entry"], workspace=source.get("workspace"))
+            if len(api_keys) >= 2:
+                if _allow_failover and result.get("ok") is False and rotation in ("failover", "round-robin"):
+                    err = result.get("error") if isinstance(result.get("error"), dict) else {}
+                    status = err.get("status") or err.get("causeStatus")
+                    hint = err.get("hint")
+                    reason = "rate_limited" if (status == 429 or hint == "rate_limited") else "billing_required" if (status == 402 or hint == "billing_required") else "auth_failed" if (status in (401, 403) or hint == "auth_failed") else None
+                    if reason is not None:
+                        try:
+                            self.host.rotate_provider_key(
+                                {"providerID": model["providerID"], "reason": reason, "scope": source.get("scope", "global")},
+                                session_id=session_id,
+                                workspace=source.get("workspace"),
+                            )
+                            self._catalog_purge()
+                            return self._generate(input, session_id=session_id, workspace=workspace, cancel=cancel, _allow_failover=False)
+                        except (StudioError, StoreError):
+                            pass
+                elif result.get("ok") is True and rotation == "round-robin":
+                    try:
+                        self.host.rotate_provider_key(
+                            {"providerID": model["providerID"], "reason": "manual", "scope": source.get("scope", "global")},
+                            session_id=session_id,
+                            workspace=source.get("workspace"),
+                        )
+                    except (StudioError, StoreError):
+                        pass
+        return result

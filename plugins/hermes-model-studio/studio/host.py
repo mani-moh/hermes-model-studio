@@ -20,6 +20,23 @@ WORKSPACES = "hermes:workspaces:v1"
 DISCOVERY = "hermes:discovery:v1"
 PROVIDER_KEYS = "hermes:provider-keys:v1"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+KEY_ROTATION_MODES = ("manual", "failover", "round-robin")
+_ENV_REF_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]{0,63})$")
+
+
+def parse_env_ref(value):
+    if not isinstance(value, str):
+        return None
+    m = _ENV_REF_RE.fullmatch(value.strip())
+    return m.group(1) if m else None
+
+
+def route_fingerprint(entry, *, active_key_id=None, protocol_name=None):
+    url = entry_url(entry) if isinstance(entry, dict) else ""
+    proto = protocol_name or (entry.get("api_mode") or entry.get("transport") or "chat_completions" if isinstance(entry, dict) else "chat_completions")
+    key_ref = active_key_id or ("env" if isinstance(entry, dict) and (entry.get("key_env") or entry.get("api_key_env")) else "inline" if isinstance(entry, dict) and entry.get("api_key") else "none")
+    raw = json.dumps([url, key_ref, proto], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 _DISCOVERY_RAW_FIELDS = frozenset({
     "id",
@@ -500,24 +517,92 @@ class HermesHost:
     def _vault_key(self, identity, workspace=None):
         return json.dumps([workspace, identity], separators=(",", ":"))
 
+    def _slot_matches_entry(self, slot, current_inline, current_env):
+        if not isinstance(slot, dict):
+            return False
+        if slot.get("source") == "env" and isinstance(slot.get("envVar"), str):
+            return bool(current_env) and slot["envVar"] == current_env
+        return bool(current_inline) and isinstance(slot.get("apiKey"), str) and slot["apiKey"] == current_inline
+
+    def _sanitize_health(self, raw):
+        if not isinstance(raw, dict):
+            return None
+        status = raw.get("status")
+        if status not in ("ok", "auth_failed", "billing_required", "rate_limited", "error", "unknown"):
+            return None
+        out = {"status": status}
+        if isinstance(raw.get("latencyMs"), (int, float)):
+            out["latencyMs"] = int(raw["latencyMs"])
+        if isinstance(raw.get("checkedAt"), (int, float)):
+            out["checkedAt"] = int(raw["checkedAt"])
+        if isinstance(raw.get("rateLimitRemaining"), (int, float)):
+            out["rateLimitRemaining"] = int(raw["rateLimitRemaining"])
+        if isinstance(raw.get("cooldownUntil"), (int, float)):
+            out["cooldownUntil"] = int(raw["cooldownUntil"])
+        if isinstance(raw.get("message"), str) and raw["message"].strip():
+            out["message"] = raw["message"].strip()[:160]
+        return out
+
+    def _apply_slot_to_entry(self, entry, slot):
+        for field in ("api_key", "key_env", "api_key_env", "key_cmd"):
+            entry.pop(field, None)
+        if slot.get("source") == "env" and isinstance(slot.get("envVar"), str):
+            entry["key_env"] = slot["envVar"]
+        else:
+            entry["api_key"] = slot["apiKey"]
+        return entry
+
+    def _sync_credential_pool_best_effort(self, identity, slot):
+        """Best-effort sync of the selected key with Hermes's native auth.json credential_pool."""
+        if self._backend is not None:
+            return
+        try:
+            auth_path = self.home() / "auth.json"
+            if not auth_path.exists():
+                return
+            slug = str(identity).removeprefix("custom:")
+            secret_value = self.secret(slot["envVar"]) if slot.get("source") == "env" else slot.get("apiKey")
+            if not isinstance(secret_value, str) or not secret_value:
+                return
+            with file_lock(self.data_dir() / "auth-sync.lock"):
+                raw = json.loads(auth_path.read_text(encoding="utf-8"))
+                pool = raw.get("credential_pool") if isinstance(raw, dict) else None
+                if not isinstance(pool, dict) or slug not in pool or not isinstance(pool[slug], dict):
+                    return
+                creds = pool[slug].get("credentials")
+                if not isinstance(creds, list):
+                    return
+                for item in creds:
+                    if isinstance(item, dict) and item.get("api_key") == secret_value and item.get("id"):
+                        pool[slug]["active_id"] = item["id"]
+                        tmp = auth_path.with_suffix(".json.tmp")
+                        tmp.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+                        os.replace(tmp, auth_path)
+                        return
+        except Exception:
+            # Never fail a Studio key switch on optional native pool sync.
+            pass
+
     def _keys_summary_for(self, identity, entry, *, workspace=None, vault_map=None):
         if vault_map is None:
             vault_map = self.keys_store().read_keys((PROVIDER_KEYS,)).get(PROVIDER_KEYS, {})
         bucket = vault_map.get(self._vault_key(identity, workspace)) if isinstance(vault_map, dict) else None
         slots = list(bucket.get("keys", [])) if isinstance(bucket, dict) and isinstance(bucket.get("keys"), list) else []
         stored_active_id = bucket.get("activeKeyId") if isinstance(bucket, dict) else None
+        rotation = bucket.get("rotation") if isinstance(bucket, dict) and bucket.get("rotation") in KEY_ROTATION_MODES else "manual"
         current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        current_env = entry.get("key_env") or entry.get("api_key_env")
+        current_env = current_env if isinstance(current_env, str) and current_env else None
 
         active_id = None
-        if current_inline is not None:
-            # Prefer stored_active_id if its secret still matches the configured api_key.
+        if current_inline is not None or current_env is not None:
             for slot in slots:
-                if isinstance(slot, dict) and slot.get("id") == stored_active_id and slot.get("apiKey") == current_inline:
+                if isinstance(slot, dict) and slot.get("id") == stored_active_id and self._slot_matches_entry(slot, current_inline, current_env):
                     active_id = stored_active_id
                     break
             if active_id is None:
                 for slot in slots:
-                    if isinstance(slot, dict) and slot.get("apiKey") == current_inline:
+                    if self._slot_matches_entry(slot, current_inline, current_env):
                         active_id = slot.get("id")
                         break
 
@@ -542,17 +627,24 @@ class HermesHost:
             })
 
         for slot in slots:
-            if not isinstance(slot, dict) or not isinstance(slot.get("id"), str) or not isinstance(slot.get("apiKey"), str):
+            if not isinstance(slot, dict) or not isinstance(slot.get("id"), str):
                 continue
-            summaries.append({
+            is_env = slot.get("source") == "env" and isinstance(slot.get("envVar"), str)
+            if not is_env and not isinstance(slot.get("apiKey"), str):
+                continue
+            health = self._sanitize_health(slot.get("health"))
+            item = {
                 "id": slot["id"],
                 "label": str(slot.get("label") or "API Key"),
-                "maskedKey": mask_api_key(slot["apiKey"]),
+                "maskedKey": ("$" + slot["envVar"]) if is_env else mask_api_key(slot["apiKey"]),
                 "active": slot["id"] == active_id,
-                "source": "stored",
+                "source": "env" if is_env else "stored",
+                **({"envVar": slot["envVar"]} if is_env else {}),
                 **({"createdAt": slot["createdAt"]} if isinstance(slot.get("createdAt"), (int, float)) else {}),
-            })
-        return summaries, active_id
+                **({"health": health} if health else {}),
+            }
+            summaries.append(item)
+        return summaries, active_id, rotation
 
     def resolve_provider_key(self, identity, key_id, *, workspace=None):
         if not isinstance(key_id, str) or not key_id:
@@ -561,15 +653,46 @@ class HermesHost:
         bucket = vault_map.get(self._vault_key(identity, workspace)) if isinstance(vault_map, dict) else None
         slots = bucket.get("keys", []) if isinstance(bucket, dict) else []
         for slot in slots:
-            if isinstance(slot, dict) and slot.get("id") == key_id and isinstance(slot.get("apiKey"), str):
+            if not isinstance(slot, dict) or slot.get("id") != key_id:
+                continue
+            if slot.get("source") == "env" and isinstance(slot.get("envVar"), str):
+                resolved = self.secret(slot["envVar"])
+                if not resolved:
+                    raise StudioError("not_found", f"Environment variable ${slot['envVar']} is not set.")
+                return resolved
+            if isinstance(slot.get("apiKey"), str):
                 return slot["apiKey"]
         raise StudioError("not_found", "API key not found for this provider.")
+
+    def record_provider_key_health(self, identity, key_id, health, *, workspace=None):
+        sanitized = self._sanitize_health(health)
+        if not sanitized or not isinstance(key_id, str) or not key_id or key_id == "inline":
+            return
+        vkey = self._vault_key(identity, workspace)
+        def update_health(state):
+            bucket = state.get(PROVIDER_KEYS, {}).get(vkey)
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("keys"), list):
+                return
+            for slot in bucket["keys"]:
+                if isinstance(slot, dict) and slot.get("id") == key_id:
+                    slot["health"] = sanitized
+                    break
+        self.keys_store().transaction(update_health)
+
+    def _build_slot(self, label, raw_api_key, now_ms):
+        env_var = parse_env_ref(raw_api_key)
+        new_id = "k_" + uuid.uuid4().hex[:10]
+        if env_var:
+            return {"id": new_id, "label": label, "source": "env", "envVar": env_var, "createdAt": now_ms}
+        return {"id": new_id, "label": label, "source": "stored", "apiKey": validate_api_key(raw_api_key), "createdAt": now_ms}
 
     def add_provider_key(self, input, *, session_id=None, workspace=None):
         key = provider_key(input.get("providerID"))
         identity = canonical_id(key)
         label = validate_key_label(input.get("label"))
-        api_key = validate_api_key(input.get("apiKey"))
+        raw_api_key = input.get("apiKey")
+        if parse_env_ref(raw_api_key) is None:
+            raw_api_key = validate_api_key(raw_api_key)
         scope = input.get("scope", "global")
         if scope not in ("global", "project"):
             raise StudioError("invalid", "Invalid provider scope.")
@@ -584,21 +707,22 @@ class HermesHost:
         current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
 
         now_ms = int(time.time() * 1000)
-        new_id = "k_" + uuid.uuid4().hex[:10]
+        new_slot = self._build_slot(label, raw_api_key, now_ms)
+        new_id = new_slot["id"]
         vkey = self._vault_key(identity, approved)
 
         def save_vault(state):
             vault = state.setdefault(PROVIDER_KEYS, {})
-            bucket = vault.setdefault(vkey, {"activeKeyId": None, "keys": []})
+            bucket = vault.setdefault(vkey, {"activeKeyId": None, "rotation": "manual", "keys": []})
             slots = bucket.setdefault("keys", [])
             if len(slots) >= 50:
                 raise StudioError("invalid", "Maximum number of API keys reached for this provider.")
             if current_inline and not any(isinstance(s, dict) and s.get("apiKey") == current_inline for s in slots):
                 default_id = "k_" + uuid.uuid4().hex[:10]
-                slots.append({"id": default_id, "label": "Default", "apiKey": current_inline, "createdAt": now_ms})
+                slots.append({"id": default_id, "label": "Default", "source": "stored", "apiKey": current_inline, "createdAt": now_ms})
                 if not bucket.get("activeKeyId"):
                     bucket["activeKeyId"] = default_id
-            slots.append({"id": new_id, "label": label, "apiKey": api_key, "createdAt": now_ms})
+            slots.append(new_slot)
             if activate:
                 bucket["activeKeyId"] = new_id
 
@@ -608,13 +732,11 @@ class HermesHost:
             def apply_key(previous):
                 if previous is None:
                     raise StudioError("not_found", "Provider is not configured in this scope.")
-                for field in ("key_env", "api_key_env", "key_cmd"):
-                    previous.pop(field, None)
-                previous["api_key"] = api_key
-                return previous
+                return self._apply_slot_to_entry(previous, new_slot)
             updated_entry = self._update_entry(identity, apply_key, workspace=approved)
+            self._sync_credential_pool_best_effort(identity, new_slot)
 
-        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        summaries, active_id, rotation = self._keys_summary_for(identity, updated_entry, workspace=approved)
         added_summary = next((item for item in summaries if item["id"] == new_id), None)
         return {
             "ok": True,
@@ -622,6 +744,194 @@ class HermesHost:
             "key": added_summary,
             "apiKeys": summaries,
             "activeApiKeyId": active_id,
+            "keyRotation": rotation,
+        }
+
+    def import_provider_keys(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        raw_entries = input.get("entries")
+        if not isinstance(raw_entries, list) or not (1 <= len(raw_entries) <= 50):
+            raise StudioError("invalid", "Provide between 1 and 50 API key entries to import.")
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+        activate_first = input.get("activateFirst") is True
+
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        entry = source["entry"]
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+
+        now_ms = int(time.time() * 1000)
+        prepared = []
+        for idx, item in enumerate(raw_entries):
+            if not isinstance(item, dict):
+                raise StudioError("invalid", "Each imported entry must include label and apiKey.")
+            lbl = validate_key_label(item.get("label"))
+            val = item.get("apiKey")
+            if parse_env_ref(val) is None:
+                val = validate_api_key(val)
+            prepared.append(self._build_slot(lbl, val, now_ms + idx))
+
+        vkey = self._vault_key(identity, approved)
+        outcome = {"imported": 0, "first_slot": None}
+
+        def save_vault(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.setdefault(vkey, {"activeKeyId": None, "rotation": "manual", "keys": []})
+            slots = bucket.setdefault("keys", [])
+            if current_inline and not any(isinstance(s, dict) and s.get("apiKey") == current_inline for s in slots):
+                default_id = "k_" + uuid.uuid4().hex[:10]
+                slots.append({"id": default_id, "label": "Default", "source": "stored", "apiKey": current_inline, "createdAt": now_ms})
+                if not bucket.get("activeKeyId"):
+                    bucket["activeKeyId"] = default_id
+            existing_keys = {s.get("apiKey") for s in slots if isinstance(s, dict) and s.get("apiKey")}
+            existing_envs = {s.get("envVar") for s in slots if isinstance(s, dict) and s.get("envVar")}
+            for slot in prepared:
+                if slot.get("source") == "env":
+                    if slot["envVar"] in existing_envs:
+                        continue
+                    existing_envs.add(slot["envVar"])
+                else:
+                    if slot["apiKey"] in existing_keys:
+                        continue
+                    existing_keys.add(slot["apiKey"])
+                if len(slots) >= 50:
+                    raise StudioError("invalid", "Maximum number of API keys (50) reached for this provider.")
+                slots.append(slot)
+                outcome["imported"] += 1
+                if outcome["first_slot"] is None:
+                    outcome["first_slot"] = slot
+            if activate_first and outcome["first_slot"] is not None:
+                bucket["activeKeyId"] = outcome["first_slot"]["id"]
+
+        self.keys_store().transaction(save_vault)
+        updated_entry = entry
+        if activate_first and outcome["first_slot"] is not None:
+            slot_to_apply = outcome["first_slot"]
+            updated_entry = self._update_entry(
+                identity,
+                lambda prev: self._apply_slot_to_entry(prev, slot_to_apply) if prev is not None else (_ for _ in ()).throw(StudioError("not_found", "Provider is not configured in this scope.")),
+                workspace=approved,
+            )
+            self._sync_credential_pool_best_effort(identity, slot_to_apply)
+
+        summaries, active_id, rotation = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        return {
+            "ok": True,
+            "message": f"Imported {outcome['imported']} API key(s).",
+            "imported": outcome["imported"],
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+            "keyRotation": rotation,
+        }
+
+    def set_provider_key_policy(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        rotation = input.get("rotation")
+        if rotation not in KEY_ROTATION_MODES:
+            raise StudioError("invalid", "Invalid key rotation policy.")
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        vkey = self._vault_key(identity, approved)
+        def save_policy(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.setdefault(vkey, {"activeKeyId": None, "rotation": rotation, "keys": []})
+            bucket["rotation"] = rotation
+        self.keys_store().transaction(save_policy)
+        summaries, active_id, next_rotation = self._keys_summary_for(identity, source["entry"], workspace=approved)
+        return {
+            "ok": True,
+            "message": f"Key rotation policy set to '{next_rotation}'.",
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+            "keyRotation": next_rotation,
+        }
+
+    def rotate_provider_key(self, input, *, session_id=None, workspace=None):
+        key = provider_key(input.get("providerID"))
+        identity = canonical_id(key)
+        scope = input.get("scope", "global")
+        if scope not in ("global", "project"):
+            raise StudioError("invalid", "Invalid provider scope.")
+        approved = self.workspace(session_id, workspace, required=True) if scope == "project" else None
+        reason = input.get("reason", "manual")
+        if reason not in ("manual", "rate_limited", "billing_required", "auth_failed"):
+            raise StudioError("invalid", "Invalid rotation reason.")
+        cooldown_sec = input.get("cooldownSeconds")
+        if cooldown_sec is None:
+            cooldown_sec = 60 if reason == "rate_limited" else 300 if reason in ("billing_required", "auth_failed") else 0
+        elif not isinstance(cooldown_sec, (int, float)) or cooldown_sec < 0 or cooldown_sec > 86400:
+            raise StudioError("invalid", "Invalid cooldown duration.")
+
+        entries = self.providers(session_id=session_id, workspace=approved)
+        source = entries.get(identity)
+        if source is None or (scope == "project" and source.get("scope") != "project"):
+            raise StudioError("not_found", "Provider is not configured in this scope.")
+        entry = source["entry"]
+        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        current_env = entry.get("key_env") or entry.get("api_key_env")
+        vkey = self._vault_key(identity, approved)
+        now_ms = int(time.time() * 1000)
+        picked = {"slot": None}
+
+        def rotate_vault(state):
+            vault = state.setdefault(PROVIDER_KEYS, {})
+            bucket = vault.get(vkey)
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("keys"), list) or len(bucket["keys"]) < 2:
+                raise StudioError("invalid", "Add at least two API keys to rotate credentials.")
+            slots = bucket["keys"]
+            cur_idx = next((i for i, s in enumerate(slots) if isinstance(s, dict) and s.get("id") == bucket.get("activeKeyId")), None)
+            if cur_idx is None:
+                cur_idx = next((i for i, s in enumerate(slots) if self._slot_matches_entry(s, current_inline, current_env)), 0)
+            if reason != "manual" and 0 <= cur_idx < len(slots):
+                prev_health = slots[cur_idx].get("health") if isinstance(slots[cur_idx].get("health"), dict) else {}
+                slots[cur_idx]["health"] = {
+                    **prev_health,
+                    "status": reason,
+                    "checkedAt": now_ms,
+                    **({"cooldownUntil": now_ms + int(cooldown_sec * 1000)} if cooldown_sec > 0 else {}),
+                }
+            ordered = [(cur_idx + offset) % len(slots) for offset in range(1, len(slots))]
+            chosen_idx = None
+            for idx in ordered:
+                h = slots[idx].get("health") if isinstance(slots[idx].get("health"), dict) else {}
+                cd = h.get("cooldownUntil")
+                if not isinstance(cd, (int, float)) or cd <= now_ms:
+                    chosen_idx = idx
+                    break
+            if chosen_idx is None:
+                chosen_idx = min(ordered, key=lambda idx: (slots[idx].get("health") or {}).get("cooldownUntil", 0))
+            target = slots[chosen_idx]
+            bucket["activeKeyId"] = target["id"]
+            picked["slot"] = copy.deepcopy(target)
+
+        self.keys_store().transaction(rotate_vault)
+        target_slot = picked["slot"]
+        updated_entry = self._update_entry(
+            identity,
+            lambda prev: self._apply_slot_to_entry(prev, target_slot) if prev is not None else (_ for _ in ()).throw(StudioError("not_found", "Provider is not configured in this scope.")),
+            workspace=approved,
+        )
+        self._sync_credential_pool_best_effort(identity, target_slot)
+        summaries, active_id, rotation = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        return {
+            "ok": True,
+            "message": f"Rotated {identity} to API key '{target_slot.get('label') or 'API Key'}'.",
+            "apiKeys": summaries,
+            "activeApiKeyId": active_id,
+            "keyRotation": rotation,
         }
 
     def select_provider_key(self, input, *, session_id=None, workspace=None):
@@ -642,7 +952,7 @@ class HermesHost:
         entry = source["entry"]
         current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
         vkey = self._vault_key(identity, approved)
-        selected_secret = {"value": None, "label": None}
+        selected = {"slot": None, "label": None}
 
         def pick_vault(state):
             vault = state.setdefault(PROVIDER_KEYS, {})
@@ -651,31 +961,30 @@ class HermesHost:
                 raise StudioError("not_found", "API key not found for this provider.")
             slots = bucket["keys"]
             if current_inline and not any(isinstance(s, dict) and s.get("apiKey") == current_inline for s in slots):
-                slots.insert(0, {"id": "k_" + uuid.uuid4().hex[:10], "label": "Default", "apiKey": current_inline, "createdAt": int(time.time() * 1000)})
+                slots.insert(0, {"id": "k_" + uuid.uuid4().hex[:10], "label": "Default", "source": "stored", "apiKey": current_inline, "createdAt": int(time.time() * 1000)})
             found = next((s for s in slots if isinstance(s, dict) and s.get("id") == key_id), None)
             if found is None:
                 raise StudioError("not_found", "API key not found for this provider.")
             bucket["activeKeyId"] = key_id
-            selected_secret["value"] = found["apiKey"]
-            selected_secret["label"] = found.get("label") or "API Key"
+            selected["slot"] = copy.deepcopy(found)
+            selected["label"] = found.get("label") or "API Key"
 
         self.keys_store().transaction(pick_vault)
 
         def apply_key(previous):
             if previous is None:
                 raise StudioError("not_found", "Provider is not configured in this scope.")
-            for field in ("key_env", "api_key_env", "key_cmd"):
-                previous.pop(field, None)
-            previous["api_key"] = selected_secret["value"]
-            return previous
+            return self._apply_slot_to_entry(previous, selected["slot"])
 
         updated_entry = self._update_entry(identity, apply_key, workspace=approved)
-        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        self._sync_credential_pool_best_effort(identity, selected["slot"])
+        summaries, active_id, rotation = self._keys_summary_for(identity, updated_entry, workspace=approved)
         return {
             "ok": True,
-            "message": f"Switched {identity} to API key '{selected_secret['label']}'.",
+            "message": f"Switched {identity} to API key '{selected['label']}'.",
             "apiKeys": summaries,
             "activeApiKeyId": active_id,
+            "keyRotation": rotation,
         }
 
     def remove_provider_key(self, input, *, session_id=None, workspace=None):
@@ -695,8 +1004,9 @@ class HermesHost:
             raise StudioError("not_found", "Provider is not configured in this scope.")
         entry = source["entry"]
         current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        current_env = entry.get("key_env") or entry.get("api_key_env")
         vkey = self._vault_key(identity, approved)
-        outcome = {"removed_secret": None, "next_secret": None, "next_label": None, "was_active": False}
+        outcome = {"removed_slot": None, "next_slot": None, "next_label": None, "was_active": False}
 
         def drop_vault(state):
             vault = state.setdefault(PROVIDER_KEYS, {})
@@ -708,12 +1018,12 @@ class HermesHost:
             if idx is None:
                 raise StudioError("not_found", "API key not found for this provider.")
             removed = slots.pop(idx)
-            outcome["removed_secret"] = removed.get("apiKey")
-            outcome["was_active"] = (bucket.get("activeKeyId") == key_id) or (current_inline is not None and removed.get("apiKey") == current_inline)
+            outcome["removed_slot"] = copy.deepcopy(removed)
+            outcome["was_active"] = (bucket.get("activeKeyId") == key_id) or self._slot_matches_entry(removed, current_inline, current_env)
             if outcome["was_active"]:
                 if slots:
                     bucket["activeKeyId"] = slots[0]["id"]
-                    outcome["next_secret"] = slots[0]["apiKey"]
+                    outcome["next_slot"] = copy.deepcopy(slots[0])
                     outcome["next_label"] = slots[0].get("label") or "API Key"
                 else:
                     bucket["activeKeyId"] = None
@@ -724,22 +1034,26 @@ class HermesHost:
             def update_key(previous):
                 if previous is None:
                     raise StudioError("not_found", "Provider is not configured in this scope.")
-                if outcome["next_secret"]:
-                    for field in ("key_env", "api_key_env", "key_cmd"):
-                        previous.pop(field, None)
-                    previous["api_key"] = outcome["next_secret"]
-                elif previous.get("api_key") == outcome["removed_secret"]:
+                if outcome["next_slot"]:
+                    return self._apply_slot_to_entry(previous, outcome["next_slot"])
+                rem = outcome["removed_slot"]
+                if rem.get("source") == "env" and previous.get("key_env") == rem.get("envVar"):
+                    previous.pop("key_env", None)
+                elif previous.get("api_key") == rem.get("apiKey"):
                     previous.pop("api_key", None)
                 return previous
             updated_entry = self._update_entry(identity, update_key, workspace=approved)
+            if outcome["next_slot"]:
+                self._sync_credential_pool_best_effort(identity, outcome["next_slot"])
 
-        summaries, active_id = self._keys_summary_for(identity, updated_entry, workspace=approved)
-        msg = f"Removed API key; switched to '{outcome['next_label']}'." if outcome["next_secret"] else "Removed API key."
+        summaries, active_id, rotation = self._keys_summary_for(identity, updated_entry, workspace=approved)
+        msg = f"Removed API key; switched to '{outcome['next_label']}'." if outcome["next_slot"] else "Removed API key."
         return {
             "ok": True,
             "message": msg,
             "apiKeys": summaries,
             "activeApiKeyId": active_id,
+            "keyRotation": rotation,
         }
 
     def discovery_identity(self, entry):
@@ -789,7 +1103,7 @@ class HermesHost:
             override = overrides.get(identity)
             discovery = override if isinstance(override, bool) else entry.get("discover_models", not explicit)
             auth = "env" if entry.get("key_env") or entry.get("api_key_env") else "settings" if entry.get("api_key") else "credential" if entry.get("key_cmd") else "none"
-            api_keys, active_key_id = self._keys_summary_for(identity, entry, workspace=source.get("workspace"), vault_map=vault_map)
+            api_keys, active_key_id, rotation = self._keys_summary_for(identity, entry, workspace=source.get("workspace"), vault_map=vault_map)
             rows.append({
                 "id": identity,
                 "name": str(entry.get("name") or source["key"]),
@@ -804,8 +1118,9 @@ class HermesHost:
                 "dynamicModelCount": len(dynamic.get("nativeModels", [])),
                 "status": "Hermes profile configuration",
                 "isDefaultModelProvider": str(default_provider).removeprefix("custom:").lower() == str(source["key"]).lower(),
+                "routeFingerprint": route_fingerprint(entry, active_key_id=active_key_id),
                 **({"discoverOverride": override} if isinstance(override, bool) else {}),
-                **({"apiKeys": api_keys, "activeApiKeyId": active_key_id} if api_keys else {}),
+                **({"apiKeys": api_keys, "activeApiKeyId": active_key_id, "keyRotation": rotation} if api_keys or rotation != "manual" else {}),
             })
         return {"providers": rows, "globalConfigPath": self.config_path(), "projectConfigPath": self.config_path(workspace) if workspace else None, "defaultModel": str(default_provider) + "/" + str(default_model) if default_model else None}
 

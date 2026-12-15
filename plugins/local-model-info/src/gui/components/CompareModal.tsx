@@ -1,14 +1,61 @@
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
+import type { MountedSession } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, metrics, modelRef, toCSV } from "../../shared/explorer.js";
+import { StudioRpc } from "../../shared/rpc.js";
 import type { EnrichedModel } from "../../shared/types.js";
 import { formatCount, formatPrice, type StudioClientState } from "../services/studioStore.js";
 import { VerificationBadge } from "./VerificationBadge.js";
 
+interface ArenaEntry {
+  readonly status: "running" | "done" | "error";
+  readonly text?: string;
+  readonly latencyMs?: number;
+  readonly approxTokPerSec?: number;
+  readonly error?: string;
+}
+
 export function CompareModal(props: {
+  readonly session?: MountedSession;
   readonly store: StudioClientState;
   readonly models: readonly EnrichedModel[];
   readonly onClose: () => void;
 }) {
+  const [arenaPrompt, setArenaPrompt] = createSignal("");
+  const [arenaRunning, setArenaRunning] = createSignal(false);
+  const [arenaResults, setArenaResults] = createSignal<Record<string, ArenaEntry>>({});
+
+  async function runArena() {
+    const prompt = arenaPrompt().trim();
+    if (!prompt || !props.session || !props.models.length) return;
+    setArenaRunning(true);
+    const rpcClient = props.session.server.client.rpc(StudioRpc) as any;
+    const loc = { location: { directory: props.session.directory } };
+    const initial: Record<string, ArenaEntry> = {};
+    for (const m of props.models) initial[modelRef(m)] = { status: "running" };
+    setArenaResults(initial);
+    await Promise.all(
+      props.models.map(async (m) => {
+        const ref = modelRef(m);
+        const started = performance.now();
+        try {
+          const res = await rpcClient.generateText({ prompt, model: { providerID: m.providerID, id: m.id } }, loc);
+          const latencyMs = Math.max(1, Math.round(performance.now() - started));
+          if (res?.ok && typeof res.text === "string") {
+            const approxTokens = Math.max(1, Math.round(res.text.length / 4));
+            const approxTokPerSec = Math.round((approxTokens / (latencyMs / 1000)) * 10) / 10;
+            setArenaResults((prev) => ({ ...prev, [ref]: { status: "done", text: res.text, latencyMs, approxTokPerSec } }));
+          } else {
+            const msg = res?.error?.detail || res?.message || "Generation failed.";
+            setArenaResults((prev) => ({ ...prev, [ref]: { status: "error", latencyMs, error: msg } }));
+          }
+        } catch (err: any) {
+          const latencyMs = Math.max(1, Math.round(performance.now() - started));
+          setArenaResults((prev) => ({ ...prev, [ref]: { status: "error", latencyMs, error: err?.message || "Request failed." } }));
+        }
+      }),
+    );
+    setArenaRunning(false);
+  }
   const filters = () => props.store.filters();
   const workload = () => props.store.workload();
   const currency = () => filters().currency || "USD";
@@ -219,6 +266,71 @@ export function CompareModal(props: {
               </Show>
             </tbody>
           </table>
+
+          <Show when={props.session && props.models.length > 0}>
+            <div class="ms-card" style={{ "margin-top": "12px" }}>
+              <div class="ms-card-title">
+                <span>Live Side-by-Side Prompt Arena</span>
+                <span style={{ "font-size": "11px", "font-weight": 400, color: "var(--ms-muted)" }}>
+                  Parallel stateless run (does not modify chat history)
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "8px", "margin-top": "6px" }}>
+                <input
+                  type="text"
+                  class="ms-input"
+                  style={{ flex: "1" }}
+                  aria-label="Arena prompt"
+                  placeholder="Enter a prompt to test all compared models side-by-side…"
+                  value={arenaPrompt()}
+                  onInput={(e) => setArenaPrompt(e.currentTarget.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !arenaRunning()) void runArena(); }}
+                />
+                <button
+                  type="button"
+                  class="ms-btn ms-btn-sm ms-btn-primary"
+                  disabled={arenaRunning() || !arenaPrompt().trim()}
+                  onClick={() => void runArena()}
+                >
+                  {arenaRunning() ? "Running…" : "Run on all"}
+                </button>
+              </div>
+              <Show when={Object.keys(arenaResults()).length > 0}>
+                <div style={{ display: "grid", "grid-template-columns": `repeat(${Math.min(props.models.length, 4)}, minmax(0, 1fr))`, gap: "8px", "margin-top": "10px" }}>
+                  <For each={props.models}>
+                    {(m) => {
+                      const entry = () => arenaResults()[modelRef(m)];
+                      return (
+                        <div style={{ border: "1px solid var(--ms-border)", "border-radius": "6px", padding: "8px", display: "flex", "flex-direction": "column", gap: "4px", "min-width": 0 }}>
+                          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "4px", "font-size": "11.5px" }}>
+                            <strong style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{m.name}</strong>
+                            <Show when={entry()?.latencyMs != null}>
+                              <span class="ms-badge ms-badge-info">
+                                {entry()!.latencyMs}ms{entry()?.approxTokPerSec != null ? ` · ~${entry()!.approxTokPerSec} t/s` : ""}
+                              </span>
+                            </Show>
+                          </div>
+                          <Show when={entry()?.status === "running"}>
+                            <div style={{ "font-size": "11.5px", color: "var(--ms-muted)" }}>Generating…</div>
+                          </Show>
+                          <Show when={entry()?.status === "done"}>
+                            <pre style={{ margin: 0, "white-space": "pre-wrap", "overflow-wrap": "anywhere", "font-size": "11.5px", "max-height": "220px", overflow: "auto", "font-family": "inherit" }}>
+                              {entry()!.text}
+                            </pre>
+                          </Show>
+                          <Show when={entry()?.status === "error"}>
+                            <div class="ms-alert ms-alert-danger" style={{ "font-size": "11px" }}>
+                              {entry()!.error}
+                            </div>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
         </div>
       </div>
     </div>

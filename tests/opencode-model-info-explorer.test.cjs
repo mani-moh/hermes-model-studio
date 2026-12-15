@@ -557,3 +557,85 @@ test('matches newly verified Gemma 3 Instruct, Nemotron 3 Super/Ultra, and Mistr
     assert.equal(matchAnalysis({ id: negative, name: negative, providerID: 'p' }, records), null, negative);
   }
 });
+
+test('applyTaskScoring scores strictly from measured metrics and returns null when primary metric missing', () => {
+  const mk = (id, evals, speed, latency, input, output) => ({
+    id,
+    name: id,
+    providerID: 'p',
+    provider: 'P',
+    price: { input, output, currency: 'USD', source: 'Provider API' },
+    limit: { context: 128000, output: 8192 },
+    variants: [],
+    analysis: aa({ id: `aa-${id}`, slug: id, name: id, evaluations: evals, speed, latency }),
+  });
+  const coder = mk('coder', { [DEFAULT_BENCHMARK]: 80, artificial_analysis_coding_index: 92 }, 150, 0.5, 2, 6);
+  const cheap = mk('cheap', { [DEFAULT_BENCHMARK]: 75 }, 80, 1.0, 0, 0);
+  const missingSpeed = mk('slow-none', { [DEFAULT_BENCHMARK]: 90 }, null, null, 10, 30);
+
+  const codingScored = explorer.applyTaskScoring([coder, cheap], 'coding');
+  assert.ok(codingScored[0].smartScore > 80);
+  assert.equal(codingScored[1].smartScore, null); // missing coding_index must not be fabricated
+
+  const fastScored = explorer.applyTaskScoring([coder, missingSpeed], 'fast');
+  assert.ok(fastScored[0].smartScore > 50);
+  assert.equal(fastScored[1].smartScore, null); // missing speed must not be fabricated
+
+  const budgetScored = explorer.applyTaskScoring([coder, cheap, missingSpeed], 'budget');
+  assert.ok(budgetScored[1].smartScore > budgetScored[2].smartScore);
+});
+
+test('computeParetoFrontier flags only non-dominated (cost, score) models and paretoOnly filter respects it', () => {
+  const mk = (id, score, input, output) => ({
+    id,
+    name: id,
+    providerID: 'p',
+    provider: 'P',
+    price: { input, output, currency: 'USD', source: 'Provider API' },
+    limit: { context: 128000, output: 8192 },
+    variants: [],
+    analysis: aa({ id: `aa-${id}`, slug: id, name: id, evaluations: { [DEFAULT_BENCHMARK]: score } }),
+  });
+  const freeGood = mk('free-good', 60, 0, 0);
+  const dominated = mk('dominated', 55, 5, 10);
+  const midBest = mk('mid-best', 80, 2, 6);
+  const topBest = mk('top-best', 95, 10, 30);
+  const out = explorer.computeParetoFrontier([freeGood, dominated, midBest, topBest], { input: 1000, output: 500, currency: 'USD' });
+  const optimalIds = out.filter(m => m.isParetoOptimal).map(m => m.id).sort();
+  assert.deepEqual(optimalIds, ['free-good', 'mid-best', 'top-best']);
+  const filtered = explorer.filterModels(out, { paretoOnly: true });
+  assert.deepEqual(filtered.map(m => m.id).sort(), ['free-good', 'mid-best', 'top-best']);
+});
+
+test('groupModelsByCanonical collapses duplicate providers and picks verified/cheapest route first', () => {
+  const rec = aa({ id: 'aa-shared', slug: 'shared-1', name: 'Shared 1' });
+  const expensive = { id: 'vendor/shared-1', name: 'Shared 1', providerID: 'expensive', provider: 'Expensive', price: { input: 10, output: 20, currency: 'USD' }, limit: {}, variants: [], analysis: rec };
+  const cheap = { id: 'shared-1', name: 'Shared 1', providerID: 'cheap', provider: 'Cheap', price: { input: 1, output: 2, currency: 'USD' }, limit: {}, variants: [], analysis: rec };
+  const verified = { id: 'shared-1', name: 'Shared 1', providerID: 'verified', provider: 'Verified', price: { input: 3, output: 6, currency: 'USD' }, limit: {}, variants: [], analysis: rec };
+  const groups = explorer.groupModelsByCanonical([expensive, cheap, verified], { input: 1000, output: 500, currency: 'USD' }, DEFAULT_BENCHMARK, {
+    [explorer.modelRef(verified)]: { mismatch: 'match' },
+  });
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].providerCount, 3);
+  assert.equal(groups[0].representative.providerID, 'verified');
+  assert.deepEqual(groups[0].routes.map(r => r.providerID), ['verified', 'cheap', 'expensive']);
+});
+
+test('collectUnmatchedGroups ranks unmatched bare model IDs by provider frequency', () => {
+  const m = (providerID, id, matched = false) => ({
+    id, name: id, providerID, provider: providerID, price: {}, limit: {}, variants: [],
+    ...(matched ? { analysis: aa({ id: `aa-${id}`, slug: id }) } : {}),
+  });
+  const groups = explorer.collectUnmatchedGroups([
+    m('p1', 'org/mystery-x'),
+    m('p2', 'mystery-x:free'),
+    m('p3', 'mystery-x'),
+    m('p1', 'single-y'),
+    m('p1', 'known-z', true),
+  ]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].displayId, 'mystery-x');
+  assert.equal(groups[0].providerCount, 3);
+  assert.equal(groups[0].models.length, 3);
+  assert.equal(groups[1].displayId, 'single-y');
+});

@@ -1,5 +1,7 @@
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui";
+import { modelRef } from "../../shared/explorer.js";
 import type { CatalogModel } from "../../shared/types.js";
+import type { StudioClientState } from "./studioStore.js";
 
 async function computeSelectionKey(model: {
   readonly providerID: string;
@@ -19,9 +21,10 @@ export async function selectModelInComposer(options: {
   readonly model: CatalogModel;
   readonly variantIndex?: number | "";
   readonly signal?: AbortSignal;
+  readonly store?: Pick<StudioClientState, "recordRecentModel" | "setModelEffort">;
   readonly onSelected?: () => void;
 }): Promise<boolean> {
-  const { ctx, session, screen, model, variantIndex = "", signal, onSelected } = options;
+  const { ctx, session, screen, model, variantIndex = "", signal, store, onSelected } = options;
   const currentSession = ctx.sessions.current();
   if (currentSession && (currentSession.key !== session.key || currentSession.visit !== session.visit)) {
     ctx.toast.show({
@@ -89,7 +92,7 @@ export async function selectModelInComposer(options: {
       ...(variant === undefined ? {} : { variant }),
     });
     if (!selected) {
-      throw new Error(`Composer rejected ${trusted.providerID}/${trusted.id}.`);
+      throw new Error(`Model switch to ${trusted.providerID}/${trusted.id} was rejected or cancelled by the host session. If a run is active, wait for it to finish or confirm the switch prompt.`);
     }
     if (variant === undefined) {
       try {
@@ -98,6 +101,9 @@ export async function selectModelInComposer(options: {
         // best-effort when model has no variants
       }
     }
+    const ref = modelRef(model);
+    store?.recordRecentModel(ref);
+    store?.setModelEffort(ref, variant);
     onSelected?.();
     return true;
   } catch (err: any) {

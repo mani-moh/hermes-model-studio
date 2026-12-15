@@ -3,6 +3,7 @@ import { Portal, render } from "solid-js/web";
 import type { Context, MountedSession } from "@opencode/plugin/gui";
 import { host, pluginSettingsHref, writeClipboardText, type PluginContext } from "@hermes/plugin-sdk";
 import { CheckModelPopover } from "../gui/components/CheckModelPopover.js";
+import { QuickSwitcher } from "../gui/components/QuickSwitcher.js";
 import { SettingsPageView } from "../gui/components/SettingsPage.js";
 import { SidePanel } from "../gui/components/SidePanel.js";
 import { StudioDialog, type StudioTabId } from "../gui/components/StudioDialog.js";
@@ -25,6 +26,7 @@ export function createHermesStudio(plugin: PluginContext) {
   return createRoot(disposeRoot => {
     const bridge = createHermesHost(plugin);
     const [dialog, setDialog] = createSignal<{ readonly ownerKey: string; readonly tab: StudioTabId }>();
+    const [quickSwitcher, setQuickSwitcher] = createSignal<{ readonly ownerKey: string }>();
     const [confirmation, setConfirmation] = createSignal<ConfirmRequest>();
     // Key stores by (connectionId, profile, targetProfile, workspace) so switching chats
     // on the same Hermes profile never disposes catalog/AA/verification state or refetches.
@@ -135,6 +137,15 @@ export function createHermesStudio(plugin: PluginContext) {
       store(target);
       setDialog({ ownerKey: target.ownerKey, tab });
     }
+    function openQuickSwitcher(expectedSessionID?: string) {
+      const target = bridge.current();
+      if (!target || (expectedSessionID && target.sessionID !== expectedSessionID)) {
+        host.notify({ kind: "info", message: "Open and focus a live Hermes chat before switching models." });
+        return;
+      }
+      store(target);
+      setQuickSwitcher({ ownerKey: target.ownerKey });
+    }
     function openDock() {
       if (!bridge.current()) { open(); return; }
       if (!renderDock) return;
@@ -181,6 +192,7 @@ export function createHermesStudio(plugin: PluginContext) {
         const sameOwner = Boolean(target && prev && target.ownerKey === prev.ownerKey);
         if (!sameOwner) {
           setDialog(previous => (target && previous?.ownerKey === target.ownerKey) ? previous : undefined);
+          setQuickSwitcher(previous => (target && previous?.ownerKey === target.ownerKey) ? previous : undefined);
           confirmation()?.settle(false);
           if (prev) prev.cancelChecks();
           for (const [key, entry] of stores) {
@@ -243,8 +255,8 @@ export function createHermesStudio(plugin: PluginContext) {
     };
     plugin.onDispose(dispose);
 
-    return { bridge, current: bridge.current, store, context, dialog, confirmation, open, openDock,
-      close: () => setDialog(undefined), setDockRenderer: (render: () => any) => { renderDock = render; },
+    return { bridge, current: bridge.current, store, context, dialog, quickSwitcher, confirmation, open, openQuickSwitcher, openDock,
+      close: () => setDialog(undefined), closeQuickSwitcher: () => setQuickSwitcher(undefined), setDockRenderer: (render: () => any) => { renderDock = render; },
       subscribe: (listener: () => void) => { subscribers.add(listener); return () => subscribers.delete(listener); },
       track, dispose,
     };
@@ -282,6 +294,17 @@ export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
           screen={studio.current()!.screen}
           initialTab={dialog.tab}
           hostDialog={{ close: studio.close } as any}
+        />
+      </Show>
+    )}</Show>
+    <Show when={studio.quickSwitcher()} keyed>{qs => (
+      <Show when={studio.current()?.ownerKey === qs.ownerKey}>
+        <QuickSwitcher
+          ctx={studio.context(qs.ownerKey)}
+          session={studio.current()!.session}
+          screen={studio.current()!.screen}
+          store={studio.store(studio.current()!)}
+          onClose={studio.closeQuickSwitcher}
         />
       </Show>
     )}</Show>
@@ -343,6 +366,7 @@ function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
   const label = () => verificationLabel(state, ref()) ?? "Check model";
   return <div class="ms-root ms-hermes-composer" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setExpanded(false); } }}>
     <button type="button" class="ms-btn ms-btn-sm" onClick={() => props.studio.open()}>Model Studio</button>
+    <button type="button" class="ms-btn ms-btn-sm" title="Quick Switch Model (Ctrl+K)" onClick={() => props.studio.openQuickSwitcher(props.target.sessionID)}>Quick Switch</button>
     <Show when={active()}>
       <button type="button" class="ms-btn ms-btn-sm" aria-expanded={expanded()} aria-controls="ms-hermes-check-popover"
         title={active() ? `Verification for ${active()!.providerID}/${active()!.modelID}` : undefined} onClick={event => {

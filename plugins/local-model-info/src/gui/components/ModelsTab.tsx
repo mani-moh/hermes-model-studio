@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef, toCSV } from "../../shared/explorer.js";
-import type { EnrichedModel, ExplorerFilters } from "../../shared/types.js";
+import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
+import type { EnrichedModel, ExplorerFilters, TaskPreset } from "../../shared/types.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, type StudioClientState } from "../services/studioStore.js";
@@ -36,6 +36,13 @@ export function ModelsTab(props: {
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
   const [focusedIndex, setFocusedIndex] = createSignal(0);
   const [compareOpen, setCompareOpen] = createSignal(false);
+  const [unmatchedOpen, setUnmatchedOpen] = createSignal(false);
+  const [unmatchedQuery, setUnmatchedQuery] = createSignal("");
+  const [unmatchedTargetKey, setUnmatchedTargetKey] = createSignal<string | null>(null);
+  const [unmatchedAaQuery, setUnmatchedAaQuery] = createSignal("");
+  const [unmatchedAaId, setUnmatchedAaId] = createSignal("");
+  const [unmatchedSaving, setUnmatchedSaving] = createSignal(false);
+  const [expandedGroupKey, setExpandedGroupKey] = createSignal<string | null>(null);
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportHeight, setViewportHeight] = createSignal(560);
   const [sortStatusText, setSortStatusText] = createSignal("");
@@ -48,6 +55,77 @@ export function ModelsTab(props: {
   const models = () => props.store.filteredModels();
   const currency = () => filters().currency || "USD";
   const benchmark = () => filters().benchmark || DEFAULT_BENCHMARK;
+  const groupedMode = () => Boolean(filters().groupByModel);
+
+  const canonicalGroups = createMemo(() =>
+    groupedMode()
+      ? groupModelsByCanonical(models(), { ...workload(), currency: currency() }, benchmark(), props.store.verifications)
+      : [],
+  );
+  const groupByRepRef = createMemo(() => {
+    const map = new Map<string, ReturnType<typeof canonicalGroups>[number]>();
+    for (const g of canonicalGroups()) map.set(modelRef(g.representative), g);
+    return map;
+  });
+  const displayModels = createMemo<EnrichedModel[]>(() =>
+    groupedMode() ? canonicalGroups().map((g) => g.representative) : models(),
+  );
+
+  const unmatchedGroups = createMemo(() => collectUnmatchedGroups(props.store.rankedModels()));
+  const filteredUnmatchedGroups = createMemo(() => {
+    const q = unmatchedQuery().trim().toLowerCase();
+    const list = unmatchedGroups();
+    if (!q) return list.slice(0, 60);
+    return list.filter((g) => g.displayId.toLowerCase().includes(q) || g.key.includes(q)).slice(0, 60);
+  });
+  const aaPickOptions = createMemo(() => {
+    const byId = new Map<string, { id: string; name: string; slug: string; count: number }>();
+    for (const rec of props.store.analysis()?.models ?? []) {
+      const existing = byId.get(rec.id);
+      if (existing) existing.count++;
+      else byId.set(rec.id, { id: rec.id, name: rec.name, slug: rec.slug, count: 1 });
+    }
+    const q = unmatchedAaQuery().trim().toLowerCase();
+    return [...byId.values()]
+      .filter((o) => o.count === 1 && (!q || `${o.name} ${o.slug} ${o.id}`.toLowerCase().includes(q)))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 80);
+  });
+
+  const paretoPoints = createMemo(() => {
+    if (!filters().paretoOnly) return [];
+    const wl = { ...workload(), currency: currency() };
+    const bm = benchmark();
+    return displayModels()
+      .map((m) => {
+        const mv = metrics(m, wl, bm);
+        return mv.taskCost != null && mv.score != null ? { model: m, cost: mv.taskCost, score: mv.score } : null;
+      })
+      .filter((p): p is { model: EnrichedModel; cost: number; score: number } => p !== null)
+      .sort((a, b) => a.cost - b.cost || b.score - a.score);
+  });
+
+  async function handleBulkPinAA(group: ReturnType<typeof unmatchedGroups>[number]) {
+    const aaId = unmatchedAaId();
+    if (!aaId || !group.models.length) return;
+    setUnmatchedSaving(true);
+    try {
+      const batch = group.models.slice(0, 100).map((m) => ({ providerID: m.providerID, modelID: m.id, id: aaId }));
+      await props.store.updateSettings({ aaMatchBatch: batch });
+      props.ctx.toast.show({
+        variant: "success",
+        title: "Bulk AA match pinned",
+        description: `Pinned ${batch.length} route(s) of ${group.displayId} to ${aaId}.`,
+      });
+      setUnmatchedTargetKey(null);
+      setUnmatchedAaId("");
+      setUnmatchedAaQuery("");
+    } catch (err: any) {
+      props.ctx.toast.show({ variant: "error", title: "Bulk pin failed", description: err?.message || "Could not pin AA matches." });
+    } finally {
+      setUnmatchedSaving(false);
+    }
+  }
 
   const selectedModel = createMemo(() => {
     const ref = selectedRef();
@@ -115,7 +193,7 @@ export function ModelsTab(props: {
   });
 
   const visibleSlice = createMemo(() => {
-    const list = models();
+    const list = displayModels();
     const start = Math.max(0, Math.floor(scrollTop() / ROW_HEIGHT) - OVERSCAN);
     const visibleCount = Math.ceil(viewportHeight() / ROW_HEIGHT) + OVERSCAN * 2;
     const end = Math.min(list.length, start + visibleCount);
@@ -138,6 +216,17 @@ export function ModelsTab(props: {
   const mathBenchmark = createMemo(() =>
     benchmarkOptions().find((b) => /math/i.test(b.id))?.id ?? null,
   );
+
+  function applySmartPreset(preset: TaskPreset) {
+    props.store.setFilters((prev) => ({
+      ...prev,
+      currency: currency(),
+      benchmark: DEFAULT_BENCHMARK,
+      taskPreset: prev.taskPreset === preset ? undefined : preset,
+      sort: prev.taskPreset === preset ? "score" : "smartScore",
+      sortDirection: "desc",
+    }));
+  }
 
   function applyPreset(preset: "all" | "free" | "verified" | "mismatch" | "intel" | "value" | "coding" | "math" | "fast" | "context") {
     const base: ExplorerFilters = { currency: currency(), benchmark: DEFAULT_BENCHMARK };
@@ -192,7 +281,7 @@ export function ModelsTab(props: {
   function handleTableKeyDown(e: KeyboardEvent) {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
-    const list = models();
+    const list = displayModels();
     if (!list.length) return;
 
     if (e.key === "/") {
@@ -400,6 +489,37 @@ export function ModelsTab(props: {
             >
               128k+
             </button>
+            <button
+              type="button"
+              class="ms-chip-btn"
+              aria-pressed={Boolean(filters().paretoOnly)}
+              title="Only models on the price-vs-intelligence Pareto frontier"
+              onClick={() => patchFilter({ paretoOnly: !filters().paretoOnly, sort: !filters().paretoOnly ? "score" : filters().sort })}
+            >
+              ✦ Pareto
+            </button>
+          </div>
+          <div style={{ "margin-top": "8px", "font-size": "10.5px", color: "var(--ms-muted)", "font-weight": 600 }}>
+            Smart Rank (composite)
+          </div>
+          <div class="ms-chip-wrap" style={{ "margin-top": "4px" }}>
+            {(
+              [
+                ["coding", "Coding"],
+                ["reasoning", "Reasoning"],
+                ["fast", "Fast"],
+                ["budget", "Budget"],
+              ] as const
+            ).map(([presetId, label]) => (
+              <button
+                type="button"
+                class="ms-chip-btn"
+                aria-pressed={filters().taskPreset === presetId}
+                onClick={() => applySmartPreset(presetId)}
+              >
+                ⚡ {label}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -720,16 +840,83 @@ export function ModelsTab(props: {
             <option value="latency">Sort: AA Latency ↑</option>
             <option value="taskCost">Sort: Est. task cost ↑</option>
             <option value="costPerPoint">Sort: Cost / Index pt ↑</option>
+            <option value="smartScore">Sort: Smart Rank ↓</option>
           </select>
+
+          <button
+            type="button"
+            class="ms-btn ms-btn-sm"
+            aria-pressed={groupedMode()}
+            title="Collapse duplicate models across providers into one best-route row"
+            onClick={() => patchFilter({ groupByModel: !groupedMode() })}
+          >
+            {groupedMode() ? "Grouped" : "Group"}
+          </button>
+
+          <Show when={(props.store.analysis()?.models.length ?? 0) > 0 && unmatchedGroups().length > 0}>
+            <button
+              type="button"
+              class="ms-btn ms-btn-sm"
+              title="Bulk-pin unmatched models across all providers"
+              onClick={() => setUnmatchedOpen(true)}
+            >
+              Unmatched AA ({unmatchedGroups().length})
+            </button>
+          </Show>
 
           <button type="button" class="ms-btn ms-btn-sm" onClick={exportCSV}>
             Export CSV
           </button>
         </div>
 
+        <Show when={filters().paretoOnly && paretoPoints().length > 1}>
+          <div class="ms-status-strip" style={{ "flex-direction": "column", "align-items": "stretch", gap: "4px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between", "font-size": "11px" }}>
+              <strong>✦ Pareto Frontier ({paretoPoints().length} non-dominated models — Cost vs Score)</strong>
+              <span style={{ color: "var(--ms-muted)" }}>Click a point to inspect</span>
+            </div>
+            {(() => {
+              const pts = paretoPoints();
+              const maxCost = Math.max(...pts.map((p) => p.cost), 1e-6);
+              const scores = pts.map((p) => p.score);
+              const minScore = Math.min(...scores);
+              const maxScore = Math.max(...scores, minScore + 1);
+              const w = 520;
+              const h = 76;
+              const pad = 12;
+              const coords = pts.map((p) => ({
+                ...p,
+                x: pad + (Math.log1p(p.cost * 1_000_000) / Math.log1p(maxCost * 1_000_000)) * (w - pad * 2),
+                y: h - pad - ((p.score - minScore) / (maxScore - minScore)) * (h - pad * 2),
+              }));
+              const line = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+              return (
+                <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "76px", display: "block" }} role="img" aria-label="Pareto frontier chart">
+                  <polyline fill="none" stroke="var(--ms-accent, #3b82f6)" stroke-width="1.5" points={line} />
+                  <For each={coords}>
+                    {(c) => (
+                      <circle
+                        cx={c.x}
+                        cy={c.y}
+                        r="4"
+                        fill="var(--ms-success-fg, #22c55e)"
+                        style={{ cursor: "pointer" }}
+                        onClick={() => setSelectedRef(modelRef(c.model))}
+                      >
+                        <title>{`${c.model.name} (${c.model.providerID}) · Score ${c.score} · Est. ${formatPrice(c.cost, currency())}`}</title>
+                      </circle>
+                    )}
+                  </For>
+                </svg>
+              );
+            })()}
+          </div>
+        </Show>
+
         <div class="ms-status-strip">
           <span>
-            Showing <strong>{models().length.toLocaleString()}</strong> of{" "}
+            Showing <strong>{displayModels().length.toLocaleString()}</strong>
+            {groupedMode() ? ` unique (${models().length.toLocaleString()} routes)` : ""} of{" "}
             {(props.store.catalog()?.models.length ?? 0).toLocaleString()} models ·{" "}
             {aaMatchedCount().toLocaleString()} AA matched ·{" "}
             {aaScoredCount().toLocaleString()} with Intelligence Index score
@@ -748,7 +935,7 @@ export function ModelsTab(props: {
           aria-labelledby="ms-models-caption"
           onScroll={onScroll}
         >
-          <table class="ms-table" aria-rowcount={models().length}>
+          <table class="ms-table" aria-rowcount={displayModels().length}>
             <caption id="ms-models-caption" class="ms-sr-only">
               Models catalog with pricing, context limits, Artificial Analysis benchmarks, and Dubias verification
             </caption>
@@ -826,7 +1013,7 @@ export function ModelsTab(props: {
             </thead>
             <tbody>
               <Show
-                when={models().length > 0}
+                when={displayModels().length > 0}
                 fallback={
                   <tr>
                     <td colSpan={6} style={{ padding: "36px 16px", "text-align": "center", color: "var(--ms-muted)" }}>
@@ -855,6 +1042,8 @@ export function ModelsTab(props: {
                     const checkProg = () => props.store.activeChecks[rowRef];
                     const caps = capabilities(model);
                     const aaScore = metrics(model, undefined, benchmark()).score;
+                    const group = () => (groupedMode() ? groupByRepRef().get(rowRef) : undefined);
+                    const isExpanded = () => Boolean(group() && expandedGroupKey() === group()!.key);
                     const initials = model.provider
                       .split(/\s+/)
                       .filter(Boolean)
@@ -864,6 +1053,7 @@ export function ModelsTab(props: {
                       .toUpperCase() || "?";
 
                     return (
+                      <>
                       <tr
                         class="ms-row"
                         aria-rowindex={rowIndex() + 1}
@@ -886,6 +1076,23 @@ export function ModelsTab(props: {
                                 </span>
                                 <Show when={isConfirmedFreeModel(model)}>
                                   <span class="ms-badge ms-badge-success">Free</span>
+                                </Show>
+                                <Show when={model.isParetoOptimal}>
+                                  <span class="ms-badge ms-badge-info" title="Pareto-optimal price vs intelligence">✦</span>
+                                </Show>
+                                <Show when={(group()?.routes.length ?? 0) > 1}>
+                                  <button
+                                    type="button"
+                                    class="ms-badge ms-badge-info"
+                                    style={{ border: "none", cursor: "pointer" }}
+                                    title={`Show all ${group()!.routes.length} provider routes`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setExpandedGroupKey((cur) => (cur === group()!.key ? null : group()!.key));
+                                    }}
+                                  >
+                                    +{group()!.routes.length - 1} routes
+                                  </button>
                                 </Show>
                                 <VerificationBadge record={verification()} progress={checkProg()} compact />
                               </div>
@@ -919,6 +1126,11 @@ export function ModelsTab(props: {
                             fallback={<span style={{ color: "var(--ms-faint)" }}>—</span>}
                           >
                             <div style={{ display: "flex", "align-items": "center", gap: "5px", "flex-wrap": "wrap" }}>
+                              <Show when={filters().taskPreset && model.smartScore != null}>
+                                <span class="ms-badge ms-badge-info" title={`Smart Rank (${filters().taskPreset}): ${model.smartScore}/100`}>
+                                  ⚡{model.smartScore}
+                                </span>
+                              </Show>
                               <Show when={model.ratingTier}>
                                 <span
                                   class={`ms-badge ${model.ratingTier === "S" || model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}
@@ -979,6 +1191,7 @@ export function ModelsTab(props: {
                                   session: props.session,
                                   screen: props.screen,
                                   model,
+                                  store: props.store,
                                   onSelected: props.onUsed,
                                 })
                               }
@@ -988,6 +1201,51 @@ export function ModelsTab(props: {
                           </div>
                         </td>
                       </tr>
+                      <Show when={isExpanded() && group()}>
+                        <tr style={{ background: "var(--ms-bg-layer)" }}>
+                          <td colSpan={6} style={{ padding: "8px 14px" }}>
+                            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+                              <div style={{ "font-size": "11px", "font-weight": 600, color: "var(--ms-muted)" }}>
+                                All routes for {model.name} ({group()!.routes.length})
+                              </div>
+                              <For each={group()!.routes}>
+                                {(route) => (
+                                  <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "font-size": "11.5px", padding: "3px 6px", "border-radius": "4px", border: "1px solid var(--ms-border)" }}>
+                                    <span style={{ "font-family": "var(--ms-font-mono)" }}>
+                                      <strong>{route.providerID}</strong>/{route.id}
+                                    </span>
+                                    <span style={{ color: "var(--ms-muted)" }}>
+                                      In {formatPrice(route.price.input, route.price.currency)} · Out {formatPrice(route.price.output, route.price.currency)}
+                                    </span>
+                                    <div style={{ display: "flex", gap: "4px" }}>
+                                      <button type="button" class="ms-btn ms-btn-ghost ms-btn-sm" onClick={() => setSelectedRef(modelRef(route))}>
+                                        Inspect
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="ms-btn ms-btn-primary ms-btn-sm"
+                                        onClick={() =>
+                                          void selectModelInComposer({
+                                            ctx: props.ctx,
+                                            session: props.session,
+                                            screen: props.screen,
+                                            model: route,
+                                            store: props.store,
+                                            onSelected: props.onUsed,
+                                          })
+                                        }
+                                      >
+                                        Use
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          </td>
+                        </tr>
+                      </Show>
+                      </>
                     );
                   }}
                 </For>
@@ -1056,10 +1314,96 @@ export function ModelsTab(props: {
       {/* Compare Modal Overlay */}
       <Show when={compareOpen()}>
         <CompareModal
+          session={props.session}
           store={props.store}
           models={comparedModels()}
           onClose={() => setCompareOpen(false)}
         />
+      </Show>
+
+      {/* Bulk AA Unmatched Queue Modal */}
+      <Show when={unmatchedOpen()}>
+        <div class="ms-submodal-backdrop" onClick={(e) => e.target === e.currentTarget && setUnmatchedOpen(false)}>
+          <div class="ms-submodal" role="region" aria-label="Unmatched AA Queue" style={{ "max-width": "720px" }}>
+            <div class="ms-header">
+              <div style={{ "font-weight": 600 }}>Unmatched AA Queue ({unmatchedGroups().length} model groups)</div>
+              <button type="button" class="ms-btn ms-btn-sm ms-btn-primary" onClick={() => setUnmatchedOpen(false)}>
+                Done
+              </button>
+            </div>
+            <div style={{ padding: "12px", display: "flex", "flex-direction": "column", gap: "8px", "max-height": "70vh", overflow: "auto" }}>
+              <input
+                type="search"
+                class="ms-input"
+                placeholder="Filter unmatched model IDs…"
+                value={unmatchedQuery()}
+                onInput={(e) => setUnmatchedQuery(e.currentTarget.value)}
+              />
+              <For each={filteredUnmatchedGroups()}>
+                {(g) => {
+                  const isOpen = () => unmatchedTargetKey() === g.key;
+                  return (
+                    <div class="ms-card" style={{ padding: "8px 10px" }}>
+                      <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+                        <div>
+                          <strong style={{ "font-family": "var(--ms-font-mono)", "font-size": "12px" }}>{g.displayId}</strong>
+                          <span class="ms-badge ms-badge-info" style={{ "margin-left": "6px" }}>
+                            {g.models.length} route{g.models.length === 1 ? "" : "s"} · {g.providerCount} provider{g.providerCount === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          class="ms-btn ms-btn-sm"
+                          onClick={() => {
+                            if (isOpen()) setUnmatchedTargetKey(null);
+                            else {
+                              setUnmatchedTargetKey(g.key);
+                              setUnmatchedAaQuery(g.displayId.split(/[-_]/).slice(0, 2).join(" "));
+                              setUnmatchedAaId("");
+                            }
+                          }}
+                        >
+                          {isOpen() ? "Cancel" : "Pin AA…"}
+                        </button>
+                      </div>
+                      <Show when={isOpen()}>
+                        <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px" }}>
+                          <input
+                            type="search"
+                            class="ms-input"
+                            placeholder="Search Artificial Analysis model…"
+                            value={unmatchedAaQuery()}
+                            onInput={(e) => setUnmatchedAaQuery(e.currentTarget.value)}
+                          />
+                          <select
+                            class="ms-select"
+                            value={unmatchedAaId()}
+                            onChange={(e) => setUnmatchedAaId(e.currentTarget.value)}
+                          >
+                            <option value="">Select AA benchmark entry…</option>
+                            <For each={aaPickOptions()}>
+                              {(opt) => <option value={opt.id}>{opt.name} ({opt.slug})</option>}
+                            </For>
+                          </select>
+                          <div style={{ display: "flex", "justify-content": "flex-end" }}>
+                            <button
+                              type="button"
+                              class="ms-btn ms-btn-sm ms-btn-primary"
+                              disabled={unmatchedSaving() || !unmatchedAaId()}
+                              onClick={() => void handleBulkPinAA(g)}
+                            >
+                              {unmatchedSaving() ? "Pinning…" : `Pin for all ${Math.min(g.models.length, 100)} route(s)`}
+                            </button>
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </div>
+        </div>
       </Show>
     </div>
   );

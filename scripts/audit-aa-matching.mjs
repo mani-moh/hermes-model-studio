@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import pkg from '../plugins/local-model-info/explorer.cjs';
 const { DEFAULT_BENCHMARK, matchAnalysis } = pkg;
+
+const aliasTable = JSON.parse(
+  fs.readFileSync(new URL('../plugins/local-model-info/src/shared/aa-aliases.json', import.meta.url), 'utf8'),
+);
+const aliasKeys = Object.keys(aliasTable);
+assert.ok(aliasKeys.length >= 25, 'aa-aliases.json should contain verified aliases');
+for (const [k, v] of Object.entries(aliasTable)) {
+  assert.equal(typeof k, 'string');
+  assert.equal(typeof v, 'string');
+  assert.ok(k.trim().length > 0 && v.trim().length > 0, `empty alias entry: ${k}`);
+  assert.notEqual(k, v, `self-alias: ${k}`);
+  assert.ok(!(v in aliasTable), `chained alias not allowed: ${k} -> ${v}`);
+}
 
 const record = (id, overrides = {}) => ({
   id,

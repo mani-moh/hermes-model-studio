@@ -21,8 +21,9 @@ function ComposerSurface(props: { studio: HermesStudio }) {
   return createElement(SolidSurface, { ...props, surface: "composer", sessionID: sessionId });
 }
 
-const commands: ReadonlyArray<{ id: string; title: string; tab?: StudioTabId }> = [
+const commands: ReadonlyArray<{ id: string; title: string; tab?: StudioTabId; quick?: boolean }> = [
   { id: "models-info", title: "Open Model Studio", tab: "models" },
+  { id: "quick-switch", title: "Quick Switch Model", quick: true },
   { id: "add-provider", title: "Manage / Add OpenAI-compatible provider", tab: "providers" },
   { id: "remove-provider", title: "Remove custom provider", tab: "providers" },
   { id: "verify-model", title: "Verify models (Dubias)", tab: "verification" },
@@ -42,18 +43,18 @@ const plugin: HermesPlugin = {
       ctx.register({ id: "studio", area: COMPOSER_AREAS.top, render: () => createElement(ComposerSurface, { studio }) }),
     ];
     for (const command of commands) {
-      const run = () => command.tab ? studio.open(command.tab) : studio.openDock();
+      const run = () => command.quick ? studio.openQuickSwitcher() : command.tab ? studio.open(command.tab) : studio.openDock();
       disposers.push(ctx.register({ id: command.id, area: PALETTE_AREA,
         data: { id: `model-studio.${command.id}`, label: command.title, keywords: ["model", "studio", "provider", "verification", `/${command.id}`], run } }));
       disposers.push(ctx.register({ id: command.id, area: KEYBINDS_AREA, data: { id: `model-studio.${command.id}`, label: command.title,
-        category: "Model Studio", defaults: command.id === "models-info" ? ["mod+shift+m"] : command.id === "dock-side" ? ["mod+alt+m"] : [], run } }));
+        category: "Model Studio", defaults: command.id === "models-info" ? ["mod+shift+m"] : command.id === "quick-switch" ? ["mod+k"] : command.id === "dock-side" ? ["mod+alt+m"] : [], run } }));
     }
     disposers.push(ctx.register({ id: "commands", area: COMPOSER_AREAS.middleware, data: {
       handler: (draft: { text: string; attachments?: unknown[] }) => {
         if (draft.attachments?.length) return draft;
         const command = commands.find(item => draft.text.trim() === `/${item.id}`);
         if (!command) return draft;
-        if (command.tab) studio.open(command.tab); else studio.openDock();
+        if (command.quick) studio.openQuickSwitcher(); else if (command.tab) studio.open(command.tab); else studio.openDock();
         return null;
       },
     } }));

@@ -3,7 +3,9 @@ import { createStore, reconcile } from "solid-js/store";
 import type { Context, MountedSession, ServerRef } from "@opencode/plugin/gui";
 import {
   DEFAULT_BENCHMARK,
+  applyTaskScoring,
   buildAAIndex,
+  computeParetoFrontier,
   filterModels,
   matchAnalysis,
   modelRef,
@@ -13,6 +15,7 @@ import { StudioRpc } from "../../shared/rpc.js";
 import type { ModelEndpointInfo, ModelEndpointMode } from "../../shared/endpoints.js";
 import type {
   AAResponse,
+  BridgeHealthResponse,
   CatalogModel,
   CatalogResponse,
   CcfpResult,
@@ -22,6 +25,7 @@ import type {
   ExplorerFilters,
   ManagedProviderInfo,
   ProviderKeyResult,
+  ProviderKeyRotationMode,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
@@ -77,11 +81,14 @@ export interface StudioClientState {
   readonly analysisStatus: () => string;
   readonly providersData: () => ProvidersListResponse | null;
   readonly providersLoading: () => boolean;
+  readonly bridgeHealth: () => BridgeHealthResponse | null;
+  readonly bridgeHealthLoading: () => boolean;
   readonly settings: () => StudioSettings;
   readonly verifications: Readonly<Record<string, VerificationRecord>>;
   readonly styleBank: () => StyleTemplate[];
   readonly activeChecks: Readonly<Record<string, CheckProgress>>;
   readonly favorites: () => string[];
+  readonly recentModels: () => string[];
   readonly compared: () => string[];
   readonly filters: () => ExplorerFilters;
   readonly workload: () => WorkloadConfig;
@@ -92,12 +99,16 @@ export interface StudioClientState {
   loadCatalog: (refresh?: boolean) => Promise<void>;
   loadAnalysis: (refresh?: boolean) => Promise<void>;
   loadProviders: () => Promise<void>;
+  loadBridgeHealth: () => Promise<void>;
   loadVerifications: () => Promise<void>;
   loadStyleBank: () => Promise<void>;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: SettingsUpdatePatch) => Promise<StudioSettings>;
   connectAnalysis: (key: string) => Promise<{ readonly connected: boolean; readonly status?: string }>;
   toggleFavorite: (ref: string) => void;
+  recordRecentModel: (ref: string) => void;
+  getModelEffort: (ref: string) => string | undefined;
+  setModelEffort: (ref: string, effort: string | undefined) => void;
   toggleCompare: (ref: string) => { readonly ok: boolean; readonly reason?: string };
   clearCompare: () => void;
   setFilters: (next: ExplorerFilters | ((prev: ExplorerFilters) => ExplorerFilters)) => void;
@@ -118,6 +129,10 @@ export interface StudioClientState {
   addProviderKey: (input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) => Promise<ProviderKeyResult>;
   selectProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
   removeProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
+  importProviderKeys: (input: { readonly providerID: string; readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>; readonly activateFirst?: boolean }) => Promise<ProviderKeyResult>;
+  testAllProviderKeys: (input: { readonly providerID: string }) => Promise<ProviderKeyResult>;
+  rotateProviderKey: (input: { readonly providerID: string; readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed"; readonly cooldownSeconds?: number }) => Promise<ProviderKeyResult>;
+  setProviderKeyPolicy: (input: { readonly providerID: string; readonly rotation: ProviderKeyRotationMode }) => Promise<ProviderKeyResult>;
   saveProvider: (input: {
     readonly providerID: string;
     readonly baseURL: string;
@@ -166,16 +181,32 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const client = sessionLike.server.client.rpc(StudioRpc) as any;
   const locationOpt = { location: { directory: sessionLike.directory } };
   const favKey = `local-model-info:favorites:${sessionLike.server.id ?? ""}:${sessionLike.directory}`;
+  const recentKey = `local-model-info:recent:${sessionLike.server.id ?? ""}`;
+  const effortKey = `local-model-info:efforts:${sessionLike.server.id ?? ""}`;
   const hostPreferences = (sessionLike.server.client as unknown as {
     readonly studioPreferences?: { get(): Promise<{ favorites: string[] }>; set(input: { favorites: string[] }): Promise<unknown> };
   }).studioPreferences;
 
   let initialFavs: string[] = [];
+  let initialRecent: string[] = [];
+  let savedEfforts: Record<string, string> = {};
   try {
     const parsed = JSON.parse(localStorage.getItem(favKey) ?? "[]");
     if (Array.isArray(parsed)) initialFavs = parsed.filter((r): r is string => typeof r === "string").slice(0, 2000);
   } catch {
     initialFavs = [];
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(recentKey) ?? "[]");
+    if (Array.isArray(parsed)) initialRecent = parsed.filter((r): r is string => typeof r === "string").slice(0, 12);
+  } catch {
+    initialRecent = [];
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(effortKey) ?? "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) savedEfforts = parsed;
+  } catch {
+    savedEfforts = {};
   }
 
   const [catalog, setCatalog] = createSignal<CatalogResponse | null>(null);
@@ -186,11 +217,14 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const [analysisStatus, setAnalysisStatus] = createSignal("AA not loaded");
   const [providersData, setProvidersData] = createSignal<ProvidersListResponse | null>(null);
   const [providersLoading, setProvidersLoading] = createSignal(false);
+  const [bridgeHealth, setBridgeHealth] = createSignal<BridgeHealthResponse | null>(null);
+  const [bridgeHealthLoading, setBridgeHealthLoading] = createSignal(false);
   const [settings, setSettings] = createSignal<StudioSettings>(DEFAULT_SETTINGS);
   const [verifications, setVerifications] = createStore<Record<string, VerificationRecord>>({});
   const [styleBank, setStyleBank] = createSignal<StyleTemplate[]>([...SEED_STYLE_TEMPLATES]);
   const [activeChecks, setActiveChecks] = createStore<Record<string, CheckProgress>>({});
   const [favorites, setFavorites] = createSignal<string[]>(initialFavs);
+  const [recentModels, setRecentModels] = createSignal<string[]>(initialRecent);
   let favoritesEdited = false;
   let favoritesQueue: Promise<unknown> = Promise.resolve();
   if (hostPreferences) {
@@ -253,7 +287,11 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   const rankedModels = createMemo<EnrichedModel[]>(() => {
     const f = filters();
-    return rankModels(enrichedModels(), f.benchmark || DEFAULT_BENCHMARK, f.scoreOrder || "high");
+    const wl = { ...workload(), currency: f.currency || "USD" };
+    const benchmark = f.benchmark || DEFAULT_BENCHMARK;
+    const ranked = rankModels(enrichedModels(), benchmark, f.scoreOrder || "high");
+    const scored = applyTaskScoring(ranked, f.taskPreset, wl);
+    return computeParetoFrontier(scored, wl, benchmark);
   });
 
   const filteredModels = createMemo<EnrichedModel[]>(() => {
@@ -460,6 +498,44 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     } finally {
       setProvidersLoading(false);
     }
+  }
+
+  async function loadBridgeHealth() {
+    if (typeof client.bridgeHealth !== "function") return;
+    setBridgeHealthLoading(true);
+    try {
+      const res = (await client.bridgeHealth({}, locationOpt)) as BridgeHealthResponse;
+      if (res && Array.isArray(res.bridges)) setBridgeHealth(res);
+    } catch {
+      // ignore
+    } finally {
+      setBridgeHealthLoading(false);
+    }
+  }
+
+  function recordRecentModel(ref: string) {
+    if (!ref) return;
+    setRecentModels((prev) => {
+      const next = [ref, ...prev.filter((item) => item !== ref)].slice(0, 12);
+      try { localStorage.setItem(recentKey, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }
+
+  function getModelEffort(ref: string): string | undefined {
+    const val = savedEfforts[ref];
+    return typeof val === "string" && val ? val : undefined;
+  }
+
+  function setModelEffort(ref: string, effort: string | undefined) {
+    if (!ref) return;
+    if (effort) savedEfforts = { ...savedEfforts, [ref]: effort };
+    else {
+      const next = { ...savedEfforts };
+      delete next[ref];
+      savedEfforts = next;
+    }
+    try { localStorage.setItem(effortKey, JSON.stringify(savedEfforts)); } catch { /* ignore */ }
   }
 
   async function connectAnalysis(key: string) {
@@ -796,6 +872,38 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     return res;
   }
 
+  async function importProviderKeys(input: {
+    readonly providerID: string;
+    readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>;
+    readonly activateFirst?: boolean;
+  }) {
+    const res = (await client.providerKeysImport(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function testAllProviderKeys(input: { readonly providerID: string }) {
+    const res = (await client.providerKeysTestAll(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function rotateProviderKey(input: {
+    readonly providerID: string;
+    readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed";
+    readonly cooldownSeconds?: number;
+  }) {
+    const res = (await client.providerKeyRotate(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function setProviderKeyPolicy(input: { readonly providerID: string; readonly rotation: ProviderKeyRotationMode }) {
+    const res = (await client.providerKeyPolicySet(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
   async function saveProvider(input: {
     readonly providerID: string;
     readonly baseURL: string;
@@ -888,11 +996,14 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     analysisStatus,
     providersData,
     providersLoading,
+    bridgeHealth,
+    bridgeHealthLoading,
     settings,
     verifications,
     styleBank,
     activeChecks,
     favorites,
+    recentModels,
     compared,
     filters,
     workload,
@@ -903,12 +1014,16 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     loadCatalog,
     loadAnalysis,
     loadProviders,
+    loadBridgeHealth,
     loadVerifications,
     loadStyleBank,
     loadSettings,
     updateSettings,
     connectAnalysis,
     toggleFavorite,
+    recordRecentModel,
+    getModelEffort,
+    setModelEffort,
     toggleCompare,
     clearCompare,
     setFilters,
@@ -922,6 +1037,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     addProviderKey,
     selectProviderKey,
     removeProviderKey,
+    importProviderKeys,
+    testAllProviderKeys,
+    rotateProviderKey,
+    setProviderKeyPolicy,
     saveProvider,
     removeProvider,
     refreshProviders,

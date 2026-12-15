@@ -5,10 +5,12 @@ import type {
   EnrichedModel,
   ExplorerFilters,
   ModelMetrics,
+  TaskPreset,
   VerificationRecord,
   WorkloadConfig,
 } from "./types.js";
 import { isConfirmedFreeModel } from "./verification.js";
+import aliasTable from "./aa-aliases.json" with { type: "json" };
 
 export const DEFAULT_BENCHMARK = "artificial_analysis_intelligence_index";
 
@@ -96,40 +98,8 @@ const stripTrailingWrappers = (value: string): string => {
 const suffixOf = (value: string): string => stripTrailingWrappers(value.slice(value.lastIndexOf("/") + 1));
 
 // Verified provider spellings whose date-like segment is not a version
-// (public source metadata); kept explicit instead of guessing at dates.
-const verifiedIdentityAliases = new Map([
-  ["mistral-small-2603", "mistral-small-4"],
-  ["mistral-small-24b-instruct-2501", "mistral-small-3"],
-  ["mistral-small-3-1-24b-instruct", "mistral-small-3-1"],
-  ["mistral-small-3-2-24b-instruct", "mistral-small-3-2"],
-  ["mistral-large-2512", "mistral-large-3"],
-  ["gemma-3-27b-it", "gemma-3-27b"],
-  ["gemma-3-12b-it", "gemma-3-12b"],
-  ["gemma-3-4b-it", "gemma-3-4b"],
-  ["gemma-4-31b-it", "gemma-4-31b"],
-  ["gemma-4-26b-a4b-it", "gemma-4-26b-a4b"],
-  ["gemma-4-e4b-it", "gemma-4-e4b"],
-  ["nemotron-3-super-120b-a12b", "nvidia-nemotron-3-super-120b-a12b"],
-  ["nemotron-3-super-120b-a12b-bf16", "nvidia-nemotron-3-super-120b-a12b"],
-  ["nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
-  ["nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
-  ["nvidia-nemotron-3-5-lightning-30b-a3b", "nemotron-3-5-lightning"],
-  ["nvidia-nemotron-3-5-lightning-30b-a3b-bf16", "nemotron-3-5-lightning"],
-  ["nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
-  ["nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
-  ["nvidia-nemotron-3-5-super-vl-120b-a12b", "nemotron-3-5-super-vl"],
-  ["nvidia-nemotron-3-5-super-vl-120b-a12b-bf16", "nemotron-3-5-super-vl"],
-  ["nemotron-3-ultra", "nvidia-nemotron-3-ultra-550b-a55b"],
-  ["nemotron-3-ultra-550b-a55b", "nvidia-nemotron-3-ultra-550b-a55b"],
-  ["nemotron-3-ultra-550b-a55b-bf16", "nvidia-nemotron-3-ultra-550b-a55b"],
-  ["hy4", "tencent-hy4"],
-  ["hy4-flash", "tencent-hy4-flash"],
-  ["lfm-3-1-7b", "lfm3-1-7b"],
-  ["ergo-1-0", "amazon-ergo"],
-  ["amazon-ergo-1-0", "amazon-ergo"],
-  ["muse-glimmer-30b", "muse-glimmer"],
-  ["beam-1-0-501b-a23b", "reflection-beam"],
-]);
+// (public source metadata); stored in aa-aliases.json for data-driven auditing.
+export const verifiedIdentityAliases: ReadonlyMap<string, string> = new Map(Object.entries(aliasTable));
 
 function identityTokens(value: unknown): IdentityProfile {
   const str = String(value ?? "");
@@ -631,6 +601,8 @@ export function filterModels<T extends EnrichedModel>(
       case "taskCost":
       case "costPerPoint":
         return value[sortForDecorate];
+      case "smartScore":
+        return model.smartScore;
       default:
         return model.name ?? model.id;
     }
@@ -673,6 +645,7 @@ export function filterModels<T extends EnrichedModel>(
     if (filters.matched === "scored" && (!aa || !finite(value.score))) return false;
     if (filters.matched === "unscored" && (!aa || finite(value.score))) return false;
     if (filters.freeOnly && !isConfirmedFreeModel(model)) return false;
+    if (filters.paretoOnly && model.isParetoOptimal !== true) return false;
     if (filters.verification && verifications) {
       const rec = verifications[ref];
       if (filters.verification === "verified" && !(rec?.label && Number.isFinite(rec.probability))) return false;
@@ -709,7 +682,7 @@ export function filterModels<T extends EnrichedModel>(
 
   const sort = filters.sort || "name";
   const defaultDesc =
-    ["speed", "context", "release"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
+    ["speed", "context", "release", "smartScore"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
   const descending = filters.sortDirection ? filters.sortDirection === "desc" : defaultDesc;
 
   const isScoreGroupSort = sort === "score" || sort === "costPerPoint";
@@ -817,4 +790,225 @@ export function toCSV(
         .join(","),
     )
     .join("\r\n");
+}
+
+function clamp01(value: number): number {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function weightedAverage(parts: ReadonlyArray<readonly [number | null | undefined, number]>): number | null {
+  let num = 0;
+  let den = 0;
+  for (const [val, weight] of parts) {
+    if (finite(val) && weight > 0) {
+      num += val * weight;
+      den += weight;
+    }
+  }
+  return den > 0 ? Math.round((num / den) * 10) / 10 : null;
+}
+
+/**
+ * Composite task-aware score (0-100) computed strictly from measured AA/price metrics.
+ * Returns null when the preset's primary measured metric is absent (never fabricates defaults).
+ */
+export function applyTaskScoring<T extends EnrichedModel>(
+  models: readonly T[],
+  preset: TaskPreset | null | undefined,
+  workload: WorkloadConfig = {},
+): Array<T & { readonly smartScore: number | null }> {
+  if (!preset) return models.map((m) => ({ ...m, smartScore: null }));
+  const speeds = models.map((m) => m.analysis?.speed).filter(finite);
+  const maxSpeed = speeds.length ? Math.max(...speeds, 1) : 1;
+  const maxLogSpeed = Math.log1p(maxSpeed);
+  const costs = models
+    .map((m) => metrics(m, workload).taskCost)
+    .filter((c): c is number => c !== null && finite(c) && c > 0);
+  const maxCost = costs.length ? Math.max(...costs, 1e-6) : 1e-3;
+  const logMaxCost = Math.log10(maxCost * 1_000_000 + 1);
+
+  return models.map((model) => {
+    const evals = model.analysis?.evaluations;
+    const intel = evals?.artificial_analysis_intelligence_index;
+    const coding = evals?.artificial_analysis_coding_index;
+    const math = evals?.artificial_analysis_math_index;
+    const speed = model.analysis?.speed;
+    const latency = model.analysis?.latency;
+    const speedScore = finite(speed) && speed > 0 ? clamp01(Math.log1p(speed) / maxLogSpeed) * 100 : null;
+    const latencyScore = finite(latency) && latency >= 0 ? clamp01(1 / (1 + latency / 2)) * 100 : null;
+    const taskCost = metrics(model, workload).taskCost;
+    const costScore =
+      taskCost === null
+        ? null
+        : taskCost === 0
+          ? 100
+          : clamp01(1 - Math.log10(taskCost * 1_000_000 + 1) / Math.max(logMaxCost, 1)) * 100;
+
+    let smartScore: number | null = null;
+    if (preset === "coding") {
+      if (finite(coding)) {
+        smartScore = weightedAverage([
+          [coding, 0.7],
+          [intel, 0.2],
+          [speedScore, 0.1],
+        ]);
+      }
+    } else if (preset === "reasoning") {
+      if (finite(intel)) {
+        smartScore = weightedAverage([
+          [intel, 0.65],
+          [math, 0.25],
+          [coding, 0.1],
+        ]);
+      }
+    } else if (preset === "fast") {
+      if (speedScore !== null) {
+        smartScore = weightedAverage([
+          [speedScore, 0.6],
+          [latencyScore, 0.2],
+          [intel, 0.2],
+        ]);
+      }
+    } else if (preset === "budget") {
+      if (finite(intel) && costScore !== null) {
+        smartScore = weightedAverage([
+          [intel, 0.62],
+          [costScore, 0.38],
+        ]);
+      }
+    }
+    return { ...model, smartScore };
+  });
+}
+
+/**
+ * Flags models on the non-dominated (taskCost asc, score desc) Pareto frontier.
+ * Models missing either a measured score or a measured cost in the active currency are not flagged.
+ */
+export function computeParetoFrontier<T extends EnrichedModel>(
+  models: readonly T[],
+  workload: WorkloadConfig = {},
+  benchmark = DEFAULT_BENCHMARK,
+): Array<T & { readonly isParetoOptimal: boolean }> {
+  const candidates: Array<{ readonly index: number; readonly cost: number; readonly score: number }> = [];
+  for (let i = 0; i < models.length; i++) {
+    const m = metrics(models[i], workload, benchmark);
+    if (m.taskCost !== null && finite(m.taskCost) && m.score !== null && finite(m.score)) {
+      candidates.push({ index: i, cost: m.taskCost, score: m.score });
+    }
+  }
+  candidates.sort((a, b) => a.cost - b.cost || b.score - a.score);
+  const frontier = new Set<number>();
+  let bestScore = -Infinity;
+  let bestCostAtBestScore = Infinity;
+  for (const item of candidates) {
+    if (item.score > bestScore) {
+      frontier.add(item.index);
+      bestScore = item.score;
+      bestCostAtBestScore = item.cost;
+    } else if (item.score === bestScore && item.cost === bestCostAtBestScore) {
+      // Exact ties at the same (cost, score) point stay on the frontier together.
+      frontier.add(item.index);
+    }
+  }
+  return models.map((model, index) => ({ ...model, isParetoOptimal: frontier.has(index) }));
+}
+
+export interface CanonicalModelGroup<T extends EnrichedModel = EnrichedModel> {
+  readonly key: string;
+  readonly representative: T;
+  readonly routes: readonly T[];
+  readonly providerCount: number;
+  readonly minTaskCost: number | null;
+}
+
+export function canonicalModelGroupKey(model: Pick<EnrichedModel, "id" | "analysis">): string {
+  if (model.analysis?.id) return `aa:${model.analysis.id}`;
+  return `id:${normalizeName(suffixOf(model.id)) || normalizeName(model.id)}`;
+}
+
+/**
+ * Groups filtered models sharing the same canonical identity across providers,
+ * selecting the best route (verified match > lowest taskCost > highest speed > provider order).
+ */
+export function groupModelsByCanonical<T extends EnrichedModel>(
+  models: readonly T[],
+  workload: WorkloadConfig = {},
+  benchmark = DEFAULT_BENCHMARK,
+  verifications?: Readonly<Record<string, VerificationRecord>>,
+): Array<CanonicalModelGroup<T>> {
+  const groups = new Map<string, T[]>();
+  const order: string[] = [];
+  for (const model of models) {
+    const key = canonicalModelGroupKey(model);
+    let list = groups.get(key);
+    if (!list) {
+      list = [];
+      groups.set(key, list);
+      order.push(key);
+    }
+    list.push(model);
+  }
+  return order.map((key) => {
+    const routes = [...(groups.get(key) ?? [])];
+    const metricMap = new Map<T, ModelMetrics>();
+    for (const r of routes) metricMap.set(r, metrics(r, workload, benchmark));
+    routes.sort((a, b) => {
+      const av = verifications?.[modelRef(a)]?.mismatch === "match" ? 1 : 0;
+      const bv = verifications?.[modelRef(b)]?.mismatch === "match" ? 1 : 0;
+      if (av !== bv) return bv - av;
+      const ac = metricMap.get(a)?.taskCost;
+      const bc = metricMap.get(b)?.taskCost;
+      if (ac !== null && ac !== undefined && (bc === null || bc === undefined)) return -1;
+      if (bc !== null && bc !== undefined && (ac === null || ac === undefined)) return 1;
+      if (ac != null && bc != null && ac !== bc) return ac - bc;
+      const as = a.analysis?.speed ?? -1;
+      const bs = b.analysis?.speed ?? -1;
+      if (as !== bs) return bs - as;
+      return collator.compare(a.providerID, b.providerID);
+    });
+    const costs = routes.map((r) => metricMap.get(r)?.taskCost).filter((c): c is number => c !== null && c !== undefined);
+    return {
+      key,
+      representative: routes[0],
+      routes,
+      providerCount: new Set(routes.map((r) => r.providerID)).size,
+      minTaskCost: costs.length ? Math.min(...costs) : null,
+    };
+  });
+}
+
+export interface UnmatchedModelGroup {
+  readonly key: string;
+  readonly displayId: string;
+  readonly providerCount: number;
+  readonly models: ReadonlyArray<{ readonly providerID: string; readonly id: string; readonly name: string }>;
+}
+
+/**
+ * Collects all AA-unmatched catalog models grouped by normalized bare ID,
+ * ordered by number of affected providers descending for bulk AA pinning.
+ */
+export function collectUnmatchedGroups(models: readonly EnrichedModel[]): UnmatchedModelGroup[] {
+  const buckets = new Map<string, { displayId: string; models: Array<{ providerID: string; id: string; name: string }> }>();
+  for (const model of models) {
+    if (model.analysis) continue;
+    const bare = suffixOf(model.id) || model.id;
+    const key = normalizeName(bare) || normalizeName(model.id);
+    if (!key) continue;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { displayId: bare, models: [] };
+      buckets.set(key, bucket);
+    }
+    bucket.models.push({ providerID: model.providerID, id: model.id, name: model.name });
+  }
+  return [...buckets.entries()]
+    .map(([key, bucket]) => ({
+      key,
+      displayId: bucket.displayId,
+      providerCount: new Set(bucket.models.map((m) => m.providerID)).size,
+      models: bucket.models,
+    }))
+    .sort((a, b) => b.providerCount - a.providerCount || b.models.length - a.models.length || collator.compare(a.displayId, b.displayId));
 }

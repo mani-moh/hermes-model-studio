@@ -856,6 +856,84 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(removed["ok"])
         self.assertEqual(len(removed["apiKeys"]), 1)
 
+    def test_bridge_health_probes_loopback_only_and_classifies_statuses(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "m1"}, {"id": "m2"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/quota/models":
+                    self.send_response(402)
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        self.backend.doc["providers"]["local_ok"] = {"api": f"http://127.0.0.1:{port}/v1", "name": "Local OK"}
+        self.backend.doc["providers"]["local_402"] = {"api": f"http://127.0.0.1:{port}/quota", "name": "Local Quota"}
+        res = self.service.call("bridgeHealth", {})
+        by_id = {b["providerID"]: b for b in res["bridges"]}
+        # Remote https://example.test/v1 ("custom:mixed") must NEVER be probed by bridgeHealth.
+        self.assertNotIn("custom:mixed", by_id)
+        self.assertEqual(by_id["custom:local_ok"]["status"], "online")
+        self.assertEqual(by_id["custom:local_ok"]["ok"], True)
+        self.assertEqual(by_id["custom:local_ok"]["modelCount"], 2)
+        self.assertEqual(by_id["custom:local_402"]["status"], "quota_exhausted")
+        self.assertEqual(by_id["custom:local_402"]["ok"], False)
+
+    def test_settings_update_aa_match_batch_merges_atomically(self):
+        updated = self.service.call("settingsUpdate", {
+            "aaMatchBatch": [
+                {"providerID": "custom:a", "modelID": "shared-model", "id": "aa-shared-1"},
+                {"providerID": "custom:b", "modelID": "shared-model", "id": "aa-shared-1"},
+            ]
+        })
+        matches = updated.get("aaMatches", {})
+        self.assertEqual(matches.get(json.dumps(["custom:a", "shared-model"], separators=(",", ":"))), "aa-shared-1")
+        self.assertEqual(matches.get(json.dumps(["custom:b", "shared-model"], separators=(",", ":"))), "aa-shared-1")
+        bad = self.service.call("settingsUpdate", {"aaMatchBatch": []})
+        self.assertEqual(bad.get("ok"), False)
+
+    def test_provider_keys_test_all_persists_per_key_health(self):
+        self.backend.doc["providers"]["mixed"].pop("key_env", None)
+        self.backend.doc["providers"]["mixed"]["api_key"] = "sk-good-1111"
+        self.service.call("providerKeyAdd", {"providerID": "custom:mixed", "label": "BadKey", "apiKey": "sk-bad-2222", "activate": False})
+        def fake_discover(inp, source, *, cancel):
+            key_id = inp.get("keyId")
+            if key_id:
+                resolved = self.host.resolve_provider_key("custom:mixed", key_id)
+                if resolved == "sk-bad-2222":
+                    from studio.errors import StudioError
+                    raise StudioError("discovery_failed", "HTTP 401 unauthorized")
+            return {"nativeModels": [{"id": "m1"}], "latencyMs": 33}
+        with patch.object(self.service, "_discover", side_effect=fake_discover):
+            res = self.service.call("providerKeysTestAll", {"providerID": "custom:mixed"})
+        self.assertTrue(res["ok"])
+        by_label = {r["label"]: r for r in res["results"]}
+        self.assertEqual(by_label["Default"]["status"], "ok")
+        self.assertEqual(by_label["Default"]["latencyMs"], 33)
+        self.assertEqual(by_label["BadKey"]["status"], "auth_failed")
+        listed = self.host.list_providers()
+        mixed_keys = {k["label"]: k for k in next(p for p in listed["providers"] if p["id"] == "custom:mixed")["apiKeys"]}
+        self.assertEqual(mixed_keys["BadKey"]["health"]["status"], "auth_failed")
+        self.assertEqual(mixed_keys["Default"]["health"]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

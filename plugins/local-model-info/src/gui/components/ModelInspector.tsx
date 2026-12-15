@@ -61,7 +61,9 @@ export function ModelInspector(props: {
       const idx = m.variants.indexOf(active.variant);
       setEffortIndex(idx >= 0 ? String(idx) : "");
     } else {
-      setEffortIndex("");
+      const remembered = props.store.getModelEffort(currentRef);
+      const idx = remembered ? m.variants.indexOf(remembered) : -1;
+      setEffortIndex(idx >= 0 ? String(idx) : "");
     }
     setRawOpen(false);
     setAaPanelOpen(false);
@@ -173,6 +175,7 @@ export function ModelInspector(props: {
         screen: props.screen,
         model: props.model,
         variantIndex: effortIndex() === "" ? "" : Number(effortIndex()),
+        store: props.store,
         onSelected: props.onUsed,
       });
     } finally {
@@ -381,8 +384,19 @@ export function ModelInspector(props: {
         <div class="ms-card">
           <div class="ms-card-title">
             <span>Identity Check (Dubias + CCFP)</span>
-            <VerificationBadge record={verification()} progress={progress()} compact />
+            <VerificationBadge
+              record={verification()}
+              progress={progress()}
+              currentRouteFingerprint={managedProvider()?.routeFingerprint}
+              compact
+            />
           </div>
+
+          <Show when={Boolean(verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
+            <div class="ms-alert ms-alert-warn">
+              <strong>Stale route:</strong> Provider endpoint, active API key, or protocol changed since this model was last verified. Run a fresh check to confirm identity.
+            </div>
+          </Show>
 
           <Show when={verification()?.errorMessage || verification()?.errorStage}>
             <div class={verification()?.decision === "failed" ? "ms-alert ms-alert-danger" : "ms-alert ms-alert-warn"}>

@@ -149,6 +149,77 @@ export const StudioRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    providerKeysImport: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          entries: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string", minLength: 1, maxLength: 80 },
+                apiKey: { type: "string", minLength: 1, maxLength: 8192 },
+              },
+              required: ["label", "apiKey"],
+              additionalProperties: false,
+            },
+          },
+          scope: { type: "string", enum: ["global", "project"] },
+          activateFirst: { type: "boolean" },
+        },
+        required: ["providerID", "entries"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeysTestAll: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          baseURL: { type: "string", minLength: 1, maxLength: 2048 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyRotate: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          reason: { type: "string", enum: ["manual", "auth_failed", "billing_required", "rate_limited", "error"] },
+          cooldownSeconds: { type: "number", minimum: 0, maximum: 86400 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyPolicySet: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          rotation: { type: "string", enum: ["manual", "failover", "round-robin"] },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "rotation"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    bridgeHealth: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: { type: "object" },
+    },
     providerSave: {
       input: {
         type: "object",
@@ -279,6 +350,21 @@ export const StudioRpc = Rpc.define({
             },
             required: ["providerID", "modelID", "id"],
             additionalProperties: false,
+          },
+          aaMatchBatch: {
+            type: "array",
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: "object",
+              properties: {
+                providerID: { type: "string", minLength: 1, maxLength: 128 },
+                modelID: { type: "string", minLength: 1, maxLength: 1024 },
+                id: { type: "string", maxLength: 512 },
+              },
+              required: ["providerID", "modelID", "id"],
+              additionalProperties: false,
+            },
           },
         },
         additionalProperties: false,

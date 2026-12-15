@@ -100,6 +100,8 @@ export interface AAMatchResult {
   readonly confidence: number;
 }
 
+export type TaskPreset = "" | "coding" | "reasoning" | "fast" | "budget";
+
 export interface EnrichedModel extends CatalogModel {
   readonly analysis?: AAModelRecord;
   readonly matchMethod?: string;
@@ -108,6 +110,8 @@ export interface EnrichedModel extends CatalogModel {
   readonly rankTotal?: number;
   readonly percentile?: number | null;
   readonly ratingTier?: "S" | "A" | "B" | "C" | "D" | null;
+  readonly smartScore?: number | null;
+  readonly isParetoOptimal?: boolean;
 }
 
 export interface ModelMetrics {
@@ -146,6 +150,9 @@ export interface ExplorerFilters {
   readonly reasoning?: boolean;
   readonly open?: boolean;
   readonly apiPrices?: boolean;
+  readonly paretoOnly?: boolean;
+  readonly groupByModel?: boolean;
+  readonly taskPreset?: TaskPreset;
   readonly maxInput?: number | string | null;
   readonly maxOutput?: number | string | null;
   readonly minContext?: number | string | null;
@@ -159,13 +166,26 @@ export type ProviderScope = ConfigScope | "builtin";
 export type AuthSource = "credential" | "env" | "settings" | "none";
 export type DiscoveryMode = "auto" | "opt-in" | "explicit" | "native" | "disabled";
 
+export type ProviderKeyRotationMode = "manual" | "failover" | "round-robin";
+
+export interface ProviderApiKeyHealth {
+  readonly status: "ok" | "auth_failed" | "billing_required" | "rate_limited" | "error";
+  readonly latencyMs?: number | null;
+  readonly checkedAt: number;
+  readonly rateLimitRemaining?: string | null;
+  readonly cooldownUntil?: number | null;
+  readonly message?: string;
+}
+
 export interface ProviderApiKeySummary {
   readonly id: string;
   readonly label: string;
   readonly maskedKey: string;
   readonly active: boolean;
-  readonly source?: "stored" | "inline";
+  readonly source?: "stored" | "inline" | "env";
+  readonly envVar?: string;
   readonly createdAt?: number;
+  readonly health?: ProviderApiKeyHealth;
 }
 
 export interface ManagedProviderInfo {
@@ -188,6 +208,8 @@ export interface ManagedProviderInfo {
   readonly isDefaultModelProvider?: boolean;
   readonly apiKeys?: readonly ProviderApiKeySummary[];
   readonly activeApiKeyId?: string | null;
+  readonly keyRotation?: ProviderKeyRotationMode;
+  readonly routeFingerprint?: string;
 }
 
 export interface ProviderKeyResult {
@@ -197,6 +219,33 @@ export interface ProviderKeyResult {
   readonly key?: ProviderApiKeySummary;
   readonly apiKeys?: readonly ProviderApiKeySummary[];
   readonly activeApiKeyId?: string | null;
+  readonly keyRotation?: ProviderKeyRotationMode;
+  readonly imported?: number;
+  readonly results?: ReadonlyArray<{
+    readonly keyId: string;
+    readonly label: string;
+    readonly ok: boolean;
+    readonly status: ProviderApiKeyHealth["status"];
+    readonly latencyMs?: number | null;
+    readonly message: string;
+  }>;
+}
+
+export interface LoopbackBridgeStatus {
+  readonly providerID: string;
+  readonly name: string;
+  readonly baseURL: string;
+  readonly ok: boolean;
+  readonly status: "online" | "auth_required" | "quota_exhausted" | "offline";
+  readonly httpStatus?: number | null;
+  readonly latencyMs?: number | null;
+  readonly modelCount?: number | null;
+  readonly message: string;
+}
+
+export interface BridgeHealthResponse {
+  readonly checkedAt: number;
+  readonly bridges: LoopbackBridgeStatus[];
 }
 
 export interface ProvidersListResponse {
@@ -272,6 +321,7 @@ export interface VerificationProvenance {
   readonly host: "opencode" | "hermes";
   readonly route?: string;
   readonly endpoint?: "responses" | "chat-completions";
+  readonly routeFingerprint?: string;
 }
 
 export interface VerificationHistoryEntry {
@@ -326,6 +376,7 @@ export interface AAMatchPatch {
 
 export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches">> & {
   readonly aaMatch?: AAMatchPatch;
+  readonly aaMatchBatch?: readonly AAMatchPatch[];
 };
 
 export interface CheckProgress {

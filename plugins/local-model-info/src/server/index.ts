@@ -375,6 +375,21 @@ const plugin = {
       providerKeyRemove(input: { providerID: string; keyId: string }) {
         return service.removeProviderKey(input);
       },
+      providerKeysImport(input: { providerID: string; entries: Array<{ label: string; apiKey: string }>; activateFirst?: boolean }) {
+        return service.importProviderKeys(input);
+      },
+      providerKeysTestAll(input: { providerID: string }, context?: { signal?: AbortSignal }) {
+        return service.testAllProviderKeys(input, context?.signal);
+      },
+      providerKeyRotate(input: { providerID: string; reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed"; cooldownSeconds?: number }) {
+        return service.rotateProviderKey(input);
+      },
+      providerKeyPolicySet(input: { providerID: string; rotation: "manual" | "failover" | "round-robin" }) {
+        return service.setProviderKeyPolicy(input);
+      },
+      bridgeHealth(_input: unknown, context?: { signal?: AbortSignal }) {
+        return service.bridgeHealth(context?.signal);
+      },
       providerSave(input: unknown, context?: { signal?: AbortSignal }) {
         const parsed = parseAddProviderInput(input, true);
         if (typeof parsed === "string") return Promise.resolve({ ok: false as const, code: "invalid" as const, message: parsed });

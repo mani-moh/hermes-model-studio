@@ -122,7 +122,7 @@ export function createHermesHost(ctx: PluginContext) {
       // Dedupe concurrent identical read-only calls (same method+input, no
       // signal/verification): e.g. catalog+analysis fired on open by both
       // StudioDialog and the store. Mutations and signaled calls pass through.
-      const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve"]);
+      const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve", "bridgeHealth"]);
       const inFlight = new Map<string, Promise<any>>();
       const ownerKey = JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile, captured.workspace]);
       const cacheCatalogModels = (result: any) => {
@@ -155,11 +155,13 @@ export function createHermesHost(ctx: PluginContext) {
           const result = await Promise.race([operation, aborted]);
           assertActive();
           if (method === "catalog") cacheCatalogModels(result);
-          if (["providerSave", "providerRemove", "providerRefresh", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "settingsUpdate"].includes(method)) {
+          if (["providerSave", "providerRemove", "providerRefresh", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet", "settingsUpdate"].includes(method)) {
             catalogListCache.delete(ownerKey);
           }
           const event = ({ providerSave: "providersUpdated", providerRemove: "providersUpdated", providerRefresh: "providersUpdated",
             providerKeyAdd: "providersUpdated", providerKeySelect: "providersUpdated", providerKeyRemove: "providersUpdated",
+            providerKeysImport: "providersUpdated", providerKeysTestAll: "providersUpdated", providerKeyRotate: "providersUpdated",
+            providerKeyPolicySet: "providersUpdated",
             modelEndpointSet: "modelEndpointUpdated", settingsUpdate: "settingsUpdated", verificationImport: "verificationUpdated",
             verificationClear: "verificationUpdated", verificationSave: "verificationUpdated" } as Record<string, string>)[method];
           if (event && result?.ok !== false) emit(event, input);

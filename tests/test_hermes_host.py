@@ -277,6 +277,49 @@ class HermesHostTests(unittest.TestCase):
         self.assertEqual(len(removed["apiKeys"]), 1)
         self.assertEqual(self.backend.doc["providers"]["mixed"]["api_key"], "sk-original-secret-1111")
 
+    def test_env_ref_key_slot_bulk_import_rotation_cooldown_and_route_fingerprint(self):
+        self.backend.doc["providers"]["mixed"].pop("key_env", None)
+        self.backend.doc["providers"]["mixed"]["api_key"] = "sk-slot-alpha-1111"
+        env_added = self.host.add_provider_key({
+            "providerID": "custom:mixed",
+            "label": "Env Key",
+            "apiKey": "$MIXED_KEY",
+            "activate": True,
+        })
+        self.assertTrue(env_added["ok"])
+        self.assertEqual(self.backend.doc["providers"]["mixed"].get("key_env"), "MIXED_KEY")
+        self.assertNotIn("api_key", self.backend.doc["providers"]["mixed"])
+        env_slot = next(k for k in env_added["apiKeys"] if k["label"] == "Env Key")
+        self.assertEqual(env_slot["source"], "env")
+        self.assertEqual(env_slot["envVar"], "MIXED_KEY")
+        self.assertEqual(self.host.resolve_provider_key("custom:mixed", env_slot["id"]), "private-key")
+
+        imported = self.host.import_provider_keys({
+            "providerID": "custom:mixed",
+            "entries": [
+                {"label": "Duplicate Alpha", "apiKey": "sk-slot-alpha-1111"},
+                {"label": "Gamma", "apiKey": "sk-slot-gamma-3333"},
+            ],
+            "activateFirst": False,
+        })
+        self.assertTrue(imported["ok"])
+        self.assertEqual(imported["imported"], 1)
+        self.assertEqual(len(imported["apiKeys"]), 3)
+        self.assertNotIn("sk-slot-gamma-3333", str(imported))
+
+        policy = self.host.set_provider_key_policy({"providerID": "custom:mixed", "rotation": "failover"})
+        self.assertEqual(policy["keyRotation"], "failover")
+
+        before_fp = next(p for p in self.host.list_providers()["providers"] if p["id"] == "custom:mixed")["routeFingerprint"]
+        rotated = self.host.rotate_provider_key({"providerID": "custom:mixed", "reason": "rate_limited", "cooldownSeconds": 120})
+        self.assertTrue(rotated["ok"])
+        self.assertNotEqual(rotated["activeApiKeyId"], env_slot["id"])
+        cooled = next(k for k in rotated["apiKeys"] if k["id"] == env_slot["id"])
+        self.assertEqual(cooled["health"]["status"], "rate_limited")
+        self.assertGreater(cooled["health"]["cooldownUntil"], 0)
+        after_fp = next(p for p in self.host.list_providers()["providers"] if p["id"] == "custom:mixed")["routeFingerprint"]
+        self.assertNotEqual(before_fp, after_fp)
+
 
 if __name__ == "__main__":
     unittest.main()

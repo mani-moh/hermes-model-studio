@@ -5,11 +5,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type {
   AuthSource,
+  BridgeHealthResponse,
   CatalogResponse,
   ConfigScope,
   DiscoveryMode,
+  LoopbackBridgeStatus,
   ManagedProviderInfo,
   ProviderKeyResult,
+  ProviderKeyRotationMode,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
@@ -1501,11 +1504,184 @@ export function createProviderService(
         ok: true,
         message: `Removed API key from '${input.providerID}'.`,
         activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
         apiKeys: res.apiKeys,
       };
     } catch (error) {
       return { ok: false, message: safeMessage(error) };
     }
+  }
+
+  async function importProviderKeys(input: {
+    readonly providerID: string;
+    readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>;
+    readonly activateFirst?: boolean;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.importProviderKeys(input.providerID, input.entries, input.activateFirst === true, existingCred.key);
+      if (input.activateFirst && res.activeKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Imported ${res.imported} API key(s) for '${input.providerID}'.`,
+        imported: res.imported,
+        activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error, input.entries.map((e) => e.apiKey)) };
+    }
+  }
+
+  async function setProviderKeyPolicy(input: {
+    readonly providerID: string;
+    readonly rotation: ProviderKeyRotationMode;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const res = await store.setProviderKeyPolicy(input.providerID, input.rotation);
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return { ok: true, message: `Rotation policy set to '${res.keyRotation}'.`, ...res };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function rotateProviderKey(input: {
+    readonly providerID: string;
+    readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed";
+    readonly cooldownSeconds?: number;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const res = await store.rotateProviderKey(input.providerID, { reason: input.reason, cooldownSeconds: input.cooldownSeconds });
+      if (res.selectedKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Rotated '${input.providerID}' to API key '${res.selectedLabel}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function testAllProviderKeys(
+    input: { readonly providerID: string },
+    callerSignal?: AbortSignal,
+  ): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    const saved = (await store.listProviderKeys())[input.providerID];
+    const baseURL = facts.get(input.providerID)?.baseURL;
+    if (!baseURL || !saved?.apiKeys.length) {
+      return { ok: false, message: "No saved API keys or endpoint found for this provider." };
+    }
+    const results = await Promise.all(
+      saved.apiKeys.map(async (slot) => {
+        const res = await testProvider({ providerID: input.providerID, baseURL, keyId: slot.id }, callerSignal);
+        const msg = res.message ?? "";
+        const status = res.ok
+          ? "ok" as const
+          : /401|403|unauthoriz|forbidden/i.test(msg)
+            ? "auth_failed" as const
+            : /402|quota|billing|credit/i.test(msg)
+              ? "billing_required" as const
+              : /429|rate.?limit/i.test(msg)
+                ? "rate_limited" as const
+                : "error" as const;
+        await store.recordProviderKeyHealth(input.providerID, slot.id, {
+          status,
+          checkedAt: Date.now(),
+          ...(typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {}),
+          message: msg.slice(0, 160),
+        });
+        return {
+          keyId: slot.id,
+          label: slot.label,
+          ok: res.ok,
+          status,
+          ...(typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {}),
+          message: msg.slice(0, 160),
+        };
+      }),
+    );
+    const updated = (await store.listProviderKeys())[input.providerID];
+    const okCount = results.filter((r) => r.ok).length;
+    emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+    return {
+      ok: true,
+      message: `Tested ${results.length} key(s): ${okCount} healthy.`,
+      activeApiKeyId: updated?.activeApiKeyId ?? null,
+      keyRotation: updated?.keyRotation ?? "manual",
+      apiKeys: updated?.apiKeys ?? [],
+      results,
+    };
+  }
+
+  async function bridgeHealth(callerSignal?: AbortSignal): Promise<BridgeHealthResponse> {
+    const signal = link(callerSignal);
+    const managed = await listManagedProviders();
+    const loopback = managed.providers.filter((p) => {
+      try {
+        const u = new URL(p.baseURL);
+        return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1");
+      } catch {
+        return false;
+      }
+    });
+    const bridges: LoopbackBridgeStatus[] = await Promise.all(
+      loopback.map(async (p) => {
+        const started = Date.now();
+        try {
+          const fact = facts.get(p.id);
+          const cred = await executionCredential({ id: p.id, integrationID: fact?.integrationID ?? p.id, settingsKey: fact?.settingsKey }).catch(() => ({ key: undefined }));
+          const ctrl = new AbortController();
+          const timerId = setTimeout(() => ctrl.abort(), 2000);
+          try {
+            const resp = await fetch(`${p.baseURL.replace(/\/+$/, "")}/models`, {
+              headers: { Accept: "application/json", ...(cred.key ? { Authorization: `Bearer ${cred.key}` } : {}) },
+              signal: AbortSignal.any([signal, ctrl.signal]),
+            });
+            const latencyMs = Date.now() - started;
+            if (resp.ok) {
+              const body = await resp.json().catch(() => null) as any;
+              return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: true, status: "online" as const, latencyMs, ...(Array.isArray(body?.data) ? { modelCount: body.data.length } : {}), checkedAt: Date.now(), message: "Online" };
+            }
+            const status = resp.status === 401 || resp.status === 403 ? "auth_required" as const : resp.status === 402 ? "quota_exhausted" as const : "offline" as const;
+            return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status, latencyMs, checkedAt: Date.now(), message: `HTTP ${resp.status}` };
+          } finally {
+            clearTimeout(timerId);
+          }
+        } catch {
+          return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status: "offline" as const, latencyMs: Date.now() - started, checkedAt: Date.now(), message: "Bridge unreachable" };
+        }
+      }),
+    );
+    return { checkedAt: Date.now(), bridges };
   }
 
   async function listManagedProviders(): Promise<ProvidersListResponse> {
@@ -1602,8 +1778,9 @@ export function createProviderService(
           ...(inv?.refreshedAt ? { refreshedAt: inv.refreshedAt } : {}),
           ...(pending.has(id) ? { pending: true } : {}),
           ...(defaultProviderId === id ? { isDefaultModelProvider: true } : {}),
-          ...(savedKeys[id]?.apiKeys.length
-            ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId }
+          routeFingerprint: createHash("sha256").update(JSON.stringify([baseURL, savedKeys[id]?.activeApiKeyId ?? authSource, pkg])).digest("hex").slice(0, 16),
+          ...(savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
+            ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId, keyRotation: savedKeys[id].keyRotation }
             : {}),
         };
       }),
@@ -1852,6 +2029,11 @@ export function createProviderService(
     addProviderKey,
     selectProviderKey,
     removeProviderKey,
+    importProviderKeys,
+    testAllProviderKeys,
+    rotateProviderKey,
+    setProviderKeyPolicy,
+    bridgeHealth,
     listManagedProviders,
     getCatalog,
     syncSettingsCache,
