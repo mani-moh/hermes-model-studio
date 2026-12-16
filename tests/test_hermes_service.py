@@ -80,6 +80,21 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.host.store().read()["studio:model-endpoints:v1"], {'["custom:mixed","one"]': "chat-completions"})
         self.assertEqual(self.backend.writes, 0)
 
+    def test_provider_endpoint_set_writes_hermes_api_mode_without_discovery(self):
+        result = self.service.call("providerEndpointSet", {"providerID": "custom:mixed", "apiMode": "responses"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["apiMode"], "responses")
+        entry = self.backend.doc["providers"]["mixed"]
+        self.assertEqual(entry["api_mode"], "codex_responses")
+        self.assertNotIn("transport", entry)
+        listed = {row["id"]: row for row in self.service.call("providersList", {})["providers"]}
+        self.assertEqual(listed["custom:mixed"]["apiMode"], "responses")
+        cleared = self.service.call("providerEndpointSet", {"providerID": "custom:mixed", "apiMode": "auto"})
+        self.assertTrue(cleared["ok"], cleared)
+        self.assertNotIn("api_mode", self.backend.doc["providers"]["mixed"])
+        invalid = self.service.call("providerEndpointSet", {"providerID": "custom:mixed", "apiMode": "bogus"})
+        self.assertFalse(invalid["ok"], invalid)
+
     def test_inventory_only_configured_models_have_one_editable_route(self):
         self.backend.doc["providers"]["mixed"].pop("models")
         inventory = types.ModuleType("hermes_cli.inventory")

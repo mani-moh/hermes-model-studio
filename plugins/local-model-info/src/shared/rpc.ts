@@ -231,8 +231,22 @@ export const StudioRpc = Rpc.define({
           scope: { type: "string", enum: ["global", "project"] },
           overwrite: { type: "boolean" },
           discover: { type: "boolean" },
+          apiMode: { type: "string", enum: ["auto", "responses", "chat-completions", "anthropic-messages"] },
         },
         required: ["providerID", "baseURL"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerEndpointSet: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          apiMode: { type: "string", enum: ["auto", "responses", "chat-completions", "anthropic-messages"] },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "apiMode"],
         additionalProperties: false,
       },
       output: { type: "object" },

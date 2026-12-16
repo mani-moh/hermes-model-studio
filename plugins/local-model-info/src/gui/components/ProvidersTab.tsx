@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import type { Context } from "@opencode/plugin/gui";
-import type { ConfigScope, ManagedProviderInfo, ProviderApiKeyHealth, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
+import type { ConfigScope, ManagedProviderInfo, ProviderApiKeyHealth, ProviderApiMode, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 
 function keyHealthBadge(health: ProviderApiKeyHealth | undefined): { readonly label: string; readonly cls: string } | null {
@@ -57,6 +57,8 @@ export function ProvidersTab(props: {
   const [showKey, setShowKey] = createSignal(false);
   const [formScope, setFormScope] = createSignal<ConfigScope>("global");
   const [formDiscover, setFormDiscover] = createSignal<boolean>(true);
+  const [formApiMode, setFormApiMode] = createSignal<ProviderApiMode>("auto");
+  const [endpointBusy, setEndpointBusy] = createSignal<string | null>(null);
   const [testing, setTesting] = createSignal(false);
   const [testResult, setTestResult] = createSignal<ProviderTestResult | null>(null);
   const [saving, setSaving] = createSignal(false);
@@ -119,6 +121,7 @@ export function ProvidersTab(props: {
     setShowKey(false);
     setFormScope(props.store.settings().defaultProviderScope || "global");
     setFormDiscover(true);
+    setFormApiMode("auto");
     setTestResult(null);
     setSaveError(null);
     setDrawerMode("add");
@@ -132,6 +135,7 @@ export function ProvidersTab(props: {
     setShowKey(false);
     setFormScope(p.inProjectConfig ? "project" : "global");
     setFormDiscover(p.discoveryMode === "auto" || p.discoveryMode === "opt-in");
+    setFormApiMode(p.apiMode ?? "auto");
     setTestResult(null);
     setSaveError(null);
     setNewKeyLabel("");
@@ -303,6 +307,26 @@ export function ProvidersTab(props: {
     }
   }
 
+  async function handleEndpointChange(p: ManagedProviderInfo, mode: ProviderApiMode) {
+    setEndpointBusy(p.id);
+    try {
+      const res = await props.store.setProviderEndpoint({
+        providerID: p.id,
+        apiMode: mode,
+        scope: p.inProjectConfig ? "project" : "global",
+      });
+      if (!res?.ok) {
+        props.ctx.toast.show({ variant: "error", title: "Could not update endpoint", description: res?.message || "Endpoint update failed." });
+        return;
+      }
+      props.ctx.toast.show({ variant: "success", title: "Provider endpoint updated", description: res.message });
+    } catch (err: any) {
+      props.ctx.toast.show({ variant: "error", title: "Could not update endpoint", description: err?.message || "Endpoint update failed." });
+    } finally {
+      setEndpointBusy(null);
+    }
+  }
+
   async function handleSave(e: Event) {
     e.preventDefault();
     setSaving(true);
@@ -316,6 +340,7 @@ export function ProvidersTab(props: {
         scope: formScope(),
         overwrite: drawerMode() === "edit",
         discover: formDiscover(),
+        apiMode: formApiMode(),
       });
       if (!res.ok) {
         if (res.code === "duplicate" && drawerMode() === "add") {
@@ -536,6 +561,11 @@ export function ProvidersTab(props: {
                                   {p.apiKeys!.length} keys
                                 </span>
                               </Show>
+                              <Show when={(p.apiMode ?? "auto") !== "auto"}>
+                                <span class="ms-badge ms-badge-info" title="Configured provider endpoint protocol">
+                                  {p.apiMode === "responses" ? "Responses" : p.apiMode === "chat-completions" ? "Chat" : "Anthropic"}
+                                </span>
+                              </Show>
                             </div>
                             <span style={{ "font-size": "11px", color: "var(--ms-faint)", "font-family": "var(--ms-font-mono)" }}>
                               {p.id}
@@ -557,6 +587,24 @@ export function ProvidersTab(props: {
                                       </option>
                                     )}
                                   </For>
+                                </select>
+                              </div>
+                            </Show>
+                            <Show when={editable}>
+                              <div style={{ display: "flex", "align-items": "center", gap: "6px", "margin-top": "4px" }}>
+                                <select
+                                  class="ms-select"
+                                  style={{ "font-size": "11px", padding: "2px 6px", "max-width": "220px" }}
+                                  aria-label={`Endpoint API for ${p.name}`}
+                                  title="Per-provider wire protocol written to Hermes config (api_mode)."
+                                  disabled={endpointBusy() === p.id}
+                                  value={p.apiMode ?? "auto"}
+                                  onChange={(e) => void handleEndpointChange(p, e.currentTarget.value as ProviderApiMode)}
+                                >
+                                  <option value="auto">Endpoint: Auto</option>
+                                  <option value="responses">Endpoint: Responses</option>
+                                  <option value="chat-completions">Endpoint: Chat Completions</option>
+                                  <option value="anthropic-messages">Endpoint: Anthropic Messages</option>
                                 </select>
                               </div>
                             </Show>
@@ -710,6 +758,21 @@ export function ProvidersTab(props: {
                 value={formUrl()}
                 onInput={(e) => setFormUrl(e.currentTarget.value)}
               />
+            </label>
+
+            <label class="ms-field-label">
+              <span>Endpoint API (per provider)</span>
+              <select
+                class="ms-select"
+                aria-label="Provider endpoint API"
+                value={formApiMode()}
+                onChange={(e) => setFormApiMode(e.currentTarget.value as ProviderApiMode)}
+              >
+                <option value="auto">Auto (provider default)</option>
+                <option value="responses">Responses (/v1/responses)</option>
+                <option value="chat-completions">Chat Completions (/v1/chat/completions)</option>
+                <option value="anthropic-messages">Anthropic Messages (/v1/messages)</option>
+              </select>
             </label>
 
             <label class="ms-field-label">

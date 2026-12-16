@@ -153,7 +153,7 @@ class StudioService:
                 event = RequestToken(self.host.data_dir(), key[2], session_id) if method in ("generateText", "providerSave", "providerTest", "providerRefresh", "providerKeysTestAll", "bridgeHealth", "analysis", "connectAnalysis") else threading.Event()
                 self._requests[key] = event
                 registered = True
-            if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
+            if method in ("providerSave", "providerRemove", "providerEndpointSet", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
                 workspace = None
             elif workspace is None and session_id:
                 workspace = self.host.session_workspace(session_id)
@@ -240,7 +240,7 @@ class StudioService:
             return self.host.list_providers(session_id=session_id, workspace=workspace)
         if method == "bridgeHealth":
             return self._bridge_health(session_id=session_id, workspace=workspace, cancel=cancel)
-        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet"):
+        if method in ("providerSave", "providerTest", "providerRefresh", "providerRemove", "providerEndpointSet", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet"):
             return self._provider(method, input, session_id=session_id, workspace=workspace, cancel=cancel)
         if method == "catalog":
             if input.get("refresh"):
@@ -526,9 +526,9 @@ class StudioService:
         return {"checkedAt": int(time.time() * 1000), "bridges": bridges}
 
     def _provider(self, method, input, *, session_id, workspace, cancel):
-        if method in ("providerSave", "providerRemove", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
+        if method in ("providerSave", "providerRemove", "providerEndpointSet", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope", "global") == "global":
             workspace = None
-        if method in ("providerSave", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope") == "project":
+        if method in ("providerSave", "providerEndpointSet", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet") and input.get("scope") == "project":
             workspace = self.host.workspace(session_id, workspace, required=True)
         if method == "providerKeyAdd":
             result = self.host.add_provider_key(input, session_id=session_id, workspace=workspace)
@@ -601,6 +601,10 @@ class StudioService:
                 "keyRotation": rotation,
                 "results": results,
             }
+        if method == "providerEndpointSet":
+            result = self.host.set_provider_endpoint(input, session_id=session_id, workspace=workspace)
+            self._catalog_purge()
+            return result
         if method == "providerRemove":
             result = self.host.remove_provider(input, session_id=session_id, workspace=workspace)
             self._catalog_purge()

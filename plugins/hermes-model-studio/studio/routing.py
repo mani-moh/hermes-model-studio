@@ -70,9 +70,10 @@ def endpoint_info(host, identity, entry, model, *, workspace=None, state=None):
         raise StudioError("corrupt_state", "Studio endpoint preferences are corrupt.")
     configured = configured_protocol(entry, model, identity, model_config=models_dict(entry).get(model, {}))
     detected = detect_endpoint(host.cached_metadata(identity, model, workspace=workspace, state=state, entry=entry))
-    provider = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
-    effective = None if provider is None else provider if mode == "provider-default" else protocol(mode) or configured or detected or provider
-    return {"mode": mode, "effective": effective, "detected": detected, "source": "manual" if mode != "auto" else "configured" if configured else "metadata" if detected else "provider", "editable": provider is not None}
+    explicit_provider = protocol(entry.get("api_mode"))
+    provider = explicit_provider or protocol(entry.get("transport")) or "chat-completions"
+    effective = provider if mode == "provider-default" else protocol(mode) or configured or explicit_provider or detected or provider
+    return {"mode": mode, "effective": effective, "detected": detected, "source": "manual" if mode != "auto" else "configured" if configured else "provider" if explicit_provider else "metadata" if detected else "provider", "editable": provider is not None}
 
 
 def _workspace(host):

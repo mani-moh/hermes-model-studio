@@ -127,6 +127,33 @@ class RoutingTests(unittest.TestCase):
         )
         self.assertEqual(default_res["api_mode"], "chat_completions")
 
+    def test_provider_api_mode_overrides_metadata_detection(self):
+        from studio.routing import apply_runtime_overrides, endpoint_info
+        self.host.cache_discovery(
+            "custom:mixed",
+            self.backend.doc["providers"]["mixed"],
+            {"rawById": {"detected": {"supported_endpoints": ["/v1/responses"]}}},
+        )
+        self.backend.doc["providers"]["mixed"]["api_mode"] = "chat_completions"
+        info = endpoint_info(self.host, "custom:mixed", self.backend.doc["providers"]["mixed"], "detected")
+        self.assertEqual(info["effective"], "chat-completions")
+        self.assertEqual(info["source"], "provider")
+        runtime = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="detected"),
+            provider="custom:mixed",
+            model="detected",
+        )
+        self.assertEqual(runtime["api_mode"], "chat_completions")
+        self.backend.doc["providers"]["mixed"]["api_mode"] = "codex_responses"
+        runtime2 = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="detected"),
+            provider="custom:mixed",
+            model="detected",
+        )
+        self.assertEqual(runtime2["api_mode"], "codex_responses")
+
     def test_unrelated_provider_or_explicit_route_is_untouched(self):
         from studio.routing import apply_runtime_overrides
         self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.2}

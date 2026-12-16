@@ -24,6 +24,8 @@ import type {
   EnrichedModel,
   ExplorerFilters,
   ManagedProviderInfo,
+  ProviderApiMode,
+  ProviderEndpointResult,
   ProviderKeyResult,
   ProviderKeyRotationMode,
   ProviderRefreshResult,
@@ -141,7 +143,9 @@ export interface StudioClientState {
     readonly scope?: ConfigScope;
     readonly overwrite?: boolean;
     readonly discover?: boolean;
+    readonly apiMode?: ProviderApiMode;
   }) => Promise<ProviderSaveResult>;
+  setProviderEndpoint: (input: { readonly providerID: string; readonly apiMode: ProviderApiMode; readonly scope?: ConfigScope }) => Promise<ProviderEndpointResult>;
   removeProvider: (input: { readonly providerID: string; readonly scope?: ConfigScope }) => Promise<ProviderRemoveResult>;
   refreshProviders: (providerID?: string) => Promise<ProviderRefreshResult>;
   setModelEndpoint: (model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) => Promise<void>;
@@ -916,8 +920,17 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     readonly scope?: ConfigScope;
     readonly overwrite?: boolean;
     readonly discover?: boolean;
+    readonly apiMode?: ProviderApiMode;
   }) {
     const res = (await client.providerSave(input, locationOpt)) as ProviderSaveResult;
+    if (res?.ok) {
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
+    }
+    return res;
+  }
+
+  async function setProviderEndpoint(input: { readonly providerID: string; readonly apiMode: ProviderApiMode; readonly scope?: ConfigScope }) {
+    const res = (await client.providerEndpointSet(input, locationOpt)) as ProviderEndpointResult;
     if (res?.ok) {
       await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
@@ -1046,6 +1059,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     rotateProviderKey,
     setProviderKeyPolicy,
     saveProvider,
+    setProviderEndpoint,
     removeProvider,
     refreshProviders,
     setModelEndpoint,

@@ -155,10 +155,10 @@ export function createHermesHost(ctx: PluginContext) {
           const result = await Promise.race([operation, aborted]);
           assertActive();
           if (method === "catalog") cacheCatalogModels(result);
-          if (["providerSave", "providerRemove", "providerRefresh", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet", "settingsUpdate"].includes(method)) {
+          if (["providerSave", "providerEndpointSet", "providerRemove", "providerRefresh", "providerKeyAdd", "providerKeySelect", "providerKeyRemove", "providerKeysImport", "providerKeysTestAll", "providerKeyRotate", "providerKeyPolicySet", "settingsUpdate"].includes(method)) {
             catalogListCache.delete(ownerKey);
           }
-          const event = ({ providerSave: "providersUpdated", providerRemove: "providersUpdated", providerRefresh: "providersUpdated",
+          const event = ({ providerSave: "providersUpdated", providerEndpointSet: "providersUpdated", providerRemove: "providersUpdated", providerRefresh: "providersUpdated",
             providerKeyAdd: "providersUpdated", providerKeySelect: "providersUpdated", providerKeyRemove: "providersUpdated",
             providerKeysImport: "providersUpdated", providerKeysTestAll: "providersUpdated", providerKeyRotate: "providersUpdated",
             providerKeyPolicySet: "providersUpdated",

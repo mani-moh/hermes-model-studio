@@ -21,6 +21,13 @@ DISCOVERY = "hermes:discovery:v1"
 PROVIDER_KEYS = "hermes:provider-keys:v1"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 KEY_ROTATION_MODES = ("manual", "failover", "round-robin")
+PROVIDER_API_MODES = ("auto", "responses", "chat-completions", "anthropic-messages")
+_API_MODE_PROTOCOLS = {
+    "responses": "responses", "codex_responses": "responses", "openai_responses": "responses",
+    "chat-completions": "chat-completions", "chat_completions": "chat-completions", "openai": "chat-completions",
+    "anthropic-messages": "anthropic-messages", "anthropic_messages": "anthropic-messages", "anthropic": "anthropic-messages",
+}
+_PROTOCOL_API_MODES = {"responses": "codex_responses", "chat-completions": "chat_completions", "anthropic-messages": "anthropic_messages"}
 _ENV_REF_RE = re.compile(r"^\$(?:([A-Za-z_][A-Za-z0-9_]{0,63})|\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,63})\})$")
 
 
@@ -170,6 +177,29 @@ def provider_key(value):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", key):
         raise StudioError("invalid", "Invalid provider ID.")
     return key
+
+
+def provider_api_mode(entry):
+    """Canonical per-provider endpoint protocol, or 'auto' when Hermes auto-detects it."""
+    if not isinstance(entry, dict):
+        return "auto"
+    raw = entry.get("api_mode") or entry.get("transport")
+    if not isinstance(raw, str):
+        return "auto"
+    return _API_MODE_PROTOCOLS.get(raw.strip().lower(), "auto")
+
+
+def normalize_provider_api_mode(value):
+    if value is None:
+        return "auto"
+    if not isinstance(value, str):
+        raise StudioError("invalid", "Invalid provider endpoint protocol.")
+    mode = value.strip().lower()
+    if mode == "auto":
+        return "auto"
+    if mode not in _PROTOCOL_API_MODES:
+        raise StudioError("invalid", "Provider endpoint must be auto, responses, chat-completions, or anthropic-messages.")
+    return mode
 
 
 def has_request_headers(entry):
@@ -505,11 +535,36 @@ class HermesHost:
                 entry["api_key"] = api_key
             if "discover" in input:
                 entry["discover_models"] = input["discover"]
+            if "apiMode" in input:
+                mode = normalize_provider_api_mode(input.get("apiMode"))
+                entry.pop("transport", None)
+                if mode == "auto":
+                    entry.pop("api_mode", None)
+                else:
+                    entry["api_mode"] = _PROTOCOL_API_MODES[mode]
             return discovered_entry(entry, discovery) if discovery is not None else entry
         saved = self._update_entry(canonical_id(key), change, workspace=approved, expected=expected)
         if discovery is not None:
             self.cache_discovery(canonical_id(key), saved, discovery, workspace=approved)
         return {"ok": True, "message": "Provider saved in the selected Hermes profile.", "configPath": self.config_path(approved), "credentialStored": bool(api_key)}
+
+    def set_provider_endpoint(self, input, *, session_id=None, workspace=None):
+        """Set the provider-level Hermes wire protocol (api_mode) without re-running discovery."""
+        key = provider_key(input.get("providerID"))
+        mode = normalize_provider_api_mode(input.get("apiMode"))
+        approved = self.workspace(session_id, workspace, required=True) if input.get("scope") == "project" else None
+        def change(previous):
+            if previous is None:
+                raise StudioError("not_found", "Provider is not configured in this scope.")
+            entry = previous
+            entry.pop("transport", None)
+            if mode == "auto":
+                entry.pop("api_mode", None)
+            else:
+                entry["api_mode"] = _PROTOCOL_API_MODES[mode]
+            return entry
+        self._update_entry(canonical_id(key), change, workspace=approved)
+        return {"ok": True, "message": f"Provider endpoint set to {mode}.", "apiMode": mode, "configPath": self.config_path(approved)}
 
     def remove_provider(self, input, *, session_id=None, workspace=None):
         key = provider_key(input.get("providerID"))
@@ -1208,6 +1263,7 @@ class HermesHost:
                 "inGlobalConfig": identity in global_entries,
                 "inProjectConfig": source["scope"] == "project",
                 "authSource": auth,
+                "apiMode": provider_api_mode(entry),
                 "discoveryMode": "auto" if discovery else "disabled",
                 "modelCount": len(models_dict(entry)),
                 "dynamicModelCount": len(dynamic.get("nativeModels", [])),

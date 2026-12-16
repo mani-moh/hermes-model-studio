@@ -167,6 +167,7 @@ export type AuthSource = "credential" | "env" | "settings" | "none";
 export type DiscoveryMode = "auto" | "opt-in" | "explicit" | "native" | "disabled";
 
 export type ProviderKeyRotationMode = "manual" | "failover" | "round-robin";
+export type ProviderApiMode = "auto" | "responses" | "chat-completions" | "anthropic-messages";
 
 export interface ProviderApiKeyHealth {
   readonly status: "ok" | "auth_failed" | "billing_required" | "rate_limited" | "error";
@@ -197,6 +198,7 @@ export interface ManagedProviderInfo {
   readonly inGlobalConfig: boolean;
   readonly inProjectConfig: boolean;
   readonly authSource: AuthSource;
+  readonly apiMode?: ProviderApiMode;
   readonly discoveryMode: DiscoveryMode;
   readonly discoverOverride?: boolean;
   readonly modelCount: number;
@@ -272,6 +274,14 @@ export interface ProviderSaveResult {
   readonly configPath?: string;
   readonly credentialStored?: boolean;
   readonly warnings?: string[];
+}
+
+export interface ProviderEndpointResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly message: string;
+  readonly apiMode?: ProviderApiMode;
+  readonly configPath?: string;
 }
 
 export interface ProviderRemoveResult {

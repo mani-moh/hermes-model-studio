@@ -76,6 +76,41 @@ class HermesHostTests(unittest.TestCase):
         expected["providers"]["mixed"]["name"] = "Renamed"
         self.assertEqual(self.backend.doc, expected)
 
+    def test_provider_endpoint_sets_and_clears_provider_api_mode(self):
+        from studio.errors import StudioError
+        listed = {row["id"]: row for row in self.host.list_providers()["providers"]}
+        self.assertEqual(listed["custom:mixed"]["apiMode"], "chat-completions")
+        result = self.host.set_provider_endpoint({"providerID": "mixed", "apiMode": "responses"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["apiMode"], "responses")
+        entry = self.backend.doc["providers"]["mixed"]
+        self.assertEqual(entry["api_mode"], "codex_responses")
+        self.assertNotIn("transport", entry)
+        listed = {row["id"]: row for row in self.host.list_providers()["providers"]}
+        self.assertEqual(listed["custom:mixed"]["apiMode"], "responses")
+        self.host.set_provider_endpoint({"providerID": "mixed", "apiMode": "auto"})
+        entry = self.backend.doc["providers"]["mixed"]
+        self.assertNotIn("api_mode", entry)
+        self.assertNotIn("transport", entry)
+        listed = {row["id"]: row for row in self.host.list_providers()["providers"]}
+        self.assertEqual(listed["custom:mixed"]["apiMode"], "auto")
+        with self.assertRaises(StudioError) as caught:
+            self.host.set_provider_endpoint({"providerID": "missing", "apiMode": "responses"})
+        self.assertEqual(caught.exception.code, "not_found")
+        with self.assertRaises(StudioError) as caught:
+            self.host.set_provider_endpoint({"providerID": "mixed", "apiMode": "bogus"})
+        self.assertEqual(caught.exception.code, "invalid")
+
+    def test_save_provider_persists_api_mode_and_auto_clears_it(self):
+        self.host.save_provider({"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True, "apiMode": "responses"})
+        entry = self.backend.doc["providers"]["mixed"]
+        self.assertEqual(entry["api_mode"], "codex_responses")
+        self.assertNotIn("transport", entry)
+        self.host.save_provider({"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True, "apiMode": "chat-completions"})
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["api_mode"], "chat_completions")
+        self.host.save_provider({"providerID": "mixed", "baseURL": "https://example.test/v1", "overwrite": True, "apiMode": "auto"})
+        self.assertNotIn("api_mode", self.backend.doc["providers"]["mixed"])
+
     def test_explicit_replacement_key_owns_route_instead_of_stale_environment_reference(self):
         self.host.save_provider({"providerID": "custom:mixed", "baseURL": "https://example.test/v1", "apiKey": "replacement-key", "overwrite": True})
         source = self.host.providers()["custom:mixed"]

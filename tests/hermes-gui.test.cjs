@@ -679,6 +679,26 @@ test('providerSave uses its discovered catalog without a second all-provider met
   assert.equal(catalogs[1].params.input.refresh, false, 'The catalog RPC must reuse discovered provider metadata');
 });
 
+test('providerEndpointSet updates the provider wire protocol and refreshes providers and catalog', async t => {
+  const h = await createHermesHarness({ rpc: { providerEndpointSet: async input => ({ ok: true, message: `Provider endpoint set to ${input.apiMode}.`, apiMode: input.apiMode }) } });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+
+  await store.loadCatalog(false);
+  const providersBefore = h.calls.filter(call => call.params?.method === 'providersList').length;
+  const res = await store.setProviderEndpoint({ providerID: 'p', apiMode: 'responses' });
+  assert.equal(res.ok, true);
+  assert.equal(res.apiMode, 'responses');
+  const calls = h.calls.filter(call => call.method === 'plugin.model-studio.call');
+  const sets = calls.filter(call => call.params.method === 'providerEndpointSet');
+  assert.equal(sets.length, 1);
+  assert.deepEqual(sets[0].params.input, { providerID: 'p', apiMode: 'responses' });
+  assert.equal(h.calls.filter(call => call.params?.method === 'providersList').length, providersBefore + 1);
+  assert.equal(calls.filter(call => call.params.method === 'catalog').length, 2, 'The fresh frontend catalog cache must be bypassed after endpoint change');
+});
+
 const AA_INDEX = 'artificial_analysis_intelligence_index';
 function aaRecord(overrides = {}) {
   return { id: 'aa-one', slug: 'shared-a', name: 'Shared', creator: 'Fixture', version: '5',
