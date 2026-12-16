@@ -6,11 +6,21 @@ import { createRequire } from "node:module";
 const pluginRoot = path.dirname(fileURLToPath(import.meta.url));
 
 function loadEsbuild() {
-  const candidates = [
-    path.join(pluginRoot, "package.json"),
-    path.resolve(pluginRoot, "../local-model-info/package.json"),
+  const searchRoots = [
+    path.join(pluginRoot, "node_modules"),
+    path.resolve(pluginRoot, "../local-model-info/node_modules"),
+    ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter).filter(Boolean) : []),
   ];
-  for (const pkg of candidates) {
+  const worktreesDir = path.resolve(pluginRoot, "../../..");
+  if (path.basename(worktreesDir) === ".worktrees") {
+    const repoRoot = path.dirname(worktreesDir);
+    searchRoots.push(
+      path.join(repoRoot, "plugins/studio-command-center/node_modules"),
+      path.join(repoRoot, "plugins/local-model-info/node_modules"),
+    );
+  }
+  for (const nodeModules of searchRoots) {
+    const pkg = path.join(nodeModules, "esbuild/package.json");
     if (!fs.existsSync(pkg)) continue;
     try {
       return createRequire(pkg)("esbuild");
@@ -25,14 +35,23 @@ const esbuild = loadEsbuild();
 const rawCssPlugin = {
   name: "raw-css-loader",
   setup(build) {
-    build.onResolve({ filter: /\.css\?raw$/ }, (args) => ({
-      path: path.resolve(args.resolveDir, args.path.replace(/\?raw$/, "")),
-      namespace: "raw-css",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "raw-css" }, (args) => ({
-      contents: `export default ${JSON.stringify(fs.readFileSync(args.path, "utf8"))};`,
-      loader: "js",
-    }));
+    build.onResolve({ filter: /\.css\?raw$/ }, (args) => {
+      const absPath = path.resolve(args.resolveDir, args.path.replace(/\?raw$/, ""));
+      const relPath = path.relative(pluginRoot, absPath).split(path.sep).join("/");
+      return {
+        path: relPath,
+        namespace: "raw-css",
+        pluginData: { absPath },
+      };
+    });
+    build.onLoad({ filter: /.*/, namespace: "raw-css" }, (args) => {
+      const absPath = args.pluginData?.absPath ?? path.resolve(pluginRoot, args.path);
+      return {
+        contents: `export default ${JSON.stringify(fs.readFileSync(absPath, "utf8"))};`,
+        loader: "js",
+        watchFiles: [absPath],
+      };
+    });
   },
 };
 
