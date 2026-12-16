@@ -874,6 +874,12 @@ class ServiceTests(unittest.TestCase):
                 elif self.path == "/quota/models":
                     self.send_response(402)
                     self.end_headers()
+                elif self.path == "/unavailable/models":
+                    if self.headers.get("Authorization") != "Bearer private-key":
+                        self.send_response(401)
+                    else:
+                        self.send_response(503)
+                    self.end_headers()
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -885,8 +891,10 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         self.addCleanup(srv.server_close)
 
+        (self.directory / ".env").write_text("MIXED_KEY=private-key\n", encoding="utf-8")
         self.backend.doc["providers"]["local_ok"] = {"api": f"http://127.0.0.1:{port}/v1", "name": "Local OK"}
         self.backend.doc["providers"]["local_402"] = {"api": f"http://127.0.0.1:{port}/quota", "name": "Local Quota"}
+        self.backend.doc["providers"]["local_503"] = {"api": f"http://127.0.0.1:{port}/unavailable", "name": "Colab Bridge", "api_key": "${MIXED_KEY}"}
         res = self.service.call("bridgeHealth", {})
         by_id = {b["providerID"]: b for b in res["bridges"]}
         # Remote https://example.test/v1 ("custom:mixed") must NEVER be probed by bridgeHealth.
@@ -896,6 +904,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(by_id["custom:local_ok"]["modelCount"], 2)
         self.assertEqual(by_id["custom:local_402"]["status"], "quota_exhausted")
         self.assertEqual(by_id["custom:local_402"]["ok"], False)
+        # Authenticated HTTP 503 with ${ENV_VAR} key must map to offline (HTTP 503), NEVER auth_required.
+        self.assertEqual(by_id["custom:local_503"]["status"], "offline")
+        self.assertEqual(by_id["custom:local_503"]["message"], "HTTP 503")
+        self.assertNotEqual(by_id["custom:local_503"]["status"], "auth_required")
 
     def test_settings_update_aa_match_batch_merges_atomically(self):
         updated = self.service.call("settingsUpdate", {

@@ -35,61 +35,80 @@ class PinnedHermesTests(unittest.TestCase):
         self.config = {"providers": {"mixed": {"name": "Mixed", "api": "https://example.test/v1", "api_key": "isolated-private-key", "transport": "chat_completions", "extra_headers": {"X-Private": "isolated-header"}, "extra_body": {"routing": "preserved"}, "models": {"responses-model": {"transport": "responses", "extra_headers": {"X-Model": "private-model"}, "extra_body": {"model_flag": True}}, "chat-model": {"transport": "chat_completions"}}}}}
         (self.home / "config.yaml").write_text(json.dumps(self.config), encoding="utf-8")
 
-    def test_real_named_resolvers_and_auxiliary_client_agree_without_network(self):
+    def test_real_named_resolvers_and_llm_request_middleware_zero_core_override(self):
         from hermes_cli import runtime_provider as rp, runtime_provider_custom as rc
         from agent import auxiliary_client as aux
         from studio.host import HermesHost
-        from studio.routing import install_routing
+        from studio.routing import apply_runtime_overrides, register_routing
         host = HermesHost()
-        captured = []
-        def create(*, api_key, base_url, **kwargs):
-            captured.append((api_key, base_url, kwargs))
-            def no_inference(**kwargs):
-                raise AssertionError("This test must never send a provider request")
-            return types.SimpleNamespace(api_key=api_key, base_url=base_url, chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=no_inference)))
-        with patch.object(rp, "load_pool", return_value=None), patch.object(aux, "_create_openai_client", side_effect=create), rp.frozen_runtime_config(self.config):
-            original = rp._resolve_named_custom_runtime
-            dispose = install_routing(host=host)
-            try:
-                for resolve in (rp._resolve_named_custom_runtime, rc._resolve_named_custom_runtime):
-                    runtime = resolve(requested_provider="custom:mixed", target_model="responses-model")
-                    self.assertEqual(runtime["api_mode"], "codex_responses")
-                    self.assertEqual(runtime["api_key"], "isolated-private-key")
-                    self.assertEqual(runtime["extra_headers"], {"X-Private": "isolated-header", "X-Model": "private-model"})
-                    self.assertEqual(runtime["request_overrides"]["extra_body"], {"routing": "preserved", "model_flag": True})
-                client, model = aux.resolve_provider_client("custom:mixed", "responses-model")
-                self.assertIsInstance(client, aux.CodexAuxiliaryClient)
-                self.assertEqual(model, "responses-model")
-                self.assertEqual(captured[-1][0], "isolated-private-key")
-                self.assertEqual(captured[-1][2]["default_headers"]["X-Private"], "isolated-header")
-                wire, wire_model, _ = client.chat.completions._build_responses_kwargs({"model": model, "messages": [{"role": "user", "content": "synthetic"}], "extra_body": {"routing": "preserved", "model_flag": True}})
-                self.assertEqual(wire["extra_body"], {"routing": "preserved", "model_flag": True})
-                self.assertEqual(wire_model, "responses-model")
-                host.store().transaction(lambda state: state.update({"studio:model-endpoints:v1": {'["custom:mixed","responses-model"]': "chat-completions"}}))
-                client, model = aux.resolve_provider_client("custom:mixed", "responses-model")
-                self.assertNotIsInstance(client, aux.CodexAuxiliaryClient)
-            finally:
-                dispose()
-            self.assertIs(rp._resolve_named_custom_runtime, original)
+        orig_rp = rp._resolve_named_custom_runtime
+        orig_rc = rc._resolve_named_custom_runtime
+        orig_aux = aux.resolve_provider_client
+        middleware = {}
+        ctx = types.SimpleNamespace(
+            register_middleware=lambda kind, fn: middleware.update({kind: fn}) or types.SimpleNamespace(dispose=lambda: middleware.pop(kind, None)),
+        )
+        dispose = register_routing(ctx, host=host)
+        try:
+            # Core resolvers must remain completely untouched.
+            self.assertIs(rp._resolve_named_custom_runtime, orig_rp)
+            self.assertIs(rc._resolve_named_custom_runtime, orig_rc)
+            self.assertIs(aux.resolve_provider_client, orig_aux)
+            with patch.object(rp, "load_pool", return_value=None), rp.frozen_runtime_config(self.config):
+                raw_runtime = rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="responses-model")
+                runtime = apply_runtime_overrides(host, raw_runtime, provider="custom:mixed", model="responses-model", config=self.config)
+                self.assertEqual(runtime["api_mode"], "codex_responses")
+                self.assertEqual(runtime["api_key"], "isolated-private-key")
+                self.assertEqual(runtime["extra_headers"], {"X-Private": "isolated-header", "X-Model": "private-model"})
+                self.assertEqual(runtime["request_overrides"]["extra_body"], {"routing": "preserved", "model_flag": True})
+                rewritten = middleware["llm_request"](
+                    {"model": "responses-model", "input": []},
+                    provider="custom:mixed",
+                    model="responses-model",
+                    base_url=runtime["base_url"],
+                    api_mode="codex_responses",
+                )
+                self.assertIsNotNone(rewritten)
+                self.assertEqual(rewritten["request"]["extra_body"], {"routing": "preserved", "model_flag": True})
+                self.assertEqual(rewritten["request"]["extra_headers"], {"X-Private": "isolated-header", "X-Model": "private-model"})
+        finally:
+            dispose()
+        self.assertIs(rp._resolve_named_custom_runtime, orig_rp)
+        self.assertIs(rc._resolve_named_custom_runtime, orig_rc)
+        self.assertIs(aux.resolve_provider_client, orig_aux)
 
-    def test_real_plugin_registration_has_no_model_calls_and_restores_runtime(self):
-        from hermes_cli import runtime_provider as rp
-        from studio.service import StudioService
+    def test_real_plugin_registration_has_no_model_calls_and_no_core_override(self):
+        from hermes_cli import runtime_provider as rp, runtime_provider_custom as rc
+        from agent import auxiliary_client as aux
         spec = importlib.util.spec_from_file_location("isolated_model_studio", ROOT / "__init__.py")
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        handlers, unloads = {}, []
-        ctx = types.SimpleNamespace(register_rpc=lambda name, fn: handlers.update({name: fn}), on_unload=unloads.append, register_tool=lambda **kwargs: None, register_command=lambda *args, **kwargs: None, register_skill=lambda *args, **kwargs: None, get_config=lambda key, default=None: default)
-        original = rp._resolve_named_custom_runtime
+        handlers, middleware, unloads = {}, {}, []
+        ctx = types.SimpleNamespace(
+            register_rpc=lambda name, fn: handlers.update({name: fn}),
+            register_middleware=lambda kind, fn: middleware.update({kind: fn}) or types.SimpleNamespace(dispose=lambda: middleware.pop(kind, None)),
+            on_unload=unloads.append,
+            register_tool=lambda **kwargs: None,
+            register_command=lambda *args, **kwargs: None,
+            register_skill=lambda *args, **kwargs: None,
+            get_config=lambda key, default=None: default,
+        )
+        orig_rp = rp._resolve_named_custom_runtime
+        orig_rc = rc._resolve_named_custom_runtime
+        orig_aux = aux.resolve_provider_client
         plugin.register(ctx)
         self.addCleanup(lambda: [callback() for callback in reversed(unloads)])
+        self.assertIn("llm_request", middleware)
+        self.assertIs(rp._resolve_named_custom_runtime, orig_rp)
+        self.assertIs(rc._resolve_named_custom_runtime, orig_rc)
+        self.assertIs(aux.resolve_provider_client, orig_aux)
         self.assertFalse(handlers["call"]({"method": "settingsGet", "input": {}, "session_id": "wrong"}, session_id="authorized")["ok"])
         settings = handlers["call"]({"method": "settingsGet", "input": {}}, session_id="authorized")
         self.assertNotIn("autoVerifyFree", settings)
         self.assertEqual(handlers["call"]({"method": "providerSave", "input": {"providerID": "mixed", "baseURL": "https://unapproved.test/v1", "overwrite": True}}, session_id="authorized")["code"], "approval_required")
         for callback in reversed(unloads):
             callback()
-        self.assertIs(rp._resolve_named_custom_runtime, original)
+        self.assertNotIn("llm_request", middleware)
 
     def test_verification_requested_variant_owns_runtime_and_auxiliary_settings(self):
         from agent import auxiliary_client as aux
@@ -115,18 +134,24 @@ class PinnedHermesTests(unittest.TestCase):
     def test_real_main_chat_builder_keeps_responses_scalars_without_chat_arguments(self):
         from hermes_cli import runtime_provider as rp
         from agent.transports.codex import ResponsesApiTransport
-        from studio.routing import install_routing
+        from studio.host import HermesHost
+        from studio.routing import apply_llm_request, apply_runtime_overrides
         config = copy.deepcopy(self.config)
         config["providers"]["mixed"]["studio_request"] = {"max_tokens": 123, "reasoning_effort": "high"}
+        host = HermesHost()
         with patch.object(rp, "load_pool", return_value=None), rp.frozen_runtime_config(config):
-            dispose = install_routing()
-            self.addCleanup(dispose)
-            runtime = rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="responses-model")
+            raw_runtime = rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="responses-model")
+            runtime = apply_runtime_overrides(host, raw_runtime, provider="custom:mixed", model="responses-model", config=config)
             wire = ResponsesApiTransport().build_kwargs("responses-model", [{"role": "user", "content": "synthetic"}], provider="custom:mixed", base_url=runtime["base_url"], request_overrides=runtime["request_overrides"])
+            mw_out = apply_llm_request(host, {"model": "responses-model", "input": []}, provider="custom:mixed", model="responses-model", base_url=runtime["base_url"], api_mode="codex_responses", config=config)
         self.assertNotIn("max_tokens", wire)
         self.assertNotIn("reasoning_effort", wire)
         self.assertEqual(wire["max_output_tokens"], 123)
         self.assertEqual(wire["reasoning"]["effort"], "high")
+        self.assertIsNotNone(mw_out)
+        self.assertNotIn("max_tokens", mw_out["request"])
+        self.assertEqual(mw_out["request"]["max_output_tokens"], 123)
+        self.assertEqual(mw_out["request"]["reasoning"]["effort"], "high")
 
 
 if __name__ == "__main__":

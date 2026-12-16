@@ -5,9 +5,11 @@ Uses strictly stdlib + public Hermes APIs (zero private core imports, zero secre
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import time
@@ -32,6 +34,92 @@ DEFAULT_ORACLE_USER_SERVICES: tuple[str, ...] = (
     "cliproxyapi.service",
     "hermes-cpa-shim.service",
 )
+
+_ENV_REF_RE = re.compile(r"^\$(?:([A-Za-z_][A-Za-z0-9_]{0,63})|\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,63})\})$")
+
+
+def _parse_env_ref(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    m = _ENV_REF_RE.fullmatch(value.strip())
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def _read_dotenv_var(dotenv_path: Path, name: str) -> str:
+    if not name:
+        return ""
+    try:
+        text = dotenv_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() != name:
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        return val
+    return ""
+
+
+def _parse_timestamp_seconds(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+        if num <= 0:
+            return None
+        return num / 1000.0 if num > 1e12 else num
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+            if num > 0:
+                return num / 1000.0 if num > 1e12 else num
+        except ValueError:
+            pass
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _infer_approval_scope(title: str, reason: str, provider: Optional[str], model: Optional[str]) -> str:
+    text = f"{title} {reason}".lower()
+    if any(tok in text for tok in ("budget", "cost", "spend", "billing", "quota", "usd")):
+        return "budget"
+    if any(tok in text for tok in ("provider", "bridge", "colab", "oauth", "vault", "api key", "credential", "endpoint")):
+        return "provider"
+    if any(tok in text for tok in ("plugin", "validate", "release", "merge", "qa gate", "dashboard", "deploy", "ci", "pr #")):
+        return "plugin"
+    if provider and not model:
+        return "provider"
+    return "model"
+
+
+def _infer_approval_risk(task_status: str, block_kind: Optional[str], priority: int, title: str, reason: str) -> str:
+    text = f"{title} {reason}".lower()
+    if task_status == "blocked" and block_kind in ("capability", "needs_input"):
+        return "high"
+    if priority >= 80 or any(tok in text for tok in ("r3", "release", "production", "security", "secret", "force-push", "merge")):
+        return "high"
+    if task_status in ("review", "blocked") or priority >= 40:
+        return "medium"
+    return "low"
 
 
 def resolve_hermes_root(explicit_root: Optional[Path | str] = None) -> Path:
@@ -530,6 +618,141 @@ class HermesStateReader:
         finally:
             conn.close()
 
+    def read_pending_approvals(
+        self,
+        *,
+        board: Optional[str] = None,
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        """Inspect Kanban review and human-blocked gate items read-only for the approvals API."""
+        slug, db_path, available = self._resolve_kanban_board(board)
+        now = time.time()
+        empty = {
+            "board": slug,
+            "available_boards": available,
+            "available": False,
+            "generated_at": now,
+            "pending_count": 0,
+            "total_count": 0,
+            "approvals": [],
+        }
+        if db_path is None:
+            return empty
+        conn = _open_readonly_sqlite(db_path)
+        if conn is None:
+            return empty
+        try:
+            if not _table_exists(conn, "tasks"):
+                return empty
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            rows = conn.execute("SELECT * FROM tasks ORDER BY priority DESC, created_at ASC").fetchall()
+
+            latest_run_summary: dict[str, str] = {}
+            if _table_exists(conn, "task_runs"):
+                run_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_runs)").fetchall()}
+                if {"task_id", "summary"}.issubset(run_cols):
+                    order_col = "started_at" if "started_at" in run_cols else "id"
+                    for r in conn.execute(
+                        f"SELECT task_id, summary FROM task_runs WHERE summary IS NOT NULL AND summary != '' ORDER BY {order_col} DESC"
+                    ).fetchall():
+                        tid = str(r["task_id"])
+                        if tid not in latest_run_summary:
+                            latest_run_summary[tid] = str(r["summary"]).strip()
+
+            latest_comment: dict[str, str] = {}
+            if _table_exists(conn, "task_comments"):
+                comment_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)").fetchall()}
+                if {"task_id", "body"}.issubset(comment_cols):
+                    for r in conn.execute(
+                        "SELECT task_id, body FROM task_comments WHERE body IS NOT NULL AND body != '' ORDER BY id DESC"
+                    ).fetchall():
+                        tid = str(r["task_id"])
+                        if tid not in latest_comment:
+                            latest_comment[tid] = str(r["body"]).strip()
+
+            approvals: list[dict[str, Any]] = []
+            done_added = 0
+            for r in rows:
+                d = dict(r)
+                task_status = str(d.get("status") or "todo").strip().lower()
+                block_kind = str(d.get("block_kind") or "").strip().lower() if "block_kind" in cols else ""
+                if task_status == "review":
+                    gate_status = "pending"
+                elif task_status == "blocked":
+                    if block_kind == "dependency":
+                        continue
+                    gate_status = "pending"
+                elif status == "all" and task_status == "done" and done_added < 20:
+                    gate_status = "approved"
+                    done_added += 1
+                else:
+                    continue
+
+                tid = str(d["id"])
+                title = str(d.get("title") or "").strip()
+                assignee = str(d.get("assignee") or "agent").strip() or "agent"
+                priority = int(d.get("priority") or 0)
+                provider = str(d.get("provider_override") or "").strip() or None if "provider_override" in cols else None
+                model = str(d.get("model_override") or "").strip() or None if "model_override" in cols else None
+                branch = str(d.get("branch_name") or "").strip() or None if "branch_name" in cols else None
+                block_reason = str(d.get("block_reason") or "").strip() if "block_reason" in cols else ""
+                failure_error = str(d.get("last_failure_error") or "").strip() if "last_failure_error" in cols else ""
+
+                raw_reason = (
+                    block_reason
+                    or (latest_run_summary.get(tid) if task_status in ("review", "done") else "")
+                    or latest_comment.get(tid)
+                    or failure_error
+                    or ("Awaiting operator review" if task_status == "review" else "Blocked pending operator input" if task_status == "blocked" else "Completed")
+                )
+                reason = " ".join(raw_reason.split())[:240]
+                scope = _infer_approval_scope(title, reason, provider, model)
+                risk_level = _infer_approval_risk(task_status, block_kind or None, priority, title, reason)
+
+                impact_parts = [f"kanban:{task_status}"]
+                if block_kind:
+                    impact_parts.append(block_kind)
+                if priority:
+                    impact_parts.append(f"p={priority}")
+                if branch:
+                    impact_parts.append(branch)
+
+                created_ts = (
+                    _parse_timestamp_seconds(d.get("updated_at") if "updated_at" in cols else None)
+                    or _parse_timestamp_seconds(d.get("started_at"))
+                    or _parse_timestamp_seconds(d.get("created_at"))
+                    or now
+                )
+
+                approvals.append({
+                    "id": f"kanban:{tid}",
+                    "scope": scope,
+                    "target": title or "/".join(p for p in (provider, model) if p) or tid,
+                    "provider": provider,
+                    "model": model,
+                    "requested_by": assignee,
+                    "task_id": tid,
+                    "reason": reason,
+                    "risk_level": risk_level,
+                    "estimated_impact": " · ".join(impact_parts),
+                    "status": gate_status,
+                    "created_at": created_ts,
+                })
+
+            return {
+                "board": slug,
+                "available_boards": available,
+                "available": True,
+                "generated_at": now,
+                "pending_count": sum(1 for item in approvals if item["status"] == "pending"),
+                "total_count": len(approvals),
+                "approvals": approvals,
+            }
+        except sqlite3.Error:
+            return empty
+        finally:
+            conn.close()
+
     # --- Multi-key vault slot status (metadata only, NEVER secrets) ----------
 
     def _model_studio_keys_paths(self) -> list[Path]:
@@ -679,21 +902,38 @@ class HermesStateReader:
             ]
             return {"checked_at": now, "bridges": bridges, "online_count": 0, "total_count": len(bridges)}
 
+        def _resolve_env_secret(env_name: str) -> str:
+            if not env_name:
+                return ""
+            try:
+                from agent.secret_scope import get_secret_str
+                val = get_secret_str(env_name, "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+            val = str(os.environ.get(env_name) or "").strip()
+            if val:
+                return val
+            for env_file in (self.profile_home / ".env", self.hermes_root / ".env"):
+                val = _read_dotenv_var(env_file, env_name).strip()
+                if val:
+                    return val
+            return ""
+
         def _loopback_bearer(target: dict[str, Any]) -> str:
             # Only ever used for verified loopback /models health checks; never logged or returned.
             inline = str(target.get("_inline_key") or "").strip()
-            if inline and not inline.startswith("${"):
+            inline_env = _parse_env_ref(inline)
+            if inline_env:
+                resolved = _resolve_env_secret(inline_env)
+                if resolved:
+                    return resolved
+            elif inline and not inline.startswith("${"):
                 return inline
             env_name = str(target.get("_key_env") or "").strip()
             if env_name:
-                try:
-                    from agent.secret_scope import get_secret_str
-                    val = get_secret_str(env_name, "").strip()
-                    if val:
-                        return val
-                except Exception:
-                    pass
-                return str(os.environ.get(env_name) or "").strip()
+                return _resolve_env_secret(env_name)
             return ""
 
         def _probe_one(target: dict[str, Any]) -> dict[str, Any]:
@@ -888,6 +1128,7 @@ class HermesStateReader:
         bridges = self.probe_loopback_bridges(probe=probe_bridges)
         services = self.read_oracle_services(probe_systemd=probe_systemd)
         vault = self.read_vault_status()
+        approvals = self.read_pending_approvals(board=board)
         return {
             "generated_at": time.time(),
             "kanban": kanban,
@@ -896,4 +1137,5 @@ class HermesStateReader:
             "bridges": bridges,
             "vault": vault,
             "runtime": runtime,
+            "pending_approvals": approvals["approvals"],
         }

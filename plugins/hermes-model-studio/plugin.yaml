@@ -4,3 +4,5 @@ description: Model catalog, provider management, model verification and endpoint
 provides_tools:
   - refresh-models
   - add-provider
+provides_middleware:
+  - llm_request

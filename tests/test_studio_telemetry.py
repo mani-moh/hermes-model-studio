@@ -753,6 +753,12 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
                 elif self.path == "/quota/v1/models":
                     self.send_response(402)
                     self.end_headers()
+                elif self.path == "/colab/v1/models":
+                    if self.headers.get("Authorization") != "Bearer colab-secret-xyz":
+                        self.send_response(401)
+                    else:
+                        self.send_response(503)
+                    self.end_headers()
                 else:
                     self.send_response(503)
                     self.end_headers()
@@ -764,20 +770,25 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
+        (self.hermes_root / ".env").write_text("COLAB_BRIDGE_KEY=colab-secret-xyz\n", encoding="utf-8")
         reader = HermesStateReader(hermes_root=self.hermes_root, profile_home=self.hermes_root)
         res = reader.probe_loopback_bridges(targets=[
             {"provider_id": "custom:ok", "name": "OK", "base_url": f"http://127.0.0.1:{port}/ok/v1"},
             {"provider_id": "custom:auth", "name": "Auth", "base_url": f"http://127.0.0.1:{port}/auth/v1"},
             {"provider_id": "custom:quota", "name": "Quota", "base_url": f"http://127.0.0.1:{port}/quota/v1"},
+            {"provider_id": "custom:colab-qwen4", "name": "Colab", "base_url": f"http://127.0.0.1:{port}/colab/v1", "_inline_key": "${COLAB_BRIDGE_KEY}"},
             # Non-loopback MUST be filtered out and never probed
             {"provider_id": "custom:remote", "name": "Remote", "base_url": "https://example.invalid/v1"},
         ])
         by_id = {b["provider_id"]: b for b in res["bridges"]}
-        self.assertEqual(set(by_id.keys()), {"custom:ok", "custom:auth", "custom:quota"})
+        self.assertEqual(set(by_id.keys()), {"custom:ok", "custom:auth", "custom:quota", "custom:colab-qwen4"})
         self.assertEqual(by_id["custom:ok"]["status"], "online")
         self.assertEqual(by_id["custom:ok"]["model_count"], 2)
         self.assertEqual(by_id["custom:auth"]["status"], "auth_required")
         self.assertEqual(by_id["custom:quota"]["status"], "quota_exhausted")
+        # Authenticated bridge returning HTTP 503 must report degraded/503, NEVER auth_required
+        self.assertEqual(by_id["custom:colab-qwen4"]["status"], "degraded")
+        self.assertEqual(by_id["custom:colab-qwen4"]["status_code"], 503)
         self.assertEqual(res["online_count"], 1)
 
     def test_studio_state_kanban_and_roster(self):
@@ -889,6 +900,12 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
             self.assertEqual(st.status_code, 200)
             self.assertTrue(st.json()["kanban"]["available"])
 
+            appr = client.get("/api/plugins/studio-telemetry/approvals")
+            self.assertEqual(appr.status_code, 200)
+            self.assertTrue(appr.json()["available"])
+            self.assertIn("approvals", appr.json())
+            self.assertEqual(client.get("/api/plugins/studio-telemetry/approvals?status=invalid").status_code, 400)
+
             # Budget update + alert ack
             put = client.put(
                 "/api/plugins/studio-telemetry/budgets",
@@ -999,6 +1016,106 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
                     default_paths = default_reader._model_studio_keys_paths()
                     self.assertEqual(default_paths[0], prof_ms / "keys.json")
                     self.assertLess(default_paths.index(prof_ms / "keys.json"), default_paths.index(global_ms / "keys.json"))
+
+    def test_approvals_endpoint_reads_kanban_review_and_blocked_items_readonly(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        kb_path = self.hermes_root / "kanban" / "boards" / "hermes-model-studio" / "kanban.db"
+        conn = sqlite3.connect(str(kb_path))
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS task_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT,
+                author TEXT,
+                body TEXT,
+                created_at REAL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, title, assignee, status, priority, branch_name, model_override, provider_override, block_kind, created_at, started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("t_rev1", "Review plugin release gate PR #2", "studio-qa", "review", 85, "feat/release", "gemini-4-hydrogen-high", "antigravity-oauth", None, self.now - 300, self.now - 200),
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, title, assignee, status, priority, branch_name, model_override, provider_override, block_kind, created_at, started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("t_blk_human", "Approve new Colab provider endpoint", "studio-ops", "blocked", 60, None, None, "custom:colab-qwen4", "needs_input", self.now - 250, self.now - 150),
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, title, assignee, status, priority, branch_name, model_override, provider_override, block_kind, created_at, started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("t_blk_dep", "Waiting on parent task", "studio-frontend", "blocked", 50, None, None, None, "dependency", self.now - 200, None),
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, title, assignee, status, priority, branch_name, model_override, provider_override, block_kind, created_at, completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("t_done1", "Completed telemetry schema", "studio-systems", "done", 40, None, None, None, None, self.now - 500, self.now - 100),
+        )
+        conn.execute(
+            "INSERT INTO task_runs(task_id, profile, status, started_at, outcome, summary) VALUES (?,?,?,?,?,?)",
+            ("t_rev1", "studio-qa", "completed", self.now - 180, "review", "All 117 tests passed; ready for operator sign-off."),
+        )
+        conn.execute(
+            "INSERT INTO task_comments(task_id, author, body, created_at) VALUES (?,?,?,?)",
+            ("t_blk_human", "studio-ops", "Need operator approval to switch Colab endpoint URL.", self.now - 120),
+        )
+        conn.commit()
+        conn.close()
+
+        before_mtime_ns = kb_path.stat().st_mtime_ns
+        before_size = kb_path.stat().st_size
+
+        spec = importlib.util.spec_from_file_location(
+            "test_studio_telemetry_approvals_api", PLUGIN_ROOT / "dashboard" / "plugin_api.py"
+        )
+        assert spec is not None and spec.loader is not None
+        api = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = api
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(api)
+
+        app = FastAPI()
+        app.include_router(api.router, prefix="/api/plugins/studio-telemetry")
+        with patch.object(api, "get_service", return_value=self.service), TestClient(app) as client:
+            resp = client.get("/api/plugins/studio-telemetry/approvals")
+            self.assertEqual(resp.status_code, 200)
+            payload = resp.json()
+            self.assertTrue(payload["available"])
+            self.assertEqual(payload["board"], "hermes-model-studio")
+            self.assertEqual(payload["pending_count"], 2)
+            self.assertEqual(payload["total_count"], 2)
+            by_task = {item["task_id"]: item for item in payload["approvals"]}
+            # Dependency-blocked tasks must NOT appear as human approval gates
+            self.assertEqual(set(by_task.keys()), {"t_rev1", "t_blk_human"})
+
+            rev = by_task["t_rev1"]
+            self.assertEqual(rev["id"], "kanban:t_rev1")
+            self.assertEqual(rev["scope"], "plugin")
+            self.assertEqual(rev["risk_level"], "high")
+            self.assertEqual(rev["status"], "pending")
+            self.assertEqual(rev["requested_by"], "studio-qa")
+            self.assertEqual(rev["provider"], "antigravity-oauth")
+            self.assertEqual(rev["model"], "gemini-4-hydrogen-high")
+            self.assertIn("operator sign-off", rev["reason"])
+            self.assertIsInstance(rev["created_at"], float)
+
+            blk = by_task["t_blk_human"]
+            self.assertEqual(blk["scope"], "provider")
+            self.assertEqual(blk["risk_level"], "high")
+            self.assertEqual(blk["status"], "pending")
+            self.assertEqual(blk["requested_by"], "studio-ops")
+            self.assertIn("Colab endpoint", blk["reason"])
+
+            # status=all includes completed tasks as approved
+            resp_all = client.get("/api/plugins/studio-telemetry/approvals?status=all")
+            self.assertEqual(resp_all.status_code, 200)
+            all_by_task = {item["task_id"]: item for item in resp_all.json()["approvals"]}
+            self.assertIn("t_done1", all_by_task)
+            self.assertEqual(all_by_task["t_done1"]["status"], "approved")
+
+            # Invalid status returns 400
+            self.assertEqual(client.get("/api/plugins/studio-telemetry/approvals?status=bogus").status_code, 400)
+
+        # Kanban DB must remain strictly unmodified (read-only)
+        self.assertEqual(kb_path.stat().st_mtime_ns, before_mtime_ns)
+        self.assertEqual(kb_path.stat().st_size, before_size)
 
 
 if __name__ == "__main__":

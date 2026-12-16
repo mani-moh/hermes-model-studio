@@ -46,6 +46,8 @@ def generate_once(job, *, resolver=None, builder=None):
             kwargs = builder(provider, model_id, messages, timeout=45, reasoning_config=reasoning, base_url=runtime.get("base_url"))
             built = kwargs
             kwargs = _merge_kwargs(kwargs, runtime.get("request_overrides", {}))
+            if runtime.get("extra_headers"):
+                kwargs = _merge_kwargs(kwargs, {"extra_headers": runtime["extra_headers"]})
             kwargs = _merge_kwargs(kwargs, model_config.get("studio_request", {}))
             if model_config.get("extra_body"):
                 kwargs = _merge_kwargs(kwargs, {"extra_body": model_config["extra_body"]})
@@ -93,14 +95,15 @@ def generate_job(job):
     from agent.runtime_scope import bind_state, scope_for_profile
     from hermes_cli import runtime_provider as rp
     from .host import HermesHost, models_dict
-    from .routing import install_routing, _WORKSPACE
+    from .routing import apply_runtime_overrides, _WORKSPACE
     host = HermesHost()
     with bind_state(scope_for_profile(job["home"]), secrets=job["secretScope"], hydrate_secrets=False, terminal=False):
         workspace_token = _WORKSPACE.set(job.get("workspace"))
-        dispose = install_routing(host=host)
         try:
             model = job["model"]
             config = copy.deepcopy(job["config"])
+            if job.get("workspace"):
+                config = host.effective_config(config, workspace=job.get("workspace"), expand=False)
             if model.get("variant") is not None:
                 config.setdefault("agent", {})["reasoning_effort"] = model["variant"]
             with rp.frozen_runtime_config(config):
@@ -108,6 +111,14 @@ def generate_job(job):
                 declared = runtime.get("requested_provider")
                 if declared and declared != model["providerID"]:
                     raise LookupError("Model not found on the selected provider")
+                runtime = apply_runtime_overrides(
+                    host,
+                    runtime,
+                    provider=model["providerID"],
+                    model=model["id"],
+                    config=config,
+                    workspace=job.get("workspace"),
+                )
                 entries = host.providers(config=config)
                 source = entries.get(model["providerID"])
                 model_config = models_dict(source["entry"]).get(model["id"], {}) if source else {}
@@ -115,5 +126,4 @@ def generate_job(job):
         except Exception as error:
             return generation_failure(error)
         finally:
-            dispose()
             _WORKSPACE.reset(workspace_token)

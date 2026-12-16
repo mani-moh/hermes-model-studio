@@ -478,8 +478,9 @@ class StudioService:
                 cred = self.host.credential(identity, source)
             except Exception:
                 cred = ""
+            from .host import classify_http_status, parse_env_ref
             headers = {"Accept": "application/json"}
-            if cred:
+            if cred and not parse_env_ref(cred):
                 headers["Authorization"] = f"Bearer {cred}"
             req = urllib.request.Request(raw_url + "/models", headers=headers, method="GET")
             started = time.perf_counter()
@@ -508,7 +509,11 @@ class StudioService:
             except urllib.error.HTTPError as err:
                 latency = int((time.perf_counter() - started) * 1000)
                 code = int(getattr(err, "code", 0) or 0)
-                status = "auth_required" if code in (401, 403) else "quota_exhausted" if code == 402 else "offline"
+                try:
+                    err.close()
+                except Exception:
+                    pass
+                status = classify_http_status(code, has_api_key=bool(cred and not parse_env_ref(cred)))
                 msg = "OAuth / login required" if status == "auth_required" else "Free quota exhausted (HTTP 402)" if status == "quota_exhausted" else f"HTTP {code}"
                 return {"providerID": identity, "name": name, "baseURL": display_url(raw_url), "ok": False, "status": status, "latencyMs": latency, "checkedAt": int(time.time() * 1000), "message": msg}
             except Exception:

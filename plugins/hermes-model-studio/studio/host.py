@@ -21,14 +21,62 @@ DISCOVERY = "hermes:discovery:v1"
 PROVIDER_KEYS = "hermes:provider-keys:v1"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 KEY_ROTATION_MODES = ("manual", "failover", "round-robin")
-_ENV_REF_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]{0,63})$")
+_ENV_REF_RE = re.compile(r"^\$(?:([A-Za-z_][A-Za-z0-9_]{0,63})|\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,63})\})$")
 
 
 def parse_env_ref(value):
     if not isinstance(value, str):
         return None
     m = _ENV_REF_RE.fullmatch(value.strip())
-    return m.group(1) if m else None
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def _read_dotenv_var(dotenv_path, name):
+    if not isinstance(name, str) or not name:
+        return ""
+    try:
+        text = Path(dotenv_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() != name:
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        return val
+    return ""
+
+
+def classify_http_status(code, *, has_api_key=True):
+    """Classify an HTTP probe status without conflating 5xx/unreachable errors with auth_required."""
+    status_code = int(code or 0)
+    if status_code in (401, 403):
+        return "auth_required"
+    if status_code == 402:
+        return "quota_exhausted"
+    if not has_api_key and status_code == 0:
+        return "auth_required"
+    return "offline"
+
+
+def classify_discovery_auth_status(discovery_status, *, has_api_key=False):
+    """Reserve 'auth_required' strictly for missing API keys or explicit HTTP 401/403 ('auth_error')."""
+    if discovery_status == "ok":
+        return "ok"
+    if discovery_status == "auth_error" or not has_api_key:
+        return "auth_required"
+    if discovery_status in ("http_error", "timeout", "unreachable"):
+        return "unreachable"
+    return "unreachable"
 
 
 def route_fingerprint(entry, *, active_key_id=None, protocol_name=None):
@@ -328,8 +376,12 @@ class HermesHost:
                 else:
                     providers[key] = copy.deepcopy(entry)
         if expand and self._backend is None:
-            from hermes_cli.config import _expand_env_vars
-            doc = _expand_env_vars(doc)
+            try:
+                from hermes_cli.config import _expand_env_vars
+            except ImportError:
+                _expand_env_vars = None
+            if _expand_env_vars is not None:
+                doc = _expand_env_vars(doc)
         return doc
 
     def providers(self, *, session_id=None, workspace=None, config=None, state=None):
@@ -611,8 +663,10 @@ class HermesHost:
         slots = list(bucket.get("keys", [])) if isinstance(bucket, dict) and isinstance(bucket.get("keys"), list) else []
         stored_active_id = bucket.get("activeKeyId") if isinstance(bucket, dict) else None
         rotation = bucket.get("rotation") if isinstance(bucket, dict) and bucket.get("rotation") in KEY_ROTATION_MODES else "manual"
-        current_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
-        current_env = entry.get("key_env") or entry.get("api_key_env")
+        raw_inline = entry.get("api_key") if isinstance(entry.get("api_key"), str) and entry.get("api_key") else None
+        inline_env_ref = parse_env_ref(raw_inline)
+        current_inline = None if inline_env_ref else raw_inline
+        current_env = entry.get("key_env") or entry.get("api_key_env") or inline_env_ref
         current_env = current_env if isinstance(current_env, str) and current_env else None
 
         active_id = None
@@ -1078,21 +1132,37 @@ class HermesHost:
         }
 
     def discovery_identity(self, entry):
-        key_env = entry.get("key_env") or entry.get("api_key_env")
+        key_env = entry.get("key_env") or entry.get("api_key_env") or parse_env_ref(entry.get("api_key"))
         resolved = self.secret(key_env) if isinstance(key_env, str) and key_env else None
         values = [entry_url(entry), {key: entry.get(key) for key in ("api_key", "key_env", "api_key_env", "key_cmd", "extra_headers", "extra_body", "transport", "api_mode")}, resolved]
         return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
     def secret(self, name):
+        if not isinstance(name, str) or not name:
+            return ""
         if self._secret_lookup:
             return self._secret_lookup(name)
-        from agent.secret_scope import get_secret_str
-        return get_secret_str(name, "")
+        val = ""
+        try:
+            from agent.secret_scope import get_secret_str
+            val = get_secret_str(name, "") or ""
+        except Exception:
+            val = ""
+        if val:
+            return val
+        env_val = os.environ.get(name, "")
+        if env_val:
+            return env_val
+        return _read_dotenv_var(self.home() / ".env", name)
 
     def credential(self, identity, source):
         entry = source["entry"]
+        raw_inline = entry.get("api_key")
+        inline_env = parse_env_ref(raw_inline)
         if self._secret_lookup:
-            return entry.get("api_key") or self.secret(entry.get("key_env") or entry.get("api_key_env") or "")
+            if inline_env:
+                return self.secret(inline_env)
+            return raw_inline or self.secret(entry.get("key_env") or entry.get("api_key_env") or "")
         from hermes_cli import runtime_provider as rp
         from hermes_cli.runtime_provider_custom import _named_entry_probe_key
         config = self.effective_config(workspace=source.get("workspace"))
@@ -1102,7 +1172,11 @@ class HermesHost:
                 raise StudioError("conflict", "Provider is no longer available.")
             if entry.get("key_cmd"):
                 raise StudioError("discovery_failed", "Model discovery is unavailable for command-managed credentials.")
-            return _named_entry_probe_key(rp, resolved, entry_url(entry)) or ""
+            key = _named_entry_probe_key(rp, resolved, entry_url(entry)) or ""
+            unresolved = parse_env_ref(key) or (inline_env if not key else None) or ((entry.get("key_env") or entry.get("api_key_env")) if not key else None)
+            if unresolved:
+                key = self.secret(unresolved) or ""
+            return "" if parse_env_ref(key) else key
 
     def list_providers(self, *, session_id=None, workspace=None):
         entries = self.providers(session_id=session_id, workspace=workspace)
@@ -1123,7 +1197,7 @@ class HermesHost:
             explicit = bool(models_dict(entry)) and not entry.get("models_discovered")
             override = overrides.get(identity)
             discovery = override if isinstance(override, bool) else entry.get("discover_models", not explicit)
-            auth = "env" if entry.get("key_env") or entry.get("api_key_env") else "settings" if entry.get("api_key") else "credential" if entry.get("key_cmd") else "none"
+            auth = "env" if (entry.get("key_env") or entry.get("api_key_env") or parse_env_ref(entry.get("api_key"))) else "settings" if entry.get("api_key") else "credential" if entry.get("key_cmd") else "none"
             api_keys, active_key_id, rotation = self._keys_summary_for(identity, entry, workspace=source.get("workspace"), vault_map=vault_map)
             rows.append({
                 "id": identity,

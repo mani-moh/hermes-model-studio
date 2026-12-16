@@ -11,24 +11,50 @@ sys.path.insert(0, str(ROOT))
 
 
 class PluginTests(unittest.TestCase):
-    def test_plugin_host_refuses_before_registering_partial_routing(self):
+    def test_plugin_host_process_registers_llm_request_middleware_safely(self):
         spec = importlib.util.spec_from_file_location("isolated_studio_plugin", ROOT / "__init__.py")
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        with patch.dict("os.environ", {"HERMES_PLUGIN_HOST_PROCESS": "1"}), patch.object(plugin, "StudioService") as service:
-            with self.assertRaisesRegex(RuntimeError, "plugins.isolation: in_process"):
-                plugin.register(types.SimpleNamespace())
-            service.assert_not_called()
+        middleware, unloads = {}, []
+        ctx = types.SimpleNamespace(
+            register_rpc=lambda name, fn: None,
+            register_middleware=lambda kind, fn: middleware.update({kind: fn}) or types.SimpleNamespace(dispose=lambda: middleware.pop(kind, None)),
+            on_unload=unloads.append,
+            register_tool=lambda **kwargs: None,
+            register_command=lambda *args, **kwargs: None,
+            register_skill=lambda name, path: None,
+            get_config=lambda key, default=None: default,
+        )
+        service = types.SimpleNamespace(
+            host=types.SimpleNamespace(home=lambda: ROOT),
+            call=lambda *args, **kwargs: {"ok": True},
+            cancel=lambda *args, **kwargs: {"ok": True},
+            close=lambda: None,
+        )
+        with patch.dict("os.environ", {"HERMES_PLUGIN_HOST_PROCESS": "1"}), patch.object(plugin, "StudioService", return_value=service):
+            plugin.register(ctx)
+        self.assertIn("llm_request", middleware)
+        for callback in reversed(unloads):
+            callback()
+        self.assertNotIn("llm_request", middleware)
 
     def test_native_handler_uses_authorized_host_session_and_unload_disposes(self):
         spec = importlib.util.spec_from_file_location("test_model_studio_plugin", ROOT / "__init__.py")
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        handlers, unloads, tools, skills = {}, [], {}, {}
-        ctx = types.SimpleNamespace(register_rpc=lambda name, fn: handlers.update({name: fn}), on_unload=unloads.append, register_tool=lambda **kwargs: tools.update({kwargs["name"]: kwargs}), register_command=lambda *args, **kwargs: None, register_skill=lambda name, path: skills.update({name: path}), get_config=lambda key, default=None: default)
+        handlers, unloads, tools, skills, middleware = {}, [], {}, {}, {}
+        ctx = types.SimpleNamespace(
+            register_rpc=lambda name, fn: handlers.update({name: fn}),
+            register_middleware=lambda kind, fn: middleware.update({kind: fn}),
+            on_unload=unloads.append,
+            register_tool=lambda **kwargs: tools.update({kwargs["name"]: kwargs}),
+            register_command=lambda *args, **kwargs: None,
+            register_skill=lambda name, path: skills.update({name: path}),
+            get_config=lambda key, default=None: default,
+        )
         calls = []
         service = types.SimpleNamespace(host=types.SimpleNamespace(home=lambda: ROOT), call=lambda method, input, session_id=None, **kwargs: calls.append((method, session_id)) or {"ok": True}, cancel=lambda request_id, session_id=None: {"ok": True, "cancelled": True}, close=lambda: calls.append("closed"))
-        with patch.object(plugin, "StudioService", return_value=service), patch.object(plugin, "install_routing", return_value=lambda: calls.append("routing restored")):
+        with patch.object(plugin, "StudioService", return_value=service), patch.object(plugin, "register_routing", return_value=lambda: calls.append("routing restored")):
             plugin.register(ctx)
         self.assertFalse(handlers["call"]({"method": "settingsGet", "input": {}, "session_id": "other"}, session_id="authorized")["ok"])
         self.assertTrue(handlers["call"]({"method": "settingsGet", "input": {}, "session_id": "authorized"}, session_id="authorized")["ok"])

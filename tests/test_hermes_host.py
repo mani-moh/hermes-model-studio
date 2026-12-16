@@ -320,6 +320,60 @@ class HermesHostTests(unittest.TestCase):
         after_fp = next(p for p in self.host.list_providers()["providers"] if p["id"] == "custom:mixed")["routeFingerprint"]
         self.assertNotEqual(before_fp, after_fp)
 
+    def test_braced_env_ref_resolution_and_http_error_status_classification(self):
+        from studio.host import (
+            HermesHost,
+            classify_discovery_auth_status,
+            classify_http_status,
+            parse_env_ref,
+        )
+        # Support $VAR, ${VAR}, and ${env:VAR} references
+        self.assertEqual(parse_env_ref("$COLAB_KEY"), "COLAB_KEY")
+        self.assertEqual(parse_env_ref("${COLAB_KEY}"), "COLAB_KEY")
+        self.assertEqual(parse_env_ref("${env:COLAB_KEY}"), "COLAB_KEY")
+        self.assertIsNone(parse_env_ref("sk-literal-key"))
+
+        # Dotenv fallback when secret is present in {home}/.env but not os.environ
+        (self.home / ".env").write_text(
+            'HERMES_PROVIDER_COLAB_QWEN4_API_KEY="colab-bridge-token-123"\n',
+            encoding="utf-8",
+        )
+        self.backend.doc["providers"]["colab-qwen4"] = {
+            "api": "http://127.0.0.1:18000/v1",
+            "api_key": "${HERMES_PROVIDER_COLAB_QWEN4_API_KEY}",
+            "discover_models": True,
+            "models": {"qwen4-abliterated": {}},
+            "models_discovered": True,
+        }
+        dotenv_host = HermesHost(
+            backend=self.backend,
+            home=lambda: self.home,
+            data_dir=lambda: self.home / "plugin-data" / "model-studio",
+        )
+        self.assertEqual(dotenv_host.secret("HERMES_PROVIDER_COLAB_QWEN4_API_KEY"), "colab-bridge-token-123")
+        # list_providers classifies ${VAR} as authSource='env' without leaking inline placeholder
+        listed = {p["id"]: p for p in dotenv_host.list_providers()["providers"]}
+        colab_row = listed["custom:colab-qwen4"]
+        self.assertEqual(colab_row["authSource"], "env")
+        self.assertEqual(colab_row["modelCount"], 1)
+        self.assertNotIn("apiKeys", colab_row)
+
+        # In test/_secret_lookup mode, credential() also resolves ${VAR} rather than returning literal placeholder
+        self.backend.doc["providers"]["colab-qwen4"]["api_key"] = "${MIXED_KEY}"
+        src = self.host.providers()["custom:colab-qwen4"]
+        self.assertEqual(self.host.credential("custom:colab-qwen4", src), "private-key")
+
+        # HTTP 5xx / http_error with configured key must NEVER map to auth_required
+        self.assertEqual(classify_http_status(503, has_api_key=True), "offline")
+        self.assertEqual(classify_http_status(500, has_api_key=True), "offline")
+        self.assertEqual(classify_http_status(401, has_api_key=True), "auth_required")
+        self.assertEqual(classify_http_status(403, has_api_key=True), "auth_required")
+        self.assertEqual(classify_http_status(402, has_api_key=True), "quota_exhausted")
+        self.assertEqual(classify_discovery_auth_status("http_error", has_api_key=True), "unreachable")
+        self.assertEqual(classify_discovery_auth_status("http_error", has_api_key=False), "auth_required")
+        self.assertEqual(classify_discovery_auth_status("auth_error", has_api_key=True), "auth_required")
+        self.assertEqual(classify_discovery_auth_status("ok", has_api_key=True), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

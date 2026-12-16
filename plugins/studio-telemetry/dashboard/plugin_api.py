@@ -163,6 +163,16 @@ async def studio_state(
     )
 
 
+@router.get("/approvals")
+async def approvals(
+    board: Optional[str] = Query(None),
+    status: str = Query("pending"),
+) -> dict[str, Any]:
+    if status not in ("pending", "all"):
+        raise HTTPException(status_code=400, detail=f"Invalid status {status!r}; expected 'pending' or 'all'")
+    return await asyncio.to_thread(lambda: get_service().approvals(board=board, status=status))
+
+
 @router.get("/budgets")
 async def get_budgets(include_historical: bool = Query(True)) -> dict[str, Any]:
     return await asyncio.to_thread(lambda: get_service().get_budgets(include_historical=include_historical))

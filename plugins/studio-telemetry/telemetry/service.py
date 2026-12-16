@@ -320,6 +320,16 @@ class TelemetryService:
         state["telemetry_health"] = self.health()
         return state
 
+    def approvals(
+        self,
+        *,
+        board: Optional[str] = None,
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        if status not in ("pending", "all"):
+            raise ValueError(f"Invalid approval status {status!r}; expected 'pending' or 'all'")
+        return self.reader.read_pending_approvals(board=board, status=status)
+
     def get_budgets(self, *, include_historical: bool = True, now: Optional[float] = None) -> dict[str, Any]:
         hist = self._historical_rows(include_historical=include_historical)
         return self.store.evaluate_budgets(now=now, historical_rows=hist, record_new=False)

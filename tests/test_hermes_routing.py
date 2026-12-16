@@ -1,4 +1,3 @@
-import contextlib
 import copy
 import sys
 import tempfile
@@ -16,145 +15,345 @@ class RoutingTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        self.backend = MemoryBackend({"providers": {"mixed": {"api": "https://mixed.test/v1", "transport": "chat_completions", "models": {"configured": {"transport": "responses"}}}}})
-        self.host = HermesHost(backend=self.backend, home=lambda: self.directory, data_dir=lambda: self.directory / "data")
-        self.runtime_calls = []
-        self.aux_calls = []
-        def named(*, requested_provider, explicit_api_key=None, explicit_base_url=None, target_model=None, config=None):
-            self.runtime_calls.append((requested_provider, target_model))
-            return {"provider": "custom", "requested_provider": requested_provider, "api_mode": "chat_completions", "base_url": explicit_base_url or "https://mixed.test/v1", "api_key": "original-private", "model": target_model, "extra_headers": {"X-Private": "preserved"}, "request_overrides": {"extra_body": {"kept": 1}}}
-        def auxiliary(provider, model=None, async_mode=False, raw_codex=False, explicit_base_url=None, explicit_api_key=None, api_mode=None, main_runtime=None, is_vision=False, task=None, pool_choice=None):
-            self.aux_calls.append({"provider": provider, "model": model, "api_mode": api_mode, "explicit_api_key": explicit_api_key, "async_mode": async_mode})
-            return types.SimpleNamespace(api_mode=api_mode, api_key="original-private", base_url=explicit_base_url or "https://mixed.test/v1"), model
-        self.named = named
-        self.auxiliary = auxiliary
-        self.rp = types.SimpleNamespace(_resolve_named_custom_runtime=named, load_config=lambda: copy.deepcopy(self.backend.doc), frozen_runtime_config=lambda cfg: contextlib.nullcontext())
-        self.rc = types.SimpleNamespace(_resolve_named_custom_runtime=named)
-        self.aux = types.SimpleNamespace(resolve_provider_client=auxiliary)
+        self.backend = MemoryBackend({
+            "providers": {
+                "mixed": {
+                    "api": "https://mixed.test/v1",
+                    "transport": "chat_completions",
+                    "models": {"configured": {"transport": "responses"}},
+                }
+            }
+        })
+        self.host = HermesHost(
+            backend=self.backend,
+            home=lambda: self.directory,
+            data_dir=lambda: self.directory / "data",
+        )
+        self.middlewares = {}
+        self.disposed = []
 
-    def install(self):
-        from studio.routing import install_routing
-        dispose = install_routing(host=self.host, modules=(self.rp, self.rc, self.aux))
+    def _make_runtime(self, *, provider="custom:mixed", model="configured", base_url=None):
+        return {
+            "provider": "custom",
+            "requested_provider": provider,
+            "api_mode": "chat_completions",
+            "base_url": base_url or "https://mixed.test/v1",
+            "api_key": "original-private",
+            "model": model,
+            "extra_headers": {"X-Private": "preserved"},
+            "request_overrides": {"extra_body": {"kept": 1}},
+        }
+
+    def register(self, *, owner_home=None, session_cwd=None):
+        from studio.routing import register_routing
+
+        def reg_mw(kind, callback):
+            self.middlewares[kind] = callback
+            return types.SimpleNamespace(dispose=lambda: self.disposed.append(kind))
+
+        ctx = types.SimpleNamespace(
+            register_middleware=reg_mw,
+            session_cwd=session_cwd,
+            _manager=types.SimpleNamespace(owner_home=owner_home) if owner_home is not None else None,
+        )
+        dispose = register_routing(ctx, host=self.host)
         self.addCleanup(dispose)
-        return dispose
+        return dispose, self.middlewares["llm_request"]
 
     def preference(self, mode):
-        self.host.store().transaction(lambda state: state.update({"studio:model-endpoints:v1": {'["custom:mixed","configured"]': mode}}))
+        self.host.store().transaction(
+            lambda state: state.update({"studio:model-endpoints:v1": {'["custom:mixed","configured"]': mode}})
+        )
 
-    def test_runtime_and_auxiliary_use_same_manual_choice_and_preserve_original_route(self):
+    def test_runtime_overrides_and_endpoint_info_honor_manual_choice_and_preserve_route(self):
+        from studio.routing import apply_runtime_overrides, endpoint_info
         self.preference("chat-completions")
-        self.install()
-        runtime = self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")
+        runtime = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(),
+            provider="custom:mixed",
+            model="configured",
+        )
         self.assertEqual(runtime["api_mode"], "chat_completions")
         self.assertEqual(runtime["api_key"], "original-private")
         self.assertEqual(runtime["extra_headers"], {"X-Private": "preserved"})
         self.assertEqual(runtime["request_overrides"], {"extra_body": {"kept": 1}})
+
         self.preference("responses")
-        self.assertEqual(self.rc._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")["api_mode"], "codex_responses")
-        self.aux.resolve_provider_client("custom:mixed", "configured", async_mode=True)
-        self.assertEqual(self.aux_calls[-1], {"provider": "custom:mixed", "model": "configured", "api_mode": "codex_responses", "explicit_api_key": None, "async_mode": True})
+        runtime2 = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(),
+            provider="custom:mixed",
+            model="configured",
+        )
+        self.assertEqual(runtime2["api_mode"], "codex_responses")
+        info = endpoint_info(self.host, "custom:mixed", self.backend.doc["providers"]["mixed"], "configured")
+        self.assertEqual(info["effective"], "responses")
+        self.assertEqual(info["source"], "manual")
 
     def test_auto_precedence_configured_then_cached_metadata_then_default(self):
-        self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"rawById": {"detected": {"supported_endpoints": ["/v1/responses"]}, "ambiguous": {"supported_endpoints": ["/v1/responses", "/v1/chat/completions"]}, "configured": {"endpoint": "chat_completions"}}})
-        self.install()
-        for model, expected in (("configured", "codex_responses"), ("detected", "codex_responses"), ("ambiguous", "chat_completions"), ("looks-like-responses", "chat_completions")):
+        from studio.routing import apply_runtime_overrides
+        self.host.cache_discovery(
+            "custom:mixed",
+            self.backend.doc["providers"]["mixed"],
+            {
+                "rawById": {
+                    "detected": {"supported_endpoints": ["/v1/responses"]},
+                    "ambiguous": {"supported_endpoints": ["/v1/responses", "/v1/chat/completions"]},
+                    "configured": {"endpoint": "chat_completions"},
+                }
+            },
+        )
+        for model, expected in (
+            ("configured", "codex_responses"),
+            ("detected", "codex_responses"),
+            ("ambiguous", "chat_completions"),
+            ("looks-like-responses", "chat_completions"),
+        ):
             with self.subTest(model=model):
-                result = self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model=model)
+                result = apply_runtime_overrides(
+                    self.host,
+                    self._make_runtime(model=model),
+                    provider="custom:mixed",
+                    model=model,
+                )
                 self.assertEqual(result["api_mode"], expected)
         self.preference("provider-default")
-        self.assertEqual(self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")["api_mode"], "chat_completions")
+        default_res = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="configured"),
+            provider="custom:mixed",
+            model="configured",
+        )
+        self.assertEqual(default_res["api_mode"], "chat_completions")
 
     def test_unrelated_provider_or_explicit_route_is_untouched(self):
+        from studio.routing import apply_runtime_overrides
+        self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.2}
         self.preference("responses")
-        self.install()
-        for provider, url in (("other", None), ("custom:mixed", "https://mixed.test/other"), ("custom:mixed", "https://other.test/v1")):
+        _, mw = self.register()
+        for provider, url in (
+            ("other", None),
+            ("custom:mixed", "https://mixed.test/other"),
+            ("custom:mixed", "https://other.test/v1"),
+        ):
             with self.subTest(provider=provider, url=url):
-                runtime = self.rp._resolve_named_custom_runtime(requested_provider=provider, target_model="configured", explicit_base_url=url)
+                runtime = apply_runtime_overrides(
+                    self.host,
+                    self._make_runtime(provider=provider, base_url=url),
+                    provider=provider,
+                    model="configured",
+                    explicit_base_url=url,
+                )
                 self.assertEqual(runtime["api_mode"], "chat_completions")
-                self.aux.resolve_provider_client(provider, "configured", explicit_base_url=url)
-                self.assertIsNone(self.aux_calls[-1]["api_mode"])
+                res = mw(
+                    {"model": "configured", "messages": []},
+                    provider=provider,
+                    model="configured",
+                    base_url=url or "https://other.test/v1",
+                )
+                self.assertIsNone(res)
 
-    def test_metadata_is_bound_to_endpoint_and_profile_and_unload_restores(self):
-        self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"rawById": {"cached": {"api_type": "responses"}}})
-        dispose = self.install()
+    def test_metadata_is_bound_to_endpoint_and_profile_and_unload_disables_middleware(self):
+        from studio.routing import apply_runtime_overrides
+        self.host.cache_discovery(
+            "custom:mixed",
+            self.backend.doc["providers"]["mixed"],
+            {"rawById": {"cached": {"api_type": "responses"}}},
+        )
+        self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.25}
+        dispose, mw = self.register()
+
+        rewritten = mw(
+            {"model": "cached", "messages": []},
+            provider="custom:mixed",
+            model="cached",
+            base_url="https://mixed.test/v1",
+            api_mode="chat_completions",
+        )
+        self.assertIsNotNone(rewritten)
+        self.assertEqual(rewritten["request"]["temperature"], 0.25)
+        self.assertEqual(rewritten["source"], "model-studio")
+
         self.backend.doc["providers"]["mixed"]["api"] = "https://mixed.test/changed"
-        runtime = self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="cached")
+        runtime = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="cached", base_url="https://mixed.test/changed"),
+            provider="custom:mixed",
+            model="cached",
+        )
         self.assertEqual(runtime["api_mode"], "chat_completions")
+
         self.directory = self.directory / "another-profile"
         self.directory.mkdir()
         self.preference("responses")
-        self.assertEqual(self.host.store().read()["studio:model-endpoints:v1"], {'["custom:mixed","configured"]': "responses"})
+        self.assertEqual(
+            self.host.store().read()["studio:model-endpoints:v1"],
+            {'["custom:mixed","configured"]': "responses"},
+        )
+
         dispose()
-        self.assertIs(self.rp._resolve_named_custom_runtime, self.named)
-        self.assertIs(self.rc._resolve_named_custom_runtime, self.named)
-        self.assertIs(self.aux.resolve_provider_client, self.auxiliary)
+        self.assertEqual(self.disposed, ["llm_request"])
+        self.assertIsNone(
+            mw(
+                {"model": "cached", "messages": []},
+                provider="custom:mixed",
+                model="cached",
+                base_url="https://mixed.test/changed",
+            )
+        )
 
-    def test_original_resolver_exception_is_not_swallowed_or_retried(self):
-        marker = ValueError("private upstream detail")
-        def fails(**kwargs):
-            raise marker
-        self.rp._resolve_named_custom_runtime = fails
-        self.install()
-        with self.assertRaises(ValueError) as caught:
-            self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")
-        self.assertIs(caught.exception, marker)
+    def test_llm_request_middleware_merges_body_headers_scalars_and_preserves_caller_reasoning(self):
+        self.backend.doc["providers"]["mixed"].update({
+            "studio_request": {"temperature": 0.2},
+            "extra_body": {"routing": "original", "reasoning": {"effort": "low"}},
+            "extra_headers": {"X-Provider": "prov-header"},
+        })
+        self.backend.doc["providers"]["mixed"]["models"]["configured"].update({
+            "extra_body": {"model_knob": 3},
+            "extra_headers": {"X-Model": "private-model-header"},
+            "studio_request": {"top_p": 0.9},
+        })
+        _, mw = self.register()
+        base_req = {
+            "model": "configured",
+            "messages": [{"role": "user", "content": "hi"}],
+            "extra_body": {"kept": 1, "reasoning": {"effort": "high"}},
+            "extra_headers": {"X-Private": "preserved"},
+        }
+        original_copy = copy.deepcopy(base_req)
+        out = mw(
+            base_req,
+            provider="custom:mixed",
+            model="configured",
+            base_url="https://mixed.test/v1",
+            api_mode="chat_completions",
+        )
+        self.assertIsNotNone(out)
+        req = out["request"]
+        self.assertEqual(req["temperature"], 0.2)
+        self.assertEqual(req["top_p"], 0.9)
+        self.assertEqual(req["extra_body"], {"kept": 1, "routing": "original", "model_knob": 3, "reasoning": {"effort": "high"}})
+        self.assertEqual(req["extra_headers"], {"X-Private": "preserved", "X-Provider": "prov-header", "X-Model": "private-model-header"})
+        # Input payload must never be mutated in place.
+        self.assertEqual(base_req, original_copy)
 
-    def test_exact_model_runtime_keeps_imported_body_headers_and_parameters(self):
-        self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.2}
-        self.backend.doc["providers"]["mixed"]["models"]["configured"].update({"extra_body": {"model_knob": 3}, "extra_headers": {"X-Model": "private-model-header"}, "studio_request": {"top_p": 0.9}})
-        self.install()
-        runtime = self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")
-        self.assertEqual(runtime["request_overrides"], {"temperature": 0.2, "top_p": 0.9, "extra_body": {"kept": 1, "model_knob": 3}})
-        self.assertEqual(runtime["extra_headers"], {"X-Private": "preserved", "X-Model": "private-model-header"})
+    def test_llm_request_middleware_disambiguates_generic_custom_provider_by_exact_base_url(self):
+        self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.3}
+        self.backend.doc["providers"]["mixed"]["models"]["configured"]["studio_variants"] = {
+            "high": {"extra_body": {"variant_flag": "high"}, "extra_headers": {"X-Variant": "high"}}
+        }
+        self.backend.doc["agent"] = {"reasoning_effort": "high"}
+        _, mw = self.register()
+        out = mw(
+            {"model": "configured", "messages": []},
+            provider="custom",
+            model="configured",
+            base_url="https://mixed.test/v1",
+            api_mode="chat_completions",
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(out["request"]["temperature"], 0.3)
+        self.assertEqual(out["request"]["extra_body"], {"variant_flag": "high"})
+        self.assertEqual(out["request"]["extra_headers"], {"X-Variant": "high"})
 
     def test_discovery_metadata_cannot_cross_header_or_credential_changes(self):
-        self.host.cache_discovery("custom:mixed", self.backend.doc["providers"]["mixed"], {"rawById": {"cached": {"api_type": "responses"}}})
-        self.install()
-        self.assertEqual(self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="cached")["api_mode"], "codex_responses")
+        from studio.routing import apply_runtime_overrides
+        self.host.cache_discovery(
+            "custom:mixed",
+            self.backend.doc["providers"]["mixed"],
+            {"rawById": {"cached": {"api_type": "responses"}}},
+        )
+        res1 = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="cached"),
+            provider="custom:mixed",
+            model="cached",
+        )
+        self.assertEqual(res1["api_mode"], "codex_responses")
         self.backend.doc["providers"]["mixed"]["extra_headers"] = {"X-Account": "another-account"}
-        self.assertEqual(self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="cached")["api_mode"], "chat_completions")
-
-    def test_responses_keeps_body_and_scalars_without_mutating_cached_client(self):
-        class Adapter:
-            def _build_responses_kwargs(self, kwargs):
-                return {"model": kwargs["model"], "input": [], "reasoning": {"effort": "high"}}, kwargs["model"], None
-            def create(self, **kwargs):
-                return self._build_responses_kwargs(kwargs)[0]
-        cached = types.SimpleNamespace(chat=types.SimpleNamespace(completions=Adapter()))
-        def auxiliary(provider, model=None, api_mode=None, async_mode=False):
-            return cached, model
-        self.aux.resolve_provider_client = auxiliary
-        entry = self.backend.doc["providers"]["mixed"]
-        entry.update({"extra_body": {"routing": "original", "reasoning": {"effort": "low"}}, "studio_request": {"temperature": 0.2, "max_tokens": 123}})
-        self.install()
-        client, _ = self.aux.resolve_provider_client("custom:mixed", "configured")
-        wire = client.chat.completions.create(model="configured", messages=[], extra_body={"caller_flag": True, "reasoning": {"effort": "high"}})
-        self.assertEqual(wire["extra_body"], {"routing": "original", "caller_flag": True})
-        self.assertEqual(wire["reasoning"], {"effort": "high"})
-        self.assertEqual(wire["temperature"], 0.2)
-        self.assertEqual(wire["max_output_tokens"], 123)
-        entry["extra_body"] = {"routing": "new"}
-        fresh, _ = self.aux.resolve_provider_client("custom:mixed", "configured")
-        self.assertEqual(fresh.chat.completions.create(model="configured")["extra_body"], {"routing": "new"})
-        self.assertNotIn("extra_body", cached.chat.completions.create(model="configured"))
+        res2 = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="cached"),
+            provider="custom:mixed",
+            model="cached",
+        )
+        self.assertEqual(res2["api_mode"], "chat_completions")
 
     def test_responses_rejects_unrepresentable_scalar_before_inference(self):
-        self.backend.doc["providers"]["mixed"]["studio_request"] = {"top_k": 4}
-        self.install()
         from studio.errors import StudioError
+        from studio.routing import apply_runtime_overrides
+        self.backend.doc["providers"]["mixed"]["studio_request"] = {"top_k": 4}
+        _, mw = self.register()
         with self.assertRaisesRegex(StudioError, "Responses"):
-            self.aux.resolve_provider_client("custom:mixed", "configured")
-        self.assertEqual(self.aux_calls, [])
+            apply_runtime_overrides(
+                self.host,
+                self._make_runtime(model="configured"),
+                provider="custom:mixed",
+                model="configured",
+            )
+        with self.assertRaisesRegex(StudioError, "Responses"):
+            mw(
+                {"model": "configured", "input": []},
+                provider="custom:mixed",
+                model="configured",
+                base_url="https://mixed.test/v1",
+                api_mode="codex_responses",
+            )
 
-    def test_main_responses_runtime_uses_responses_scalar_names(self):
+    def test_responses_middleware_and_runtime_use_responses_scalar_names(self):
+        from studio.routing import apply_runtime_overrides
         self.backend.doc["providers"]["mixed"]["studio_request"] = {"max_tokens": 123, "reasoning_effort": "high"}
-        self.install()
-        runtime = self.rp._resolve_named_custom_runtime(requested_provider="custom:mixed", target_model="configured")
+        runtime = apply_runtime_overrides(
+            self.host,
+            self._make_runtime(model="configured"),
+            provider="custom:mixed",
+            model="configured",
+        )
         overrides = runtime["request_overrides"]
         self.assertNotIn("max_tokens", overrides)
         self.assertNotIn("reasoning_effort", overrides)
         self.assertEqual(overrides["max_output_tokens"], 123)
         self.assertEqual(overrides["reasoning"], {"effort": "high"})
+
+        _, mw = self.register()
+        out = mw(
+            {"model": "configured", "input": []},
+            provider="custom:mixed",
+            model="configured",
+            base_url="https://mixed.test/v1",
+            api_mode="codex_responses",
+        )
+        self.assertIsNotNone(out)
+        req = out["request"]
+        self.assertNotIn("max_tokens", req)
+        self.assertNotIn("reasoning_effort", req)
+        self.assertEqual(req["max_output_tokens"], 123)
+        self.assertEqual(req["reasoning"], {"effort": "high"})
+
+        # Existing explicit caller reasoning must never be clobbered.
+        out_explicit = mw(
+            {"model": "configured", "input": [], "reasoning": {"effort": "low"}},
+            provider="custom:mixed",
+            model="configured",
+            base_url="https://mixed.test/v1",
+            api_mode="codex_responses",
+        )
+        self.assertEqual(out_explicit["request"]["reasoning"], {"effort": "low"})
+
+    def test_owner_home_isolation_skips_foreign_profile(self):
+        self.backend.doc["providers"]["mixed"]["studio_request"] = {"temperature": 0.2}
+        other = self.directory / "other-home"
+        other.mkdir()
+        _, mw = self.register(owner_home=other)
+        self.assertIsNone(
+            mw(
+                {"model": "configured", "messages": []},
+                provider="custom:mixed",
+                model="configured",
+                base_url="https://mixed.test/v1",
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -1,19 +1,16 @@
-"""Unloads cleanly; changes only the transport of an exact named custom route."""
+"""Pure endpoint routing helpers and public llm_request middleware (zero core overrides)."""
 from __future__ import annotations
 
 import copy
-import inspect
 import json
-import threading
 from pathlib import Path
 from contextvars import ContextVar
-from functools import wraps
 
 from .errors import StudioError
 from .host import HermesHost, canonical_id, entry_url, models_dict, route_url
 
 _WORKSPACE = ContextVar("model_studio_workspace", default=None)
-_INSTALL_LOCK = threading.RLock()
+_PROTECTED_REQUEST_KEYS = frozenset({"model", "messages", "input", "tools"})
 _MODES = {
     "responses": "responses", "codex_responses": "responses", "openai_responses": "responses",
     "chat-completions": "chat-completions", "chat_completions": "chat-completions", "openai": "chat-completions",
@@ -179,15 +176,6 @@ def _merge_request(base, request, body, headers):
     return result
 
 
-def _force_auxiliary_wire(aux, client, model, mode, raw_codex):
-    codex = getattr(aux, "CodexAuxiliaryClient", ())
-    if mode == "chat_completions" and codex and isinstance(client, codex):
-        return client._real_client
-    if mode == "codex_responses" and codex and not raw_codex and not isinstance(client, codex):
-        return codex(client, model)
-    return client
-
-
 def _validate_responses_request(mode, request):
     if mode == "codex_responses" and set(request) - {"temperature", "top_p", "max_tokens", "parallel_tool_calls", "store", "service_tier", "reasoning_effort"}:
         raise StudioError("unsupported_parameter", "Imported scalar settings cannot be represented by this Responses route. Review them before generation.")
@@ -204,156 +192,164 @@ def _responses_request(request, effort):
     return result
 
 
-def _preserve_responses_settings(adapter, request):
-    original = adapter._build_responses_kwargs
-    def build(kwargs):
-        result, model, timeout = original(kwargs)
-        body = {key: value for key, value in kwargs.get("extra_body", {}).items() if key not in {"reasoning", "service_tier"}}
-        if body:
-            result["extra_body"] = {**result.get("extra_body", {}), **body}
-        for key in request:
-            if key == "reasoning_effort":
-                if "reasoning" not in result:
-                    result["reasoning"] = {"effort": kwargs[key]}
-            else:
-                result["max_output_tokens" if key == "max_tokens" else key] = kwargs[key]
-        return result, model, timeout
-    adapter._build_responses_kwargs = build
+def _resolve_source(host, provider, config, *, explicit_url=None, actual_url=None, workspace=None):
+    source = _matching_source(host, provider, config, explicit_url=explicit_url, actual_url=actual_url, workspace=workspace)
+    if source is not None:
+        return source
+    # Hermes main-turn middleware receives agent.provider == "custom" for named custom routes.
+    # Disambiguate strictly by configured active provider or an unambiguous exact URL match.
+    if isinstance(provider, str) and provider.strip().lower() == "custom" and actual_url:
+        try:
+            target_route = route_url(actual_url)
+        except StudioError:
+            return None
+        configured_main = config.get("model", {}).get("provider") if isinstance(config.get("model"), dict) else None
+        if isinstance(configured_main, str) and configured_main and configured_main.strip().lower() != "custom":
+            matched = _matching_source(host, configured_main, config, explicit_url=explicit_url, actual_url=actual_url, workspace=workspace)
+            if matched is not None:
+                return matched
+        matches = []
+        for item in host.providers(config=config).values():
+            url = entry_url(item["entry"])
+            if not url:
+                continue
+            try:
+                if route_url(url) == target_route:
+                    matches.append((canonical_id(item["key"]), item["entry"]))
+            except StudioError:
+                continue
+        if len(matches) == 1:
+            return matches[0]
+    return None
 
 
-def install_routing(ctx=None, *, host=None, modules=None):
+def apply_runtime_overrides(host, runtime, *, provider, model=None, config=None, explicit_base_url=None, workspace=None):
+    """Purely apply Model Studio wire/parameter/header overrides to a resolved runtime dict."""
+    if not isinstance(runtime, dict):
+        return runtime
+    workspace = _workspace(host) if workspace is None else workspace
+    effective = host.effective_config(config, workspace=workspace)
+    target_model = model or runtime.get("model")
+    actual_url = runtime.get("base_url")
+    source = _resolve_source(host, provider, effective, explicit_url=explicit_base_url, actual_url=actual_url, workspace=workspace)
+    if source is None:
+        return runtime
+    mode = _selected(host, source[0], target_model, effective, explicit_base_url, workspace=workspace, actual_url=actual_url)
+    effort = _effort(effective)
+    request, body, headers = _model_settings(source, target_model, effort, models=models_dict(source[1]))
+    _validate_responses_request(mode, request)
+    result = {**runtime, **({"api_mode": mode} if mode else {})}
+    if request or body:
+        overrides = _merge_request(result.get("request_overrides", {}), request, body, {})
+        result["request_overrides"] = _responses_request(overrides, effort) if mode == "codex_responses" else overrides
+    if headers:
+        result["extra_headers"] = {**result.get("extra_headers", {}), **headers}
+    return result
+
+
+def apply_llm_request(host, request, *, provider=None, model=None, base_url=None, api_mode=None, workspace=None, config=None, requested_provider=None):
+    """Rewrite an outbound LLM request payload for an exact matching Model Studio route."""
+    if not isinstance(request, dict):
+        return None
+    workspace = _workspace(host) if workspace is None else workspace
+    effective = host.effective_config(config, workspace=workspace)
+    target_model = model or request.get("model")
+    if not isinstance(target_model, str) or not target_model:
+        return None
+    candidate_provider = requested_provider or provider
+    source = _resolve_source(host, candidate_provider, effective, actual_url=base_url, workspace=workspace)
+    if source is None:
+        return None
+    wire = _WIRE.get(protocol(api_mode)) if api_mode else _selected(host, source[0], target_model, effective, None, workspace=workspace, actual_url=base_url)
+    effort = _effort(effective)
+    studio_req, body, headers = _model_settings(source, target_model, effort, models=models_dict(source[1]))
+    _validate_responses_request(wire, studio_req)
+    if not studio_req and not body and not headers:
+        return None
+    try:
+        updated = copy.deepcopy(request)
+    except Exception:
+        updated = dict(request)
+    mapped_req = _responses_request(studio_req, effort) if wire == "codex_responses" else dict(studio_req)
+    for key, value in mapped_req.items():
+        if key in _PROTECTED_REQUEST_KEYS:
+            continue
+        if key == "reasoning" and "reasoning" in request:
+            continue
+        updated[key] = value
+    if body:
+        existing_body = request.get("extra_body") if isinstance(request.get("extra_body"), dict) else {}
+        merged_body = {**existing_body, **body}
+        # Explicit caller reasoning retains Hermes' effort/mandatory-reasoning policy.
+        if "reasoning" in existing_body:
+            merged_body["reasoning"] = existing_body["reasoning"]
+        updated["extra_body"] = merged_body
+    if headers:
+        existing_headers = request.get("extra_headers") if isinstance(request.get("extra_headers"), dict) else {}
+        updated["extra_headers"] = {**existing_headers, **headers}
+    return {
+        "request": updated,
+        "source": "model-studio",
+        "reason": f"Applied Model Studio request overrides for {source[0]}/{target_model}",
+    }
+
+
+def _resolve_middleware_workspace(ctx, host, session_id):
+    if _WORKSPACE.get():
+        return _WORKSPACE.get()
+    if ctx is not None:
+        session_cwd = getattr(ctx, "session_cwd", None)
+        if callable(session_cwd):
+            try:
+                value = session_cwd()
+                if value and Path(value).is_absolute() and Path(value).is_dir():
+                    return str(Path(value).resolve())
+            except Exception:
+                pass
+    if session_id:
+        try:
+            value = host.session_workspace(session_id)
+            if value and Path(value).is_absolute() and Path(value).is_dir():
+                return str(Path(value).resolve())
+        except Exception:
+            pass
+    return _workspace(host)
+
+
+def register_routing(ctx, *, host=None):
+    """Register Model Studio's public llm_request middleware without modifying Hermes core."""
     host = host or HermesHost(ctx)
-    if modules is None:
-        from hermes_cli import runtime_provider as rp, runtime_provider_custom as rc
-        from agent import auxiliary_client as aux
-    else:
-        rp, rc, aux = modules
     owner = None
     if ctx is not None:
         manager = getattr(ctx, "_manager", None)
         owner = getattr(manager, "owner_home", None)
     active = True
-    replacements = []
 
     def enabled():
         return active and (owner is None or host.home() == Path(owner).resolve())
 
-    def install_runtime(module):
-        original = module._resolve_named_custom_runtime
-        signature = inspect.signature(original)
-        if not {"requested_provider", "target_model", "config"}.issubset(signature.parameters) and not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in signature.parameters.values()):
-            raise StudioError("unsupported_host", "This Hermes runtime revision is not supported by Model Studio.")
-        @wraps(original)
-        def wrapped(*args, **kwargs):
-            if not enabled():
-                return original(*args, **kwargs)
-            bound = signature.bind(*args, **kwargs)
-            params = bound.arguments
-            if set(params) == {"kwargs"}:
-                params = params["kwargs"]
-            workspace = _workspace(host)
-            config = params.get("config")
-            config = rp.load_config() if config is None else config
-            config = host.effective_config(config, workspace=workspace)
-            call = dict(kwargs)
-            if workspace:
-                call["config"] = config
-            result = original(*args, **call)
-            if not isinstance(result, dict):
-                return result
-            model = params.get("target_model") or result.get("model")
-            mode = _selected(host, params.get("requested_provider"), model, config, params.get("explicit_base_url"), workspace=workspace, actual_url=result.get("base_url"))
-            source = _matching_source(host, params.get("requested_provider"), config, params.get("explicit_base_url"), result.get("base_url"), workspace)
-            if source is None:
-                return result
-            effort = _effort(config)
-            request, body, headers = _model_settings(source, model, effort, models=models_dict(source[1]))
-            _validate_responses_request(mode, request)
-            result = {**result, **({"api_mode": mode} if mode else {})}
-            if request or body:
-                overrides = _merge_request(result.get("request_overrides", {}), request, body, {})
-                result["request_overrides"] = _responses_request(overrides, effort) if mode == "codex_responses" else overrides
-            if headers:
-                result["extra_headers"] = {**result.get("extra_headers", {}), **headers}
-            return result
-        module._resolve_named_custom_runtime = wrapped
-        replacements.append((module, "_resolve_named_custom_runtime", original, wrapped))
+    def llm_request_middleware(request, *, provider=None, model=None, base_url=None, api_mode=None, session_id=None, requested_provider=None, **kwargs):
+        if not enabled():
+            return None
+        workspace = _resolve_middleware_workspace(ctx, host, session_id)
+        return apply_llm_request(
+            host,
+            request,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_mode=api_mode,
+            workspace=workspace,
+            requested_provider=requested_provider,
+        )
 
-    def install_auxiliary():
-        original = aux.resolve_provider_client
-        signature = inspect.signature(original)
-        if not {"provider", "model", "api_mode"}.issubset(signature.parameters):
-            raise StudioError("unsupported_host", "This Hermes auxiliary client revision is not supported by Model Studio.")
-        @wraps(original)
-        def wrapped(*args, **kwargs):
-            if not enabled():
-                return original(*args, **kwargs)
-            bound = signature.bind(*args, **kwargs)
-            params = bound.arguments
-            workspace = _workspace(host)
-            config = host.effective_config(rp.load_config(), workspace=workspace)
-            mode = _selected(host, params.get("provider"), params.get("model"), config, params.get("explicit_base_url"), workspace=workspace)
-            source = _matching_source(host, params.get("provider"), config, params.get("explicit_base_url"), workspace=workspace)
-            requested_async = params.get("async_mode", False)
-            if mode:
-                bound.arguments["api_mode"] = mode
-            source_models = models_dict(source[1]) if source else None
-            if source:
-                request, body, headers = _model_settings(source, params.get("model"), _effort(config), models=source_models)
-                _validate_responses_request(mode, request)
-                if hasattr(aux, "_to_async_client"):
-                    bound.arguments["async_mode"] = False
-            with rp.frozen_runtime_config(config):
-                client, model = original(*bound.args, **bound.kwargs)
-            if source and client is not None:
-                if mode:
-                    client = _force_auxiliary_wire(aux, client, model, mode, params.get("raw_codex", False))
-                request, body, headers = _model_settings(source, model, _effort(config), models=models_dict(source[1]) if params.get("model") != model else source_models)
-                # Hermes caches clients; route-specific wrappers must never alter a cached instance.
-                if hasattr(client, "chat"):
-                    client = copy.copy(client)
-                    client.chat = copy.copy(client.chat)
-                    client.chat.completions = copy.copy(client.chat.completions)
-                    if mode == "codex_responses" and hasattr(client.chat.completions, "_build_responses_kwargs"):
-                        _preserve_responses_settings(client.chat.completions, request)
-                if requested_async and hasattr(aux, "_to_async_client"):
-                    client, model = aux._to_async_client(client, model, is_vision=params.get("is_vision", False))
-                if (request or body or headers) and hasattr(client, "chat"):
-                    original_create = client.chat.completions.create
-                    def arguments(kwargs):
-                        merged = {**request, **kwargs}
-                        merged = _merge_request(merged, {}, body, headers)
-                        # Explicit caller reasoning retains Hermes' effort/mandatory-reasoning policy.
-                        if "reasoning" in kwargs.get("extra_body", {}):
-                            merged.setdefault("extra_body", {})["reasoning"] = kwargs["extra_body"]["reasoning"]
-                        return merged
-                    if requested_async:
-                        @wraps(original_create)
-                        async def create(**kwargs):
-                            return await original_create(**arguments(kwargs))
-                    else:
-                        @wraps(original_create)
-                        def create(**kwargs):
-                            return original_create(**arguments(kwargs))
-                    client.chat.completions.create = create
-            return client, model
-        aux.resolve_provider_client = wrapped
-        replacements.append((aux, "resolve_provider_client", original, wrapped))
+    registration = ctx.register_middleware("llm_request", llm_request_middleware)
 
     def dispose():
         nonlocal active
         active = False
-        with _INSTALL_LOCK:
-            for module, name, original, replacement in reversed(replacements):
-                if getattr(module, name) is replacement:
-                    setattr(module, name, original)
+        dispose_fn = getattr(registration, "dispose", None)
+        if callable(dispose_fn):
+            dispose_fn()
 
-    with _INSTALL_LOCK:
-        try:
-            install_runtime(rp)
-            install_runtime(rc)
-            install_auxiliary()
-        except BaseException:
-            dispose()
-            raise
     return dispose
