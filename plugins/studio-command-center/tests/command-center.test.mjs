@@ -332,3 +332,372 @@ test("built artifacts contain no absolute /home/ or .worktrees/ filesystem paths
     assert.doesNotMatch(content, /raw-css:\//, `${relPath} must not emit absolute raw-css module paths`);
   }
 });
+
+async function bundleVirtualCjs(contents) {
+  const esbuild = loadEsbuild();
+  const result = await esbuild.build({
+    absWorkingDir: pluginRoot,
+    stdin: { contents, resolveDir: pluginRoot, loader: "ts" },
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    target: "es2022",
+  });
+  const code = result.outputFiles[0].text;
+  const mod = { exports: {} };
+  const fn = new Function("require", "module", "exports", code);
+  fn(createRequire(import.meta.url), mod, mod.exports);
+  return mod.exports;
+}
+
+test("live approvals normalize review/blocked kinds, build CLI commands, and render OperatorView badges & copy controls", async () => {
+  const bundle = await bundleVirtualCjs(`
+    export { normalizeApprovals, buildApprovalCliCommands } from "./src/api/client.ts";
+    export { setRuntimeBridge } from "./src/sdk-bridge.ts";
+    export { OperatorView } from "./src/components/OperatorView.ts";
+  `);
+
+  const rawPayload = {
+    board: "model-studio",
+    pending_count: 2,
+    total_count: 2,
+    approvals: [
+      {
+        id: "kanban:t_rev1",
+        scope: "model",
+        target: "Review Qwen4 routing PR",
+        provider: "custom",
+        model: "colab-qwen4",
+        requested_by: "studio-frontend",
+        task_id: "t_rev1",
+        reason: "Awaiting operator review of ProvidersTab badge diff",
+        risk_level: "medium",
+        estimated_impact: "kanban:review · p=90 · feat/providers-badge",
+        status: "pending",
+        created_at: 1797385500,
+      },
+      {
+        id: "kanban:t_blk1",
+        scope: "provider",
+        target: "Approve Colab bridge origin",
+        requested_by: "studio-systems",
+        task_id: "t_blk1",
+        reason: "Needs human confirmation for loopback port 8788",
+        risk_level: "high",
+        estimated_impact: "kanban:blocked · needs_input · p=80",
+        status: "pending",
+        created_at: 1797385600,
+      },
+    ],
+  };
+
+  const approvals = bundle.normalizeApprovals(rawPayload, {}, [], "model-studio");
+  assert.equal(approvals.length, 2);
+  assert.equal(approvals[0].kind, "review");
+  assert.equal(approvals[0].blockKind, null);
+  assert.equal(approvals[0].boardSlug, "model-studio");
+  assert.equal(approvals[1].kind, "blocked");
+  assert.equal(approvals[1].blockKind, "needs_input");
+
+  const reviewCli = bundle.buildApprovalCliCommands(approvals[0], "model-studio");
+  assert.equal(reviewCli.inspect, "hermes kanban --board model-studio show t_rev1");
+  assert.equal(reviewCli.unblock, null);
+
+  const blockedCli = bundle.buildApprovalCliCommands(approvals[1], "model-studio");
+  assert.equal(blockedCli.inspect, "hermes kanban --board model-studio show t_blk1");
+  assert.equal(blockedCli.unblock, 'hermes kanban --board model-studio unblock t_blk1 --reason "Approved by operator"');
+
+  const defaultCli = bundle.buildApprovalCliCommands({ taskId: "t_def1", kind: "blocked", boardSlug: "default" });
+  assert.equal(defaultCli.inspect, "hermes kanban show t_def1");
+  assert.equal(defaultCli.unblock, 'hermes kanban unblock t_def1 --reason "Approved by operator"');
+
+  const react = createMockReact();
+  bundle.setRuntimeBridge({
+    createElement: react.createElement,
+    Fragment: react.Fragment,
+    ...react.hooks,
+    fetchJSON: async () => ({}),
+    notify: () => {},
+  });
+  const tree = bundle.OperatorView({
+    boardSlug: "model-studio",
+    approvals,
+    tasks: [],
+    selectedLogTaskId: null,
+    logs: [],
+    logsLoading: false,
+    busyAction: null,
+    onSelectLogTask: () => {},
+    onRefreshLogs: async () => {},
+    onDecideApproval: async () => {},
+    onSafeAction: async () => {},
+    onTerminateRun: async () => {},
+  });
+  const text = renderTreeText(tree);
+  assert.match(text, /Review: 1/);
+  assert.match(text, /Blocked: 1/);
+  assert.match(text, /REVIEW/);
+  assert.match(text, /BLOCKED/);
+  assert.match(text, /NEEDS INPUT/);
+  assert.match(text, /hermes kanban --board model-studio show t_rev1/);
+  assert.match(text, /hermes kanban --board model-studio unblock t_blk1 --reason/);
+  assert.match(text, /Copy Inspect/);
+  assert.match(text, /Copy Unblock/);
+});
+
+test("SSE stream applies exponential backoff reconnect, resets on open, and reflects status in CommandCenterApp", async () => {
+  const clientMod = await bundleToCjs("src/api/client.ts");
+  const appMod = await bundleToCjs("src/components/CommandCenterApp.ts");
+
+  assert.equal(clientMod.computeReconnectDelayMs(1, { baseMs: 1000, maxMs: 30000, jitterRatio: 0 }), 1000);
+  assert.equal(clientMod.computeReconnectDelayMs(2, { baseMs: 1000, maxMs: 30000, jitterRatio: 0 }), 2000);
+  assert.equal(clientMod.computeReconnectDelayMs(3, { baseMs: 1000, maxMs: 30000, jitterRatio: 0 }), 4000);
+  assert.equal(clientMod.computeReconnectDelayMs(10, { baseMs: 1000, maxMs: 30000, jitterRatio: 0 }), 30000);
+
+  const instances = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      this.listeners = new Map();
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    addEventListener(type, fn) {
+      this.listeners.set(type, fn);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const scheduled = [];
+  let timerSeq = 1;
+  let fakeNow = 10_000;
+  const statuses = [];
+  const events = [];
+  const handle = clientMod.createTelemetryStream({
+    window: "24h",
+    EventSourceCtor: FakeEventSource,
+    baseDelayMs: 1000,
+    maxDelayMs: 8000,
+    jitterRatio: 0,
+    nowFn: () => fakeNow,
+    setTimeoutFn: (fn, ms) => {
+      const id = timerSeq++;
+      scheduled.push({ id, fn, ms, cancelled: false });
+      return id;
+    },
+    clearTimeoutFn: (id) => {
+      const entry = scheduled.find((s) => s.id === id);
+      if (entry) entry.cancelled = true;
+    },
+    onStatus: (s) => statuses.push(s),
+    onEvent: (type, data) => events.push({ type, data }),
+  });
+
+  assert.equal(instances.length, 1);
+  assert.match(instances[0].url, /\/api\/plugins\/studio-telemetry\/stream\?window=24h/);
+  assert.equal(statuses.at(-1).state, "connecting");
+
+  instances[0].onopen?.();
+  assert.equal(statuses.at(-1).state, "connected");
+  assert.equal(statuses.at(-1).attempt, 0);
+
+  instances[0].listeners.get("telemetry.snapshot")?.({ data: JSON.stringify({ ok: true }) });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "telemetry.snapshot");
+
+  // First disconnect -> 1s backoff
+  instances[0].onerror?.();
+  assert.equal(instances[0].closed, true);
+  assert.equal(statuses.at(-1).state, "reconnecting");
+  assert.equal(statuses.at(-1).attempt, 1);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 1000);
+  assert.equal(statuses.at(-1).nextRetryAt, 11_000);
+
+  // Trigger retry 1 -> fails again -> 2s backoff
+  fakeNow = 11_000;
+  scheduled[0].fn();
+  assert.equal(instances.length, 2);
+  instances[1].onerror?.();
+  assert.equal(statuses.at(-1).attempt, 2);
+  assert.equal(scheduled[1].ms, 2000);
+
+  // Manual reconnectNow cancels pending timer and reconnects immediately
+  handle.reconnectNow();
+  assert.equal(scheduled[1].cancelled, true);
+  assert.equal(instances.length, 3);
+  instances[2].onopen?.();
+  assert.equal(statuses.at(-1).state, "connected");
+  assert.equal(statuses.at(-1).attempt, 0);
+
+  handle.stop();
+  assert.equal(instances[2].closed, true);
+
+  // Verify CommandCenterApp live SSE badge renders reconnecting state
+  const react = createMockReact();
+  appMod.setRuntimeBridge({
+    createElement: react.createElement,
+    Fragment: react.Fragment,
+    ...react.hooks,
+    fetchJSON: async () => ({}),
+    notify: () => {},
+  });
+  const baseSnap = {
+    loading: false,
+    refreshing: false,
+    streamState: "reconnecting",
+    sseStatus: { state: "reconnecting", attempt: 2, nextRetryAt: Date.now() + 4000, lastEventAt: null, lastError: "SSE stream interrupted" },
+    lastUpdatedAt: Date.now(),
+    boardSlug: "default",
+    availableBoards: ["default"],
+    roster: [],
+    activities: [],
+    commits: [],
+    tasks: [],
+    testChecks: [],
+    serviceHealth: [],
+    telemetry: {
+      window: "24h", available: false, source: "empty",
+      tokens: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, cacheHitRatio: 0 },
+      cost: { estimatedUsd: 0, actualUsd: 0, cacheSavingsUsd: 0, burnRatePerHour: 0, burnRatePerDay: 0, projected30dUsd: 0, windowHours: 24 },
+      budget: { softLimitUsd: 25, hardLimitUsd: 75, currentSpendUsd: 0, softRatio: 0, hardRatio: 0, severity: "ok", alerts: [] },
+      performance: { requests: 0, ttftMs: null, p50LatencyMs: null, p95LatencyMs: null, tokensPerSec: null, errorCount: 0, rateLimit429Count: 0 },
+      attribution: { model: [], provider: [], session: [], role: [], task: [], window: [] },
+    },
+    approvals: [],
+    warnings: [],
+  };
+  const tree = appMod.CommandCenterApp({ initialTab: "roster", initialSnapshot: baseSnap, disablePolling: true });
+  const text = renderTreeText(tree);
+  assert.match(text, /SSE Reconnecting \(#2\)/);
+});
+
+function findNode(node, predicate) {
+  if (node == null || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findNode(item, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof node.type === "function") {
+    return findNode(node.type({ ...node.props, children: node.children }), predicate);
+  }
+  if (predicate(node)) return node;
+  return findNode(node.children ?? [], predicate);
+}
+
+test("TelemetryView filters rows by provider/model text and BoardView filters columns by status chips", async () => {
+  const bundle = await bundleVirtualCjs(`
+    export { setRuntimeBridge } from "./src/sdk-bridge.ts";
+    export { TelemetryView } from "./src/components/TelemetryView.ts";
+    export { BoardView } from "./src/components/BoardView.ts";
+  `);
+
+  const react = createMockReact();
+  bundle.setRuntimeBridge({
+    createElement: react.createElement,
+    Fragment: react.Fragment,
+    ...react.hooks,
+    fetchJSON: async () => ({}),
+    notify: () => {},
+  });
+
+  const telemetrySnap = {
+    window: "24h",
+    available: true,
+    source: "studio-telemetry",
+    tokens: { input: 2000, output: 500, reasoning: 0, cacheRead: 1000, cacheWrite: 0, total: 3500, cacheHitRatio: 0.333 },
+    cost: { estimatedUsd: 1.2, actualUsd: 1.1, cacheSavingsUsd: 0.2, burnRatePerHour: 0.05, burnRatePerDay: 1.1, projected30dUsd: 33, requestCount: 10, windowHours: 24 },
+    budget: { softLimitUsd: 25, hardLimitUsd: 75, currentPeriodUsd: 1.1, periodLabel: "24h", severity: "ok", alerts: [] },
+    performance: { requests: 10, ttftMs: 250, p50LatencyMs: 800, p95LatencyMs: 1400, tokensPerSec: 65, errorCount: 0, rateLimit429Count: 0 },
+    attribution: {
+      model: [
+        { key: "openrouter/claude-sonnet-4", label: "claude-sonnet-4", secondaryLabel: "openrouter", requests: 6, inputTokens: 1200, outputTokens: 300, reasoningTokens: 0, cacheReadTokens: 600, cacheWriteTokens: 0, cacheHitRatio: 0.33, estimatedUsd: 0.9, actualUsd: 0.85, cacheSavingsUsd: 0.15, avgLatencyMs: 820, errorCount: 0, rateLimit429Count: 0 },
+        { key: "antigravity/gemini-4-neon", label: "gemini-4-neon", secondaryLabel: "antigravity", requests: 4, inputTokens: 800, outputTokens: 200, reasoningTokens: 0, cacheReadTokens: 400, cacheWriteTokens: 0, cacheHitRatio: 0.33, estimatedUsd: 0.3, actualUsd: 0.25, cacheSavingsUsd: 0.05, avgLatencyMs: 760, errorCount: 0, rateLimit429Count: 0 },
+      ],
+      provider: [
+        { key: "openrouter", label: "openrouter", requests: 6, inputTokens: 1200, outputTokens: 300, reasoningTokens: 0, cacheReadTokens: 600, cacheWriteTokens: 0, cacheHitRatio: 0.33, estimatedUsd: 0.9, actualUsd: 0.85, cacheSavingsUsd: 0.15, avgLatencyMs: 820, errorCount: 0, rateLimit429Count: 0 },
+        { key: "antigravity", label: "antigravity", requests: 4, inputTokens: 800, outputTokens: 200, reasoningTokens: 0, cacheReadTokens: 400, cacheWriteTokens: 0, cacheHitRatio: 0.33, estimatedUsd: 0.3, actualUsd: 0.25, cacheSavingsUsd: 0.05, avgLatencyMs: 760, errorCount: 0, rateLimit429Count: 0 },
+      ],
+      session: [], role: [], task: [], window: [],
+    },
+  };
+
+  const telemetryProps = {
+    telemetry: telemetrySnap,
+    window: "24h",
+    loading: false,
+    onWindowChange: () => {},
+    onSaveBudget: async () => {},
+  };
+  react.resetCursor();
+  const initialTree = bundle.TelemetryView(telemetryProps);
+  const initialText = renderTreeText(initialTree);
+  assert.match(initialText, /claude-sonnet-4/);
+  assert.match(initialText, /gemini-4-neon/);
+  assert.match(initialText, /Quick filter:/);
+
+  // Type a provider/model filter into the search input and re-render
+  const searchInput = findNode(initialTree, (n) => n.type === "input" && n.props?.type === "search");
+  assert.ok(searchInput, "TelemetryView must render provider/model search input");
+  searchInput.props.onInput({ target: { value: "openrouter" } });
+
+  react.resetCursor();
+  const filteredTelemetryTree = bundle.TelemetryView(telemetryProps);
+  const telemetryText = renderTreeText(filteredTelemetryTree);
+  assert.match(telemetryText, /claude-sonnet-4/);
+  assert.match(telemetryText, /1 \/ 2/);
+  assert.doesNotMatch(telemetryText, /gemini-4-neon/);
+
+  // BoardView status filter chips
+  const boardReact = createMockReact();
+  bundle.setRuntimeBridge({
+    createElement: boardReact.createElement,
+    Fragment: boardReact.Fragment,
+    ...boardReact.hooks,
+    fetchJSON: async () => ({}),
+    notify: () => {},
+  });
+  const tasks = [
+    { id: "t_run1", title: "Active worker task", status: "running", assignee: "studio-frontend", priority: 90, parents: [], children: [], unsatisfiedParents: [] },
+    { id: "t_blk1", title: "Blocked approval task", status: "blocked", assignee: "studio-qa", priority: 80, blockedReason: "Needs review", parents: [], children: [], unsatisfiedParents: [] },
+    { id: "t_done1", title: "Finished task", status: "done", assignee: "studio-systems", priority: 70, parents: [], children: [], unsatisfiedParents: [] },
+  ];
+  const boardProps = {
+    boardSlug: "model-studio",
+    availableBoards: ["model-studio"],
+    tasks,
+    testChecks: [],
+    serviceHealth: [],
+    selectedTaskId: null,
+    busyAction: null,
+    onSelectBoard: () => {},
+    onSelectTask: () => {},
+    onReprioritize: async () => {},
+    onUnblock: async () => {},
+    onPauseOrReclaim: async () => {},
+    onInspectLogs: () => {},
+    onProbeBridge: async () => {},
+  };
+  boardReact.resetCursor();
+  const fullBoardTree = bundle.BoardView(boardProps);
+  const blockedChip = findNode(fullBoardTree, (n) => n.type === "button" && n.props?.["data-status-chip"] === "blocked");
+  assert.ok(blockedChip, "BoardView must render blocked status filter chip");
+  blockedChip.props.onClick();
+
+  boardReact.resetCursor();
+  const boardTree = bundle.BoardView(boardProps);
+  const boardText = renderTreeText(boardTree);
+  assert.match(boardText, /Blocked approval task/);
+  assert.doesNotMatch(boardText, /Active worker task/);
+  assert.doesNotMatch(boardText, /Finished task/);
+  assert.match(boardText, /Clear filters/);
+});

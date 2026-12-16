@@ -71,6 +71,7 @@ async function createHermesHarness(options = {}) {
   const records = {};
   const handlers = {
     catalog: async () => plain(data), analysis: async () => ({ status: 'Loaded', models: [] }), providersList: async () => ({ providers: [] }),
+    bridgeHealth: async () => ({ bridges: [], checkedAt: new Date().toISOString() }),
     settingsGet: async () => plain(settings),
     // Faithful server emulation: aaMatch merges one entry, aaMatches maps are never accepted.
     settingsUpdate: async input => {

@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, metrics, modelRef } from "../../shared/explorer.js";
+import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import type { ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
@@ -84,6 +85,27 @@ export function ModelInspector(props: {
   const managedProvider = createMemo(() =>
     props.store.providersData()?.providers.find((p) => p.id === props.model.providerID) ?? null,
   );
+  const providerBridge = createMemo(() =>
+    props.store.bridgeHealth()?.bridges.find((b) => b.providerID === props.model.providerID) ?? null,
+  );
+  const providerHealth = createMemo(() => {
+    const managed = managedProvider();
+    const meta = providerMeta();
+    return classifyProviderHealth(
+      managed
+        ? {
+            id: managed.id,
+            baseURL: managed.baseURL,
+            status: managed.status || meta?.status,
+            lastError: managed.lastError,
+            authSource: managed.authSource,
+          }
+        : meta
+          ? { id: meta.id, status: meta.status }
+          : { id: props.model.providerID },
+      providerBridge(),
+    );
+  });
 
   async function handleSwitchProviderKey(keyId: string) {
     setSwitchingKey(true);
@@ -276,6 +298,25 @@ export function ModelInspector(props: {
       </div>
 
       <div class="ms-drawer-body">
+        <Show when={providerHealth().isProblem}>
+          <div
+            class={`ms-alert ${providerHealth().kind === "offline_unreachable" ? "ms-alert-danger" : "ms-alert-warn"}`}
+            role="status"
+            data-provider-health-alert={providerHealth().kind}
+          >
+            <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "margin-bottom": "4px" }}>
+              <Show when={providerHealth().badgeLabel}>
+                <span class={`ms-badge ${providerHealth().badgeClass}`} data-provider-health={providerHealth().kind}>
+                  {providerHealth().badgeLabel}
+                </span>
+              </Show>
+              <strong style={{ "font-size": "12px" }}>{providerHealth().detail}</strong>
+            </div>
+            <Show when={providerHealth().guidance}>
+              <div style={{ "font-size": "11.5px" }}>{providerHealth().guidance}</div>
+            </Show>
+          </div>
+        </Show>
         {/* Action Bar */}
         <div class="ms-card">
           <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
@@ -772,8 +813,13 @@ export function ModelInspector(props: {
             <span>Provider Status &amp; Raw Metadata</span>
             <span>{rawOpen() ? "▲" : "▼"}</span>
           </button>
-          <div style={{ "font-size": "11.5px", color: "var(--ms-muted)" }}>
-            {providerMeta()?.status ?? "Catalog data"}
+          <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "font-size": "11.5px", color: "var(--ms-muted)" }}>
+            <Show when={providerHealth().badgeLabel}>
+              <span class={`ms-badge ${providerHealth().badgeClass}`} data-provider-health={providerHealth().kind}>
+                {providerHealth().badgeLabel}
+              </span>
+            </Show>
+            <span>{providerHealth().isProblem ? providerHealth().detail : providerMeta()?.status ?? "Catalog data"}</span>
           </div>
           <Show when={rawOpen()}>
             <pre class="ms-raw-json">{rawJson()}</pre>

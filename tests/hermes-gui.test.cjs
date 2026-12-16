@@ -1157,3 +1157,151 @@ test('composer.top container uses pointer-events passthrough and keeps only its 
   assert.match(styleText, /\.ms-root\.ms-hermes-composer\s*\{[^}]*pointer-events:\s*none/, 'Composer strip must override .ms-root pointer-events: auto');
   assert.match(styleText, /\.ms-root\.ms-hermes-composer\s*>\s*button\s*\{[^}]*pointer-events:\s*auto/, 'Composer action buttons must remain clickable');
 });
+
+test('ProvidersTab and ModelInspector distinguish Offline / Unreachable (HTTP 503 loopback) from Auth required (HTTP 401/403)', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.data.models = [
+    catalogRow(h.data.models[0], 'custom:colab-qwen4', 'qwen4-a3b', 'Colab Qwen4 A3B'),
+    catalogRow(h.data.models[0], 'openrouter', 'claude-sonnet', 'Claude Sonnet'),
+  ];
+  h.data.providers = [
+    { id: 'custom:colab-qwen4', status: 'offline', limits: null },
+    { id: 'openrouter', status: 'Auth required', limits: null },
+  ];
+  h.handlers.providersList = async () => ({
+    providers: [
+      {
+        id: 'custom:colab-qwen4',
+        name: 'Colab Qwen4 Bridge',
+        baseURL: 'http://127.0.0.1:8787/v1',
+        authSource: 'env',
+        hasKey: true,
+        modelCount: 1,
+        status: 'offline',
+        lastError: 'HTTP 503 Service Unavailable (bridge tunnel down)',
+        discoveryMode: 'auto',
+        inGlobalConfig: true,
+        inProjectConfig: false,
+        apiKeys: [],
+      },
+      {
+        id: 'openrouter',
+        name: 'OpenRouter',
+        baseURL: 'https://openrouter.ai/api/v1',
+        authSource: 'none',
+        hasKey: false,
+        modelCount: 1,
+        status: 'auth_required',
+        lastError: 'HTTP 401 Unauthorized: missing API key',
+        discoveryMode: 'auto',
+        inGlobalConfig: true,
+        inProjectConfig: false,
+        apiKeys: [],
+      },
+      {
+        id: 'local-ok',
+        name: 'Local Ollama',
+        baseURL: 'http://127.0.0.1:11434/v1',
+        authSource: 'none',
+        hasKey: false,
+        modelCount: 2,
+        status: 'online',
+        lastError: null,
+        discoveryMode: 'auto',
+        inGlobalConfig: true,
+        inProjectConfig: false,
+        apiKeys: [],
+      },
+    ],
+    defaultModel: 'openrouter/claude-sonnet',
+  });
+  h.handlers.bridgeHealth = async () => ({
+    bridges: [
+      {
+        providerID: 'custom:colab-qwen4',
+        name: 'Colab Qwen4 Bridge',
+        baseURL: 'http://127.0.0.1:8787/v1',
+        ok: false,
+        status: 'offline',
+        httpStatus: 503,
+        latencyMs: 18,
+        modelCount: 0,
+        message: 'HTTP 503 Service Unavailable',
+      },
+      {
+        providerID: 'local-ok',
+        name: 'Local Ollama',
+        baseURL: 'http://127.0.0.1:11434/v1',
+        ok: true,
+        status: 'online',
+        httpStatus: 200,
+        latencyMs: 9,
+        modelCount: 2,
+        message: 'OK',
+      },
+    ],
+    checkedAt: '2026-12-16T06:00:00.000Z',
+  });
+
+  const dialog = await openDialogWith(h);
+  // First inspect the offline loopback model in ModelInspector before opening Providers tab.
+  await click(rowFor(dialog, 'custom:colab-qwen4/qwen4-a3b'));
+  await until(() => elements(dialog).some(node => node.getAttribute('data-provider-health-alert') === 'offline_unreachable'));
+  const inspectorOfflineAlert = elements(dialog).find(node => node.getAttribute('data-provider-health-alert') === 'offline_unreachable');
+  assert.match(inspectorOfflineAlert.textContent, /Offline \/ Unreachable/);
+  assert.match(inspectorOfflineAlert.textContent, /credentials are not/i);
+  assert.doesNotMatch(inspectorOfflineAlert.textContent, /Auth required/);
+
+  // Inspect the auth-required model in ModelInspector.
+  await click(rowFor(dialog, 'openrouter/claude-sonnet'));
+  await until(() => elements(dialog).some(node => node.getAttribute('data-provider-health-alert') === 'auth_required'));
+  const inspectorAuthAlert = elements(dialog).find(node => node.getAttribute('data-provider-health-alert') === 'auth_required');
+  assert.match(inspectorAuthAlert.textContent, /Auth required/);
+  assert.match(inspectorAuthAlert.textContent, /401\/403/);
+  assert.doesNotMatch(inspectorAuthAlert.textContent, /Offline \/ Unreachable/);
+
+  // Switch to Providers tab and verify distinct bridge strip + table badges + guidance + edit drawer.
+  const providersTabBtn = elements(dialog).find(node => node.localName === 'button' && node.getAttribute('role') === 'tab' && node.textContent.includes('Providers'));
+  assert.ok(providersTabBtn, 'Providers tab button must exist');
+  await click(providersTabBtn);
+  await until(() => elements(dialog).some(node => node.getAttribute('data-provider-id') === 'custom:colab-qwen4'));
+  await until(() => elements(dialog).some(node => node.getAttribute('data-bridge-status') === 'offline_unreachable'));
+  await flush();
+
+  const bridgeOfflineBadge = elements(dialog).find(node => node.getAttribute('data-bridge-status') === 'offline_unreachable');
+  assert.ok(bridgeOfflineBadge, 'Bridge strip must render offline_unreachable badge');
+  assert.match(bridgeOfflineBadge.textContent, /Offline \/ Unreachable/);
+  assert.match(bridgeOfflineBadge.textContent, /HTTP 503/);
+  assert.ok(hasClass(bridgeOfflineBadge, 'ms-badge-danger'));
+
+  const bridgeGuidance = elements(dialog).find(node => node.getAttribute('data-bridge-guidance') === 'offline_unreachable');
+  assert.ok(bridgeGuidance, 'Bridge strip must render bridge-down guidance');
+  assert.match(bridgeGuidance.textContent, /credentials are not rejected/i);
+
+  const colabRow = elements(dialog).find(node => node.getAttribute('data-provider-id') === 'custom:colab-qwen4');
+  const colabBadge = elements(colabRow).find(node => node.getAttribute('data-provider-health') === 'offline_unreachable');
+  assert.ok(colabBadge, 'custom:colab-qwen4 row must show Offline / Unreachable badge');
+  assert.equal(colabBadge.textContent.trim(), 'Offline / Unreachable');
+  assert.ok(hasClass(colabBadge, 'ms-badge-danger'));
+  assert.doesNotMatch(colabRow.textContent, /Auth required/);
+  assert.match(colabRow.textContent, /local bridge|upstream tunnel/i);
+
+  const authRow = elements(dialog).find(node => node.getAttribute('data-provider-id') === 'openrouter');
+  const authBadge = elements(authRow).find(node => node.getAttribute('data-provider-health') === 'auth_required');
+  assert.ok(authBadge, 'openrouter row must show Auth required badge');
+  assert.equal(authBadge.textContent.trim(), 'Auth required');
+  assert.ok(hasClass(authBadge, 'ms-badge-warn'));
+  assert.doesNotMatch(authRow.textContent, /Offline \/ Unreachable/);
+  assert.match(authRow.textContent, /Missing API key|401\/403/i);
+
+  // Open Edit drawer on custom:colab-qwen4 and verify Offline / Unreachable danger banner (not Auth required).
+  const editColabBtn = elements(colabRow).find(node => node.localName === 'button' && node.textContent.trim() === 'Edit');
+  assert.ok(editColabBtn);
+  await click(editColabBtn);
+  await until(() => elements(dialog).some(node => node.getAttribute('data-provider-health-alert') === 'offline_unreachable'));
+  const drawerAlert = elements(dialog).find(node => node.getAttribute('data-provider-health-alert') === 'offline_unreachable');
+  assert.ok(hasClass(drawerAlert, 'ms-alert-danger'));
+  assert.match(drawerAlert.textContent, /Offline \/ Unreachable/);
+  assert.doesNotMatch(drawerAlert.textContent, /Auth required/);
+});

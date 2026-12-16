@@ -14,7 +14,8 @@ export type IconName =
   | "alert"
   | "clock"
   | "play"
-  | "pause";
+  | "pause"
+  | "copy";
 
 const PATHS: Record<IconName, string[]> = {
   activity: ["M22 12h-4l-3 9L9 3l-3 9H2"],
@@ -69,6 +70,10 @@ const PATHS: Record<IconName, string[]> = {
   ],
   play: ["M5 3l14 9-14 9V3z"],
   pause: ["M6 4h4v16H6z", "M14 4h4v16h-4z"],
+  copy: [
+    "M9 9h10v12H9z",
+    "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
+  ],
 };
 
 export function Icon(props: { name: IconName; size?: number }) {

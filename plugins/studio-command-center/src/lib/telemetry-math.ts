@@ -100,14 +100,12 @@ export function sortAndFilterAttribution(
   sortKey: AttributionSortKey,
   direction: "asc" | "desc",
 ): AttributionRow[] {
-  const needle = query.trim().toLowerCase();
-  const filtered = needle
-    ? rows.filter(
-        (r) =>
-          r.label.toLowerCase().includes(needle) ||
-          (r.secondaryLabel ?? "").toLowerCase().includes(needle) ||
-          r.key.toLowerCase().includes(needle),
-      )
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = tokens.length
+    ? rows.filter((r) => {
+        const haystack = `${r.label} ${r.secondaryLabel ?? ""} ${r.key}`.toLowerCase();
+        return tokens.every((tok) => haystack.includes(tok));
+      })
     : [...rows];
   const factor = direction === "asc" ? 1 : -1;
   filtered.sort((a, b) => {

@@ -179,9 +179,14 @@ export interface TelemetrySnapshot {
   readonly updatedAt: number | null;
 }
 
+export type ApprovalGateKind = "review" | "blocked" | "gate";
+
 export interface ApprovalGateItem {
   readonly id: string;
   readonly scope: "provider" | "model" | "budget" | "plugin";
+  readonly kind: ApprovalGateKind;
+  readonly blockKind: string | null;
+  readonly boardSlug: string | null;
   readonly target: string;
   readonly provider: string | null;
   readonly model: string | null;
@@ -192,6 +197,22 @@ export interface ApprovalGateItem {
   readonly estimatedImpact: string | null;
   readonly status: "pending" | "approved" | "rejected";
   readonly createdAt: number;
+}
+
+export type SseConnectionState =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "fallback"
+  | "paused"
+  | "unsupported";
+
+export interface SseStatus {
+  readonly state: SseConnectionState;
+  readonly attempt: number;
+  readonly nextRetryAt: number | null;
+  readonly lastEventAt: number | null;
+  readonly lastError: string | null;
 }
 
 export interface WorkerLogLine {
@@ -205,7 +226,8 @@ export interface WorkerLogLine {
 export interface CommandCenterSnapshot {
   readonly loading: boolean;
   readonly refreshing: boolean;
-  readonly streamState: "sse" | "polling" | "degraded" | "paused";
+  readonly streamState: "sse" | "connecting" | "reconnecting" | "polling" | "degraded" | "paused";
+  readonly sseStatus?: SseStatus;
   readonly lastUpdatedAt: number | null;
   readonly boardSlug: string;
   readonly availableBoards: readonly string[];

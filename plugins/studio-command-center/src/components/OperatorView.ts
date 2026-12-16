@@ -1,10 +1,25 @@
 import { h, useEffect, useMemo, useRef, useState } from "../sdk-bridge.ts";
-import type { ApprovalGateItem, KanbanTaskItem, WorkerLogLine } from "../types.ts";
+import { buildApprovalCliCommands } from "../api/client.ts";
+import type { ApprovalGateItem, ApprovalGateKind, KanbanTaskItem, WorkerLogLine } from "../types.ts";
 import { formatRelativeTime } from "../lib/format.ts";
 import { Icon } from "./icons.ts";
-import { EmptyState, SectionCard, StatusPill } from "./ui.ts";
+import { EmptyState, SectionCard, StatusPill, type Tone } from "./ui.ts";
+
+function approvalKindTone(kind: ApprovalGateKind): Tone {
+  if (kind === "blocked") return "danger";
+  if (kind === "review") return "purple";
+  return "info";
+}
+
+function blockKindTone(blockKind: string): Tone {
+  const lower = blockKind.toLowerCase();
+  if (lower === "capability") return "danger";
+  if (lower === "needs_input") return "warn";
+  return "info";
+}
 
 export function OperatorView(props: {
+  boardSlug?: string;
   approvals: readonly ApprovalGateItem[];
   tasks: readonly KanbanTaskItem[];
   selectedLogTaskId: string | null;
@@ -14,6 +29,7 @@ export function OperatorView(props: {
   onSelectLogTask: (taskId: string | null) => void;
   onRefreshLogs: () => Promise<void>;
   onDecideApproval: (item: ApprovalGateItem, decision: "approve" | "reject", note: string) => Promise<void>;
+  onCopyCommand?: (command: string, label: string) => void;
   onSafeAction: (action: "dispatch" | "rescan" | "probeBridge" | "refreshCatalog" | "exportSnapshot") => Promise<void>;
   onTerminateRun: (task: KanbanTaskItem) => Promise<void>;
 }) {
@@ -21,6 +37,8 @@ export function OperatorView(props: {
   const [logQuery, setLogQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [approvalNote, setApprovalNote] = useState("");
+  const [approvalKindFilter, setApprovalKindFilter] = useState<"all" | ApprovalGateKind>("all");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     type: "approve" | "reject" | "terminate";
     id: string;
@@ -33,10 +51,41 @@ export function OperatorView(props: {
     () => props.approvals.filter((a) => a.status === "pending"),
     [props.approvals],
   );
+  const reviewCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "review").length,
+    [pendingApprovals],
+  );
+  const blockedCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "blocked").length,
+    [pendingApprovals],
+  );
+  const gateCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "gate").length,
+    [pendingApprovals],
+  );
+  const filteredApprovals = useMemo(() => {
+    if (approvalKindFilter === "all") return props.approvals;
+    return props.approvals.filter((a) => a.kind === approvalKindFilter);
+  }, [props.approvals, approvalKindFilter]);
   const runningTasks = useMemo(
     () => props.tasks.filter((t) => t.status === "running" && t.currentRunId != null),
     [props.tasks],
   );
+
+  const copyCliCommand = (key: string, command: string, label: string) => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(command);
+      }
+    } catch {
+      // ignore clipboard errors in headless/sandboxed environments
+    }
+    setCopiedKey(key);
+    props.onCopyCommand?.(command, label);
+    setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1800);
+  };
 
   const filteredLogs = useMemo(() => {
     const q = logQuery.trim().toLowerCase();
@@ -92,10 +141,22 @@ export function OperatorView(props: {
           ),
         ),
       ),
-      h(StatusPill, {
-        label: pendingApprovals.length > 0 ? `${pendingApprovals.length} PENDING` : "CLEAR",
-        tone: pendingApprovals.length > 0 ? "warn" : "ok",
-      }),
+      h(
+        "div",
+        { className: "scc-row" },
+        h(StatusPill, {
+          label: `Review: ${reviewCount}`,
+          tone: reviewCount > 0 ? "purple" : "neutral",
+        }),
+        h(StatusPill, {
+          label: `Blocked: ${blockedCount}`,
+          tone: blockedCount > 0 ? "danger" : "neutral",
+        }),
+        h(StatusPill, {
+          label: pendingApprovals.length > 0 ? `${pendingApprovals.length} PENDING` : "CLEAR",
+          tone: pendingApprovals.length > 0 ? "warn" : "ok",
+        }),
+      ),
     ),
 
     /* Confirmation bar for gated operator actions */
@@ -145,19 +206,49 @@ export function OperatorView(props: {
       {
         title: "Pending Model & Provider Approval Gate",
         icon: h(Icon, { name: "shield" }),
-        right: h("input", {
-          className: "scc-input",
-          style: { minWidth: "220px" },
-          placeholder: "Optional operator audit note…",
-          value: approvalNote,
-          onInput: (e: any) => setApprovalNote(e.target.value),
-          onChange: (e: any) => setApprovalNote(e.target.value),
-        }),
+        right: h(
+          "div",
+          { className: "scc-row" },
+          props.approvals.length > 0
+            ? h(
+                "div",
+                { className: "scc-segmented", role: "group", "aria-label": "Filter approvals by kind" },
+                ...([
+                  { id: "all" as const, label: `All (${props.approvals.length})` },
+                  { id: "review" as const, label: `Review (${reviewCount})` },
+                  { id: "blocked" as const, label: `Blocked (${blockedCount})` },
+                  ...(gateCount > 0 ? [{ id: "gate" as const, label: `Gate (${gateCount})` }] : []),
+                ]).map((opt) =>
+                  h(
+                    "button",
+                    {
+                      key: opt.id,
+                      type: "button",
+                      "aria-pressed": approvalKindFilter === opt.id,
+                      onClick: () => setApprovalKindFilter(opt.id),
+                    },
+                    opt.label,
+                  ),
+                ),
+              )
+            : null,
+          h("input", {
+            className: "scc-input",
+            style: { minWidth: "220px" },
+            placeholder: "Optional operator audit note…",
+            value: approvalNote,
+            onInput: (e: any) => setApprovalNote(e.target.value),
+            onChange: (e: any) => setApprovalNote(e.target.value),
+          }),
+        ),
       },
-      props.approvals.length === 0
+      filteredApprovals.length === 0
         ? h(EmptyState, {
-            title: "Approval queue is empty",
-            description: "When an agent or specialist requests a new provider origin, model promotion, or budget exception, it will pause here for operator approval.",
+            title: props.approvals.length === 0 ? "Approval queue is empty" : `No ${approvalKindFilter} approval items`,
+            description:
+              props.approvals.length === 0
+                ? "When a Kanban task awaits review/unblock or a specialist requests a provider origin, model promotion, or budget exception, it will appear here."
+                : "Switch the kind filter above to inspect other pending items.",
           })
         : h(
             "div",
@@ -171,10 +262,10 @@ export function OperatorView(props: {
                 h(
                   "tr",
                   null,
-                  h("th", null, "Scope"),
+                  h("th", null, "Kind / Scope"),
                   h("th", null, "Target"),
                   h("th", null, "Requested By"),
-                  h("th", null, "Reason & Impact"),
+                  h("th", null, "Reason & CLI Commands"),
                   h("th", null, "Risk"),
                   h("th", null, "Status"),
                   h("th", null, "Age"),
@@ -184,16 +275,46 @@ export function OperatorView(props: {
               h(
                 "tbody",
                 null,
-                ...props.approvals.map((item) =>
-                  h(
+                ...filteredApprovals.map((item) => {
+                  const cli = buildApprovalCliCommands(item, props.boardSlug);
+                  const inspectKey = `${item.id}:inspect`;
+                  const unblockKey = `${item.id}:unblock`;
+                  return h(
                     "tr",
-                    { key: item.id },
-                    h("td", null, h(StatusPill, { label: item.scope.toUpperCase(), tone: "purple" })),
+                    { key: item.id, "data-approval-kind": item.kind },
+                    h(
+                      "td",
+                      null,
+                      h(
+                        "div",
+                        { className: "scc-row", style: { gap: "4px" } },
+                        h(StatusPill, {
+                          label: item.kind.toUpperCase(),
+                          tone: approvalKindTone(item.kind),
+                        }),
+                        h(StatusPill, { label: item.scope.toUpperCase(), tone: "neutral" }),
+                        item.blockKind
+                          ? h(StatusPill, {
+                              label: item.blockKind.replace(/_/g, " ").toUpperCase(),
+                              tone: blockKindTone(item.blockKind),
+                            })
+                          : null,
+                      ),
+                    ),
                     h(
                       "td",
                       null,
                       h("div", { className: "scc-mono", style: { fontWeight: 600 } }, item.target),
-                      item.taskId ? h("div", { className: "scc-muted scc-mono", style: { fontSize: "11px" } }, item.taskId) : null,
+                      item.taskId
+                        ? h("div", { className: "scc-muted scc-mono", style: { fontSize: "11px" } }, item.taskId)
+                        : null,
+                      item.provider || item.model
+                        ? h(
+                            "div",
+                            { className: "scc-faint scc-mono", style: { fontSize: "10.5px" } },
+                            [item.provider, item.model].filter(Boolean).join("/"),
+                          )
+                        : null,
                     ),
                     h("td", { className: "scc-mono" }, item.requestedBy),
                     h(
@@ -203,6 +324,44 @@ export function OperatorView(props: {
                       item.estimatedImpact
                         ? h("div", { className: "scc-muted", style: { fontSize: "11px" } }, `Impact: ${item.estimatedImpact}`)
                         : null,
+                      h(
+                        "div",
+                        { className: "scc-cli-stack" },
+                        h(
+                          "div",
+                          { className: "scc-cli-row" },
+                          h("code", { className: "scc-cli-cmd", title: cli.inspect }, cli.inspect),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "scc-btn scc-btn-sm",
+                              "aria-label": `Copy inspect command for ${item.taskId ?? item.id}`,
+                              onClick: () => copyCliCommand(inspectKey, cli.inspect, "Inspect CLI command"),
+                            },
+                            h(Icon, { name: copiedKey === inspectKey ? "check" : "copy", size: 12 }),
+                            copiedKey === inspectKey ? "Copied" : "Copy Inspect",
+                          ),
+                        ),
+                        cli.unblock
+                          ? h(
+                              "div",
+                              { className: "scc-cli-row" },
+                              h("code", { className: "scc-cli-cmd", title: cli.unblock }, cli.unblock),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "scc-btn scc-btn-sm scc-btn-ok",
+                                  "aria-label": `Copy unblock command for ${item.taskId ?? item.id}`,
+                                  onClick: () => copyCliCommand(unblockKey, cli.unblock!, "Unblock CLI command"),
+                                },
+                                h(Icon, { name: copiedKey === unblockKey ? "check" : "copy", size: 12 }),
+                                copiedKey === unblockKey ? "Copied" : "Copy Unblock",
+                              ),
+                            )
+                          : null,
+                      ),
                     ),
                     h(
                       "td",
@@ -263,8 +422,8 @@ export function OperatorView(props: {
                           )
                         : h("span", { className: "scc-faint" }, "Decided"),
                     ),
-                  ),
-                ),
+                  );
+                }),
               ),
             ),
           ),
