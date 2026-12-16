@@ -1,12 +1,12 @@
 # Hermes Model Studio — Developer & Release Guide
 
-Authoritative reference for developing, testing, validating, syncing, and extending `hermes-model-studio` (and companion plugins `studio-telemetry` / `studio-command-center`) against Hermes Agent.
+Authoritative reference for developing, testing, validating, syncing, and extending the 4-plugin Hermes Model Studio architecture (`model-studio`, `local-model-info`, `studio-telemetry`, `studio-command-center`) against Hermes Agent.
 
 ---
 
 ## 1. Quick-Start: Build, Typecheck, Test & Validate
 
-`plugins/hermes-model-studio/dist/core.mjs`, `dist/contract.json`, and `desktop/plugin.js` are gitignored build artifacts. **In any fresh checkout or git worktree, you MUST run the Node build before running Python `test_hermes_*.py` tests**, otherwise service tests fail with `runtime_unavailable` (`Model Studio contract is missing or invalid`).
+`plugins/hermes-model-studio/dist/core.mjs`, `dist/contract.json`, and `desktop/plugin.js` are gitignored build artifacts, and `plugins/studio-command-center` builds `dashboard/dist/` and `desktop/plugin.js`. **In any fresh checkout or git worktree, you MUST run the Node builds before running Python `test_hermes_*.py` or Node test suites**, otherwise service tests fail with `runtime_unavailable` (`Model Studio contract is missing or invalid`).
 
 Run all commands from the repository / worktree root:
 
@@ -17,10 +17,18 @@ npm ci --prefix plugins/local-model-info
 # 2. Build native Hermes core (dist/core.mjs, dist/contract.json, desktop/plugin.js)
 npm run build --prefix plugins/local-model-info
 
-# 3. TypeScript check
+# 3. Build legacy OpenCode artifacts BEFORE running the shared/legacy Node test suite
+npm run build:legacy --prefix plugins/local-model-info
+
+# 4. TypeScript check (local-model-info)
 npm run typecheck --prefix plugins/local-model-info
 
-# 4. Node native + shared test suite (matches .github/workflows/verify.yml)
+# 5. Build, typecheck, and test studio-command-center
+npm --prefix plugins/studio-command-center run typecheck
+npm --prefix plugins/studio-command-center run build
+npm --prefix plugins/studio-command-center test
+
+# 6. Node native + shared test suite (matches .github/workflows/verify.yml)
 node --test \
   tests/hermes-core.test.mjs \
   tests/hermes-gui.test.cjs \
@@ -31,17 +39,26 @@ node --test \
   tests/opencode-model-explorer.test.cjs \
   tests/opencode-model-info-explorer.test.cjs
 
-# 5. Python backend test suite (requires fastapi, httpx, and step 2 build outputs)
+# 7. Python backend + telemetry test suites (requires fastapi, httpx, and step 2 build outputs)
 python3 -m unittest discover -s tests -p 'test_hermes_*.py'
-# When studio-telemetry tests are present:
-# python3 -m unittest tests/test_studio_telemetry.py
+python3 -m unittest discover -s tests -p 'test_studio_telemetry.py'
 
-# 6. Migration integration suite
+# 8. Migration integration suite
 python3 -B tests/hermes-integration-migration.py
 
-# 7. Dependency security audit
+# 9. Dependency security audit
 npm audit --omit=dev --prefix plugins/local-model-info
 ```
+
+### CI Parity: Standalone Python vs Hermes Runtime & `build:legacy`
+
+- **`build:legacy` before Node tests:** `.github/workflows/verify.yml` runs `npm run build:legacy --prefix plugins/local-model-info` before `node --test ...` because shared/legacy Node tests (`tests/opencode-*.test.*`, `tests/hermes-release.test.mjs`) require `dist/server/plugin.mjs`, `dist/shared/rpc.js`, and `plugins/hermes-tab/gui-experimental.cjs`. Keep `build:legacy` in CI/local verification even though Hermes release packaging (`node scripts/package-release.mjs` without `--legacy`) omits legacy outputs.
+- **Standalone Python (GitHub Actions `ubuntu-latest` / `windows-latest` parity):** CI runs `python -m unittest discover -s tests -p 'test_hermes_*.py'` and `'test_studio_telemetry.py'` in a clean Python environment **without** `hermes_cli`, `agent`, or `gateway` on `sys.path` (only `fastapi` and `httpx` installed). Under standalone Python:
+  - `tests/test_hermes_pinned_host.py` skips (`@unittest.skipUnless(importlib.util.find_spec("hermes_cli") is not None)`).
+  - `HermesHost` exercises its standalone fallbacks (`os.environ` + `.env` parsing in `HermesHost.secret()`, `ImportError` fallback for `hermes_cli.config._expand_env_vars` in `effective_config()`), proving loopback checks like `test_bridge_health_probes_loopback_only_and_classifies_statuses` pass without Hermes core.
+  - On a machine where `python3` resolves inside a Hermes venv (which injects `hermes-agent` via an editable `.pth` hook), also test in a clean venv or with `hermes_cli` / `agent` / `gateway` excluded from `sys.path` to reproduce CI.
+  - Always invoke `unittest` via `discover -s tests` (or `PYTHONPATH=tests`) so tests importing `test_hermes_host` resolve cleanly.
+- **Hermes-runtime verification:** Run inside the active Hermes runtime (`HERMES_HOME=$HOME/.hermes hermes --run-module unittest discover -s tests -p 'test_hermes_*.py'` or with `HERMES_SOURCE_ROOT` set) to execute `tests/test_hermes_pinned_host.py` against real `hermes_cli.runtime_provider`, `runtime_provider_custom`, `agent.auxiliary_client`, and `ResponsesApiTransport`.
 
 ### Hermes Admission & Doctor Checks
 
@@ -49,15 +66,15 @@ npm audit --omit=dev --prefix plugins/local-model-info
 # Runtime discovery, manifest parsing, import, and register() check
 hermes plugins doctor plugins/hermes-model-studio --ci
 
-# Full catalog admission lint (manifest, capability probe, security scan, desktop surface, no core override, private imports)
-hermes plugins validate plugins/hermes-model-studio
-# Machine-readable JSON for CI:
+# Full catalog admission lint (manifest, capability probe, security scan, desktop surface, no core override, isolation)
 hermes plugins validate plugins/hermes-model-studio --json
+hermes plugins validate plugins/studio-telemetry --json
+hermes plugins validate plugins/studio-command-center --json
 # With declared Python dependencies installed into a probe venv:
 hermes plugins validate plugins/hermes-model-studio --install-deps
 ```
 
-> **Current v1.1.0 baseline note:** `hermes plugins doctor` passes, while `hermes plugins validate` currently fails `no core override` due to `studio/routing.py` (`aux.resolve_provider_client` and `install_runtime(rp/rc)`) and warns on private core imports in `studio/generation.py` and `studio/host.py`. New plugins (`studio-telemetry`, `studio-command-center`) MUST pass `hermes plugins validate` with zero `no core override` or `desktop surface` failures.
+> **Sprint 2+ admission baseline:** All three installable Hermes plugins (`model-studio`, `studio-telemetry`, `studio-command-center`) pass `hermes plugins validate` (`ok: true`) with **zero `no core override` failures** and **zero `desktop surface` failures**. `model-studio` reports `isolation.verdict="host"` (`host_ready=true`) via `llm_request` middleware, `studio-telemetry` reports `isolation.verdict="in_process"` (`host_ready=false`, expected because its dashboard API streams SSE/WebSocket), and `studio-command-center` reports `isolation.verdict="portable"` (`host_ready=true`). `model-studio` still emits `private core imports` (catalog rule 9) reviewer warnings on legacy `studio/generation.py` and `studio/host.py` imports; new code must never add new private imports.
 
 ---
 
@@ -72,13 +89,29 @@ node scripts/package-release.mjs dist/releases
 
 Verify archive checksums in `SHA256SUMS` and extracted file hashes in `model-studio/release.json`. Do not invoke `build:legacy` or `--legacy` for Hermes releases.
 
-### Sync Desktop Bundle Locally (Hot-Reload)
-Unified packages ship their UI at `plugins/<id>/desktop/plugin.js`, while the Desktop/Webapp renderer loads from `$HERMES_HOME/desktop-plugins/<id>/plugin.js`. When hot-deploying a rebuilt frontend, update **both** locations and trigger `Ctrl+K` (or `Cmd+K`) → **Reload desktop plugins**:
+### Sync Desktop Bundle & Live Gateway Hot-Reload
+Unified packages ship their UI at `plugins/<id>/desktop/plugin.js`, while the Desktop/Webapp renderer loads from `$HERMES_HOME/desktop-plugins/<id>/plugin.js`. When hot-deploying a rebuilt frontend (`model-studio` or `studio-command-center`), update **both** locations and trigger `Ctrl+K` (or `Cmd+K`) → **Reload desktop plugins**:
 
 ```bash
 cp plugins/hermes-model-studio/desktop/plugin.js "$HERMES_HOME/plugins/model-studio/desktop/plugin.js"
 cp plugins/hermes-model-studio/desktop/plugin.js "$HERMES_HOME/desktop-plugins/model-studio/plugin.js"
+
+cp plugins/studio-command-center/desktop/plugin.js "$HERMES_HOME/plugins/studio-command-center/desktop/plugin.js"
+cp plugins/studio-command-center/desktop/plugin.js "$HERMES_HOME/desktop-plugins/studio-command-center/plugin.js"
 ```
+
+To hot-reload Python plugin code or manifest changes into a running gateway without a full daemon restart, run:
+
+```bash
+hermes plugins enable <name>
+# Or toggle off/on if already enabled:
+hermes plugins disable <name> && hermes plugins enable <name>
+```
+
+`hermes plugins enable` / `disable` invokes `activate_plugin_now` / `reload_running_gateway()` (`hermes_cli/plugins_activation.py`), triggering `discover_and_load(force=True)` in the running gateway and notifying `hermes serve` / Desktop backend via `/api/dashboard/agent-plugins/activate`. Gateway hooks/transforms, slash commands, and skills activate immediately; newly registered Python tools and system-prompt sections take effect on the next session.
+
+### Backup Hygiene (Never Store Backups Inside `~/.hermes/plugins/`)
+Always place manual or script plugin backups under `$HERMES_HOME/backups/plugins/<timestamp>/` (e.g., `~/.hermes/backups/plugins/20261216T060748Z/`), **NEVER** inside `~/.hermes/plugins/` (such as `model-studio.bak/` or `plugins/backups/`). `hermes_cli/plugins_discovery.py` (`scan_directory`) scans every non-dunder subdirectory of `$HERMES_HOME/plugins/` up to depth 2 for `plugin.yaml`, `plugin.yml`, or `plugin.json`; any backup folder inside `$HERMES_HOME/plugins/` will be discovered as a duplicate or colliding plugin.
 
 ### Deploy / Rollback on Oracle Host
 
@@ -105,19 +138,21 @@ Never pass `--apply` while the legacy scheduled sync writer is active; `--handof
 
 Enforced statically by `hermes plugins validate` (`hermes_cli/plugin_validate.py`, `plugin_validate_core_override.py`, `plugin_validate_desktop.py`, and `hermes_cli/data/plugin_api.json`):
 
-1. **No Core Overrides (`no core override` — hard fail):**
+1. **No Core Overrides (`no core override` — hard fail) & Zero-Core-Override `llm_request` Middleware:**
    - Never assign, delete, `setattr`, `delattr`, `mock.patch`, or `sys.modules[...]`-rebind any attribute on a Hermes module (`agent.*`, `hermes_cli.*`, `gateway.*`, `providers.*`, `tools.*`, `persistence.*`, `hermes_plugins.*`) or object returned by core.
    - Never mutate private state on core objects (e.g., `mgr._hooks[...]`, `mgr._middleware.clear()`).
    - Extend Hermes only via `PluginContext` registrars (`register_hook`, `register_tool`, `register_command`, `register_rpc`, `register_middleware`, etc.), provider profiles, and Desktop/Dashboard SDK slots.
+   - **Model Studio `llm_request` middleware pattern:** `plugins/hermes-model-studio/plugin.yaml` declares `provides_middleware: [llm_request]` alongside `provides_tools: [refresh-models, add-provider]`. `register(ctx)` calls `register_routing(ctx, host=service.host)` (`studio/routing.py`), which registers `llm_request_middleware` via `ctx.register_middleware("llm_request", ...)` and disposes cleanly via `ctx.on_unload(dispose_routing)` — with zero core monkey-patching and no `HERMES_PLUGIN_HOST_PROCESS` rejection. `apply_llm_request(...)` resolves `requested_provider or provider` (disambiguating `"custom"` via configured active provider or unambiguous exact `route_url`), preserves `_PROTECTED_REQUEST_KEYS` (`model`, `messages`, `input`, `tools`) and explicit caller `reasoning`, maps Responses scalar keys (`max_tokens` → `max_output_tokens`, `reasoning_effort` → `reasoning.effort`), and merges `extra_body` / `extra_headers`. Validator outcome: `no core override` passes, `isolation.verdict="host"`, `host_ready=true`.
 2. **Public Core Imports Only (`private core imports` — reviewer warning):**
    - Import only modules/symbols allowlisted in `~/.hermes/hermes-agent/hermes_cli/data/plugin_api.json` (e.g., `ctx.*`, `providers`, `tools.registry`, `hermes_constants`, `hermes_state`).
 3. **Capability Parity (`declared tools/hooks/middleware` — hard fail):**
    - `plugin.yaml` `provides_tools`, `provides_hooks`, and `provides_middleware` must exactly match what `register(ctx)` registers during the isolated capability probe.
-4. **Desktop Surface Lint (`desktop surface` — hard fail):**
+4. **Desktop Surface Lint & esbuild Path Hygiene (`desktop surface` — hard fail):**
    - No `eval()` or `new Function()`.
    - No dynamic `import(...)` of anything other than `@hermes/plugin-sdk` or `react` (no URL-scheme imports, no `<script>` injection).
    - No DOM reach into Hermes internal markup (`document.querySelector('[data-slot|tour|sidebar|testid]...')`), no `document.body` `MutationObserver` (`childList`/`subtree`), and no `<webview>` reach.
    - Avoid raw `window.hermesDesktop` bridge calls and hardcoded colors (`#000`, `rgb(...)`); use `ctx.files` / `ctx.os` / `host.request` and `var(--ui-*)` theme variables.
+   - **esbuild relative raw-CSS path hygiene:** Custom esbuild plugins (such as `raw-css-loader` in `plugins/studio-command-center/build.mjs`) MUST pass `path.relative(pluginRoot, absPath).split(path.sep).join("/")` as the virtual module `path` (keeping `absPath` in `pluginData`), so built `desktop/plugin.js` and `dashboard/dist/index.js` never emit `/home/` or `.worktrees/` paths in bundle comments.
 5. **No Self-Updaters & Exact-SHA Pinning:**
    - Catalog plugins must never download or overwrite their own files at runtime.
 
@@ -139,28 +174,37 @@ Audited manifests under `~/.hermes/hermes-agent/plugin-catalog/` against Hermes 
 
 | Plugin | Version | Surface / Hooks | Verdict | Notes & Guardrails |
 | --- | --- | --- | --- | --- |
-| **`dashboard-button`** | `1.1.0` | Desktop (`desktop/plugin.js`), 0 hooks | **Install as-is** | One-click Web Dashboard (`127.0.0.1:9119`) access; zero tokens/keys/network. |
-| **`hermes-worker-monitor`** | `0.2.0` | Desktop + `GET /summary`, 0 hooks | **Install as-is** | Read-only `kanban.db` + `state.db` counts only; card IDs/titles/args never leave backend; zero egress/tokens. |
-| **`ctx-monitor`** | `1.0.0` | Desktop + `dashboard/plugin_api.py`, 0 hooks | **Install as-is** | Live `CTX %` + `MEM %` (`MEMORY.md`/`USER.md` char counts only, never contents) via `/api/plugins/ctx-monitor/stats`. |
-| **`token-speed`** | `1.0.0` | Desktop (`desktop/plugin.js`), 0 hooks | **Install as-is** | Sliding-window `t/s` recalibrated against `UsageStats`, 60s sparkline, cache hit %; zero writes/network/hooks. |
+| **`dashboard-button`** | `1.1.0` | Desktop (`desktop/plugin.js`), 0 hooks | **Installed (safe)** | One-click Web Dashboard (`127.0.0.1:9119`) access; zero tokens/keys/network. |
+| **`hermes-worker-monitor`** | `0.2.0` | Desktop + `GET /summary`, 0 hooks | **Installed (safe)** | Read-only `kanban.db` + `state.db` counts only; card IDs/titles/args never leave backend; zero egress/tokens. |
+| **`ctx-monitor`** | `1.0.0` | Desktop + `dashboard/plugin_api.py`, 0 hooks | **Installed (safe)** | Live `CTX %` + `MEM %` (`MEMORY.md`/`USER.md` char counts only, never contents) via `/api/plugins/ctx-monitor/stats`. |
+| **`hermes-token-speed`** | `1.1.0` | Desktop (`desktop/plugin.js`), 0 hooks | **Installed (safe)** | Sliding-window `t/s` recalibrated against `UsageStats`, tool time excluded, TTFT tracked; zero writes/network/hooks. |
 | **`token-dashboard`** | `1.1.0` | Desktop (`desktop/plugin.js`), 0 hooks | Optional / Reference | Local `focusedUsage` right pane + status chip; zero storage/network. Skip if `studio-command-center` owns right pane. |
 | **`token-cost-meter`** | `1.0.0` | Desktop (`desktop/plugin.js`), 0 hooks | Optional / Reference | Status-bar cost chip + bundled `models.dev` table; overlaps with `token-dashboard` / `studio-command-center`. |
 | **`cost-sentinel`** | `1.0.0` | `post_api_request`, `api_request_error`, `post_auxiliary_call`, `pre_llm_call`, tool `cost_report` | Reference / Conditional | Uses Hermes pricing engine + per-profile/fleet SQLite; gate off by default. Check 400-char error truncation vs Studio redaction before enabling. |
 | **`token-lens`** | `0.1.0` | `pre/post_api_request`, `pre_llm_call`, `on_session_start/finalize` | **Do not install as-is** | Auto-calls main LLM via `ctx.llm` after 10 sessions unless `evolve_rules: false`; writes to root `HERMES_HOME` (not profile-isolated). |
 | **`hermes-telemetry`** | `0.10.0` | 12 hooks (`pre/post_api_request`, `pre/post_tool_call`, `subagent_*`, etc.) | **Do not install as-is** | Default `enforce` mode writes a $5/day budget that blocks tools/crons; fetches OpenRouter pricing; keeps 500-char raw errors; unauthenticated `127.0.0.1` server. |
 
-### High-Leverage Zero-Cost Installations
+### Installed Safe Catalog Desktop Plugins (4 Active)
 
 ```bash
 hermes plugins install dashboard-button --enable
 hermes plugins install hermes-worker-monitor --enable
 hermes plugins install ctx-monitor --enable
-hermes plugins install token-speed --enable
+hermes plugins install hermes-token-speed --enable
 ```
 
 ---
 
-## 6. Architectural Contracts for `studio-telemetry` & `studio-command-center`
+## 6. 4-Plugin Studio Architecture & Contracts
+
+### Studio 4-Plugin Topology
+
+| Component / Plugin | Repo Path | Runtime Install Targets | Isolation / Verdict | Responsibilities |
+| --- | --- | --- | --- | --- |
+| **`model-studio`** | `plugins/hermes-model-studio/` | `$HERMES_HOME/plugins/model-studio/` + `$HERMES_HOME/desktop-plugins/model-studio/plugin.js` | `isolation.verdict="host"`, `host_ready=true` | Python service, RPC (`call`, `cancel`), tools (`refresh-models`, `add-provider`), commands (`/refresh-models`, `/reload-models`), `llm_request` middleware, hidden dashboard API (`dashboard/manifest.json` → `plugin_api.py`). |
+| **`local-model-info`** | `plugins/local-model-info/` | Build/source workspace only (not installed into `$HERMES_HOME/plugins/`) | N/A (TS/Solid source + Node core) | Shared TypeScript/Solid source (`src/hermes`, `src/gui`, `src/server`, `src/shared`) compiled by `scripts/build-hermes.mjs` into `plugins/hermes-model-studio/{dist/core.mjs,dist/contract.json,desktop/plugin.js}` (plus legacy `build:legacy`). |
+| **`studio-telemetry`** | `plugins/studio-telemetry/` | `$HERMES_HOME/plugins/studio-telemetry/` | `isolation.verdict="in_process"`, `host_ready=false` (SSE/WS streaming) | Zero-core-override collector (`pre/post_api_request`, `api_request_error`, `pre/post_auxiliary_call`, `on_session_start/end`), RPCs (`overview`, `attribution`, `studio_state`), SQLite store, and REST/SSE API (including `/approvals`, `/studio-state`). |
+| **`studio-command-center`** | `plugins/studio-command-center/` | `$HERMES_HOME/plugins/studio-command-center/` + `$HERMES_HOME/desktop-plugins/studio-command-center/plugin.js` | `isolation.verdict="portable"`, `host_ready=true` | Manifest-only dual-surface UI: Web Dashboard tab `/studio-command-center` + `header-banner` slot (`dashboard/dist/index.js`, `style.css`) and Desktop SDK bundle (`desktop/plugin.js`). |
 
 ### Why Hermes Built-In Analytics Are Hidden by Default
 `web/src/pages/AnalyticsPage.tsx` hides built-in token analytics behind `dashboard.show_token_analytics` (default `false`) because `state.db` counts omit auxiliary calls (compression, titling, vision, MCP routing, plugin LLM), provider retries/fallbacks, and cache writes. `AnalyticsPage.tsx` exposes `<PluginSlot name="analytics:top" />` and `<PluginSlot name="analytics:bottom" />` specifically for plugin-backed observability.
