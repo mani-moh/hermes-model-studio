@@ -1,0 +1,8 @@
+{
+  "name": "studio-telemetry",
+  "label": "Studio Telemetry",
+  "description": "Zero-core-override telemetry collector, cost analytics, health metrics, and Studio State REST/SSE backend.",
+  "version": "1.0.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

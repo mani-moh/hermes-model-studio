@@ -1,0 +1,17 @@
+{
+  "name": "studio-command-center",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Live Studio Command-Center Dashboard plugin for Hermes Web Dashboard & Hermes Desktop.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "build": "node build.mjs",
+    "test": "node --test tests/command-center.test.mjs",
+    "check": "npm run typecheck && npm run build && npm test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

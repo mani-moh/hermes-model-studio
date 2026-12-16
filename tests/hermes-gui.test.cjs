@@ -1063,3 +1063,97 @@ test('transient sidebar focus drop retains cached store and restores StudioDialo
   assert.equal(h.calls.filter(call => call.params?.method === 'catalog').length, catalogBefore, 'Transient focus drop must not dispose store or refetch catalog');
   assert.equal(h.calls.filter(call => call.params?.method === 'analysis').length, analysisBefore, 'Transient focus drop must not dispose store or refetch analysis');
 });
+
+test('MODEL_MENU_ROW_AREA registration is deduplicated across focus/session/metadata ticks and re-registers only on badge changes', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  let rowRegisterCount = 0;
+  let rowDisposeCount = 0;
+  const origRegister = h.ctx.register;
+  h.ctx.register = contribution => {
+    const dispose = origRegister(contribution);
+    if (contribution.area === 'modelMenu.row') {
+      rowRegisterCount += 1;
+      return () => { rowDisposeCount += 1; dispose(); };
+    }
+    return dispose;
+  };
+
+  h.exports.default.register(h.ctx);
+  assert.equal(rowRegisterCount, 1, 'Initial plugin registration must register modelMenu.row exactly once');
+  assert.equal(rowDisposeCount, 0);
+
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  const composer = h.mount('composer.top', 'studio');
+  await until(() => composer.node.textContent.includes('Check model'));
+  assert.equal(rowRegisterCount, 1, 'Hydrating an empty verification store must not churn modelMenu.row');
+  assert.equal(rowDisposeCount, 0);
+
+  // Unrelated session, workspace, focus drop/refocus, and archived OpenCode ticks must not re-register.
+  h.changeSession('s2');
+  h.state.cwd.set('/srv/other');
+  await flush();
+  h.state.focusedSessionId.set(null);
+  await flush();
+  h.state.focusedSessionId.set('s2');
+  await until(() => h.calls.some(call => call.method === 'model.options' && call.params.session_id === 's2'));
+  await flush();
+  const ref = '["p","x"]';
+  h.records[JSON.stringify(['opencode', ref])] = {
+    ref, providerID: 'p', modelID: 'x', label: 'Archived X', probability: 0.9, mismatch: 'match',
+    decision: 'match', matches: [], free: false, source: 'manual', attempts: 1, checkedAt: Date.now(), provenance: { host: 'opencode' },
+  };
+  h.emit({ type: 'plugin.model-studio.verificationUpdated', connectionId: 'aws', profile: 'remote-work', payload: { ref } });
+  await flush();
+  assert.equal(rowRegisterCount, 1, 'Unrelated focus/session/workspace/archived ticks must not churn modelMenu.row');
+  assert.equal(rowDisposeCount, 0);
+
+  // Adding a real Hermes verification badge must re-register once.
+  h.records[ref] = {
+    ref, providerID: 'p', modelID: 'x', label: 'Reference X', probability: 0.8, mismatch: 'match',
+    decision: 'match', matches: [], free: false, source: 'manual', attempts: 1, checkedAt: 1000, provenance: { host: 'hermes' },
+  };
+  h.emit({ type: 'plugin.model-studio.verificationUpdated', connectionId: 'aws', profile: 'remote-work', payload: { ref } });
+  await until(() => rowRegisterCount === 2);
+  assert.equal(rowDisposeCount, 1);
+  assert.match(h.registrations.get('modelMenu.row:verification').data.decorate({ provider: 'p', model: 'x' }).badge, /Reference X 80%/);
+
+  // Same badge text with only checkedAt updated or same-profile chat switch must NOT churn.
+  h.records[ref] = { ...h.records[ref], checkedAt: 2000 };
+  h.emit({ type: 'plugin.model-studio.verificationUpdated', connectionId: 'aws', profile: 'remote-work', payload: { ref } });
+  await flush();
+  h.changeSession('s3');
+  await until(() => h.calls.some(call => call.method === 'model.options' && call.params.session_id === 's3'));
+  await flush();
+  assert.equal(rowRegisterCount, 2, 'Identical badge metadata ticks and same-profile chat switches must not re-register modelMenu.row');
+  assert.equal(rowDisposeCount, 1);
+
+  // Actual badge value change must re-register once more.
+  h.records[ref] = { ...h.records[ref], label: 'Reference Y', probability: 0.95 };
+  h.emit({ type: 'plugin.model-studio.verificationUpdated', connectionId: 'aws', profile: 'remote-work', payload: { ref } });
+  await until(() => rowRegisterCount === 3);
+  assert.equal(rowDisposeCount, 2);
+  assert.match(h.registrations.get('modelMenu.row:verification').data.decorate({ provider: 'p', model: 'x' }).badge, /Reference Y 95%/);
+});
+
+test('composer.top container uses pointer-events passthrough and keeps only its buttons interactive', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+
+  const contribution = h.registrations.get('composer.top:studio');
+  assert.ok(contribution);
+  let rendered = contribution.render();
+  while (typeof rendered.type === 'function') rendered = rendered.type(rendered.props);
+  assert.equal(rendered.props.style?.pointerEvents, 'none', 'Composer wrapper must not intercept pointer events over adjacent composer controls');
+  assert.equal(rendered.props.style?.zIndex, 0, 'Composer wrapper must not stack above native composer popovers/pills');
+
+  const styleText = elements(h.document).filter(node => node.tagName === 'STYLE').map(node => node.textContent).join('\n');
+  assert.match(styleText, /\.ms-root\.ms-hermes-composer\s*\{[^}]*pointer-events:\s*none/, 'Composer strip must override .ms-root pointer-events: auto');
+  assert.match(styleText, /\.ms-root\.ms-hermes-composer\s*>\s*button\s*\{[^}]*pointer-events:\s*auto/, 'Composer action buttons must remain clickable');
+});

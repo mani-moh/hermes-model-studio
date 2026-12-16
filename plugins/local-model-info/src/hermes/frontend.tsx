@@ -227,30 +227,22 @@ export function createHermesStudio(plugin: PluginContext) {
           const entry = ensureStore(target);
           entry.bind(target);
         }
-        changed();
       });
     });
 
-    createEffect(() => {
+    let lastRowSignature = "";
+    const currentRowDecorationSignature = () => {
       const target = bridge.current();
-      if (!target) return;
-      const state = store(target);
+      return target ? rowDecorationSignature(store(target)) : "";
+    };
+
+    createEffect(() => {
       // The native model menu re-runs pure row decorators only when their registration changes.
-      // Touch reactive fields directly instead of JSON.stringify-ing full verification history.
-      for (const key of Object.keys(state.verifications)) {
-        const rec = state.verifications[key];
-        void rec?.checkedAt;
-        void rec?.decision;
-        void rec?.mismatch;
-        void rec?.label;
-        void rec?.probability;
-        void rec?.ccfp?.decision;
-      }
-      for (const key of Object.keys(state.activeChecks)) {
-        const chk = state.activeChecks[key];
-        void chk?.stage;
-        void chk?.samplesDone;
-      }
+      // Compute the exact badge signature so unrelated focus/workspace/metadata ticks never churn
+      // MODEL_MENU_ROW_AREA registrations.
+      const nextSignature = currentRowDecorationSignature();
+      if (nextSignature === lastRowSignature) return;
+      lastRowSignature = nextSignature;
       changed();
     });
 
@@ -273,6 +265,7 @@ export function createHermesStudio(plugin: PluginContext) {
 
     return { bridge, current: bridge.current, store, context, dialog, quickSwitcher, confirmation, open, openQuickSwitcher, openDock,
       close: () => setDialog(undefined), closeQuickSwitcher: () => setQuickSwitcher(undefined), setDockRenderer: (render: () => any) => { renderDock = render; },
+      rowDecorationSignature: currentRowDecorationSignature,
       subscribe: (listener: () => void) => { subscribers.add(listener); return () => subscribers.delete(listener); },
       track, dispose,
     };
@@ -297,7 +290,8 @@ export function mountHermesShell(element: HTMLElement, studio: HermesStudio) {
         --ms-muted: var(--ui-text-tertiary, light-dark(#4b5563, #9ca3af));
         --ms-faint: var(--ui-text-quaternary, light-dark(#6b7280, #a1a1aa));
       }
-      .ms-hermes-composer { position: relative; display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
+      .ms-root.ms-hermes-composer { position: relative; z-index: 0; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; max-width: 100%; pointer-events: none; }
+      .ms-root.ms-hermes-composer > button { pointer-events: auto; }
       .ms-hermes-check { position: fixed; z-index: 100; box-sizing: border-box; max-width: calc(100vw - 16px); overflow: auto; border: 1px solid var(--ms-border); border-radius: 10px; background: var(--ms-bg); box-shadow: 0 12px 32px #0005; }
       .ms-hermes-confirm { max-width: min(90vw, 480px); padding: 20px; border: 1px solid var(--ms-border); border-radius: 12px; color: var(--ms-text); background: var(--ms-bg); }
       .ms-hermes-confirm::backdrop { background: #0008; }
@@ -403,6 +397,19 @@ function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
         close={() => setExpanded(false)} onOpenStudio={props.studio.open} />
     </div></Portal></Show>
   </div>;
+}
+
+export function rowDecorationSignature(state: StudioClientState | null | undefined): string {
+  if (!state) return "";
+  const keys = new Set<string>([...Object.keys(state.verifications), ...Object.keys(state.activeChecks)]);
+  if (keys.size === 0) return "";
+  const entries: string[] = [];
+  for (const key of [...keys].sort()) {
+    if (!state.activeChecks[key] && state.verifications[key]?.provenance?.host === "opencode") continue;
+    const badge = verificationLabel(state, key);
+    if (badge) entries.push(`${key}=${badge}`);
+  }
+  return entries.join("\n");
 }
 
 export function verificationLabel(state: StudioClientState, ref: string | null | undefined) {

@@ -1,0 +1,14 @@
+{
+  "name": "studio-command-center",
+  "label": "Command Center",
+  "description": "Live specialist roster, interactive Kanban & Oracle bridge health board, integrated cost & telemetry console, and operator action center.",
+  "icon": "Activity",
+  "version": "1.0.0",
+  "tab": {
+    "path": "/studio-command-center",
+    "position": "after:kanban"
+  },
+  "slots": ["header-banner"],
+  "entry": "dist/index.js",
+  "css": "dist/style.css"
+}
