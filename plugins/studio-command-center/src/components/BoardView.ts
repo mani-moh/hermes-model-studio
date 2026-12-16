@@ -27,6 +27,7 @@ export function BoardView(props: {
   testChecks: readonly TestBuildCheck[];
   serviceHealth: readonly ServiceHealthItem[];
   selectedTaskId: string | null;
+  initialStatuses?: readonly TaskStatus[];
   busyAction: string | null;
   onSelectBoard: (slug: string) => void;
   onSelectTask: (taskId: string | null) => void;
@@ -37,6 +38,7 @@ export function BoardView(props: {
   onProbeBridge: () => Promise<void>;
 }) {
   const [assigneeFilter, setAssigneeFilter] = useState("all");
+  const [selectedStatuses, setSelectedStatuses] = useState<TaskStatus[]>(props.initialStatuses ? [...props.initialStatuses] : []);
   const [search, setSearch] = useState("");
   const [unblockNote, setUnblockNote] = useState("");
 
@@ -44,7 +46,7 @@ export function BoardView(props: {
     return [...new Set(props.tasks.map((t) => t.assignee).filter(Boolean))].sort();
   }, [props.tasks]);
 
-  const filteredTasks = useMemo(() => {
+  const baseFilteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return props.tasks.filter((t) => {
       if (assigneeFilter !== "all" && t.assignee !== assigneeFilter) return false;
@@ -57,6 +59,39 @@ export function BoardView(props: {
       );
     });
   }, [props.tasks, assigneeFilter, search]);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const col of COLUMNS) counts[col.status] = 0;
+    for (const task of baseFilteredTasks) {
+      const bucket = task.status === "triage" ? "todo" : task.status;
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    return counts;
+  }, [baseFilteredTasks]);
+
+  const toggleStatusChip = (status: TaskStatus) => {
+    setSelectedStatuses((prev) =>
+      prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status],
+    );
+  };
+
+  const filteredTasks = useMemo(() => {
+    if (selectedStatuses.length === 0) return baseFilteredTasks;
+    const allowed = new Set<TaskStatus>(selectedStatuses);
+    return baseFilteredTasks.filter((t) => {
+      const bucket: TaskStatus = t.status === "triage" ? "todo" : t.status;
+      return allowed.has(bucket);
+    });
+  }, [baseFilteredTasks, selectedStatuses]);
+
+  const visibleColumns = useMemo(() => {
+    if (selectedStatuses.length === 0) return COLUMNS;
+    const allowed = new Set<TaskStatus>(selectedStatuses);
+    return COLUMNS.filter((col) => allowed.has(col.status));
+  }, [selectedStatuses]);
+
+  const hasActiveFilters = selectedStatuses.length > 0 || assigneeFilter !== "all" || search.trim().length > 0;
 
   const grouped = useMemo(() => {
     const map: Record<string, KanbanTaskItem[]> = {};
@@ -128,8 +163,59 @@ export function BoardView(props: {
           })
         : h(
             "div",
-            { className: "scc-board-columns" },
-            ...COLUMNS.map((col) => {
+            null,
+            h(
+              "div",
+              { className: "scc-chip-bar", role: "group", "aria-label": "Filter tasks by status" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "scc-chip",
+                  "data-status-chip": "all",
+                  "aria-pressed": selectedStatuses.length === 0,
+                  onClick: () => setSelectedStatuses([]),
+                },
+                h("span", null, "All"),
+                h("span", { className: "scc-chip-count" }, String(baseFilteredTasks.length)),
+              ),
+              ...COLUMNS.map((col) => {
+                const active = selectedStatuses.includes(col.status);
+                return h(
+                  "button",
+                  {
+                    key: col.status,
+                    type: "button",
+                    className: "scc-chip",
+                    "data-status-chip": col.status,
+                    "data-tone": col.tone,
+                    "aria-pressed": active,
+                    onClick: () => toggleStatusChip(col.status),
+                  },
+                  h("span", null, col.label),
+                  h("span", { className: "scc-chip-count" }, String(statusCounts[col.status] ?? 0)),
+                );
+              }),
+              hasActiveFilters
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "scc-btn scc-btn-sm",
+                      onClick: () => {
+                        setSelectedStatuses([]);
+                        setAssigneeFilter("all");
+                        setSearch("");
+                      },
+                    },
+                    "Clear filters",
+                  )
+                : null,
+            ),
+            h(
+              "div",
+              { className: "scc-board-columns" },
+              ...visibleColumns.map((col) => {
               const items = grouped[col.status] ?? [];
               return h(
                 "div",
@@ -252,6 +338,7 @@ export function BoardView(props: {
                     ),
               );
             }),
+            ),
           ),
     ),
 

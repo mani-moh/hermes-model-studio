@@ -4,7 +4,7 @@ import { CommandCenterApp } from "./components/CommandCenterApp.ts";
 const PLUGIN_NAME = "studio-command-center";
 
 function PendingApprovalsHeaderBanner() {
-  const [pendingCount, setPendingCount] = useState(0);
+  const [summary, setSummary] = useState({ pending: 0, review: 0, blocked: 0 });
 
   useEffect(() => {
     let active = true;
@@ -22,11 +22,19 @@ function PendingApprovalsHeaderBanner() {
               : Array.isArray(res)
                 ? res
                 : [];
-          const count = list.filter((item: any) => !item?.status || item.status === "pending").length;
-          setPendingCount(count);
+          const pendingItems = list.filter((item: any) => !item?.status || item.status === "pending");
+          let review = 0;
+          let blocked = 0;
+          for (const item of pendingItems) {
+            const impact = String(item?.estimated_impact ?? item?.estimatedImpact ?? "").toLowerCase();
+            const kind = String(item?.gate_kind ?? item?.task_status ?? "").toLowerCase();
+            if (kind === "review" || impact.includes("kanban:review")) review += 1;
+            else if (kind === "blocked" || impact.includes("kanban:blocked") || item?.block_kind) blocked += 1;
+          }
+          setSummary({ pending: pendingItems.length, review, blocked });
         })
         .catch(() => {
-          if (active) setPendingCount(0);
+          if (active) setSummary({ pending: 0, review: 0, blocked: 0 });
         });
     };
     poll();
@@ -37,14 +45,18 @@ function PendingApprovalsHeaderBanner() {
     };
   }, []);
 
-  if (pendingCount <= 0) return null;
+  if (summary.pending <= 0) return null;
+  const detailParts: string[] = [];
+  if (summary.review > 0) detailParts.push(`${summary.review} review`);
+  if (summary.blocked > 0) detailParts.push(`${summary.blocked} blocked`);
+  const detailSuffix = detailParts.length > 0 ? ` (${detailParts.join(", ")})` : "";
   return h(
     "div",
     { className: "scc-slot-banner", role: "status" },
     h(
       "span",
       null,
-      `Studio Command Center: ${pendingCount} pending model/provider approval${pendingCount === 1 ? "" : "s"} awaiting operator review.`,
+      `Studio Command Center: ${summary.pending} pending approval${summary.pending === 1 ? "" : "s"}${detailSuffix} awaiting operator review.`,
     ),
     h(
       "a",

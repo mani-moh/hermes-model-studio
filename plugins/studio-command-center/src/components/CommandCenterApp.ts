@@ -1,6 +1,11 @@
 import { getRuntimeBridge, h, setRuntimeBridge, useCallback, useEffect, useMemo, useRef, useState } from "../sdk-bridge.ts";
 export { setRuntimeBridge };
-import { CommandCenterClient, type FetchJSONFn } from "../api/client.ts";
+import {
+  CommandCenterClient,
+  createTelemetryStream,
+  type FetchJSONFn,
+  type TelemetryStreamHandle,
+} from "../api/client.ts";
 import { formatRelativeTime } from "../lib/format.ts";
 import { buildEmptyCost, computeBudgetState, computeTokenBreakdown } from "../lib/telemetry-math.ts";
 import {
@@ -9,6 +14,7 @@ import {
   type CommandCenterSnapshot,
   type CommandCenterTab,
   type KanbanTaskItem,
+  type SseStatus,
   type TelemetryWindow,
   type ThemeMode,
   type WorkerLogLine,
@@ -23,6 +29,19 @@ import { SkeletonGrid, StatusPill } from "./ui.ts";
 const THEME_STORAGE_KEY = "scc:theme-mode:v1";
 const BUDGET_STORAGE_KEY = "scc:budget-limits:v1";
 const POLL_INTERVAL_MS = 10_000;
+const SSE_REFRESH_COOLDOWN_MS = 2_500;
+
+function deriveStreamState(
+  paused: boolean,
+  sseStatus: SseStatus | undefined,
+  degradedFallback: boolean,
+): CommandCenterSnapshot["streamState"] {
+  if (paused) return "paused";
+  if (sseStatus?.state === "connected") return "sse";
+  if (sseStatus?.state === "connecting") return "connecting";
+  if (sseStatus?.state === "reconnecting") return "reconnecting";
+  return degradedFallback ? "degraded" : "polling";
+}
 
 function readStoredTheme(): ThemeMode {
   try {
@@ -55,6 +74,13 @@ export function createInitialSnapshot(window: TelemetryWindow): CommandCenterSna
     loading: true,
     refreshing: false,
     streamState: "polling",
+    sseStatus: {
+      state: "fallback",
+      attempt: 0,
+      nextRetryAt: null,
+      lastEventAt: null,
+      lastError: null,
+    },
     lastUpdatedAt: null,
     boardSlug: "hermes-model-studio",
     availableBoards: ["hermes-model-studio"],
@@ -117,7 +143,9 @@ export function CommandCenterApp(props?: {
   const [telemetryWindow, setTelemetryWindow] = useState<TelemetryWindow>("24h");
   const [boardSlug, setBoardSlug] = useState("hermes-model-studio");
   const [budgetLimits, setBudgetLimits] = useState(readStoredBudget);
-  const [paused, setPaused] = useState(Boolean(props?.disablePolling));
+  const [paused, setPaused] = useState(
+    Boolean(props?.disablePolling && (!props?.initialSnapshot || props.initialSnapshot.streamState === "paused")),
+  );
   const [snapshot, setSnapshot] = useState<CommandCenterSnapshot>(() =>
     props?.initialSnapshot ?? createInitialSnapshot("24h"),
   );
@@ -128,6 +156,8 @@ export function CommandCenterApp(props?: {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; kind: "success" | "error" | "info" } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamRef = useRef<TelemetryStreamHandle | null>(null);
+  const lastSseRefreshRef = useRef<number>(0);
 
   const client = useMemo(() => {
     const fetcher = props?.fetchJSON ?? getRuntimeBridge().fetchJSON;
@@ -154,13 +184,12 @@ export function CommandCenterApp(props?: {
           ...data,
           loading: false,
           refreshing: false,
-          streamState: paused
-            ? "paused"
-            : prev.streamState === "sse"
-              ? "sse"
-              : data.warnings.length > 0 && data.tasks.length === 0
-                ? "degraded"
-                : "polling",
+          sseStatus: prev.sseStatus,
+          streamState: deriveStreamState(
+            paused,
+            prev.sseStatus,
+            data.warnings.length > 0 && data.tasks.length === 0,
+          ),
         }));
         if (isManual) showToast("Studio telemetry and board refreshed", "success");
       } catch (err) {
@@ -190,29 +219,53 @@ export function CommandCenterApp(props?: {
   }, [refresh, props?.initialSnapshot, props?.disablePolling]);
 
   useEffect(() => {
-    if (paused || props?.disablePolling) return;
-    const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
-    let es: EventSource | null = null;
-    if (typeof EventSource !== "undefined") {
-      try {
-        es = new EventSource(`/api/plugins/studio-telemetry/stream?window=${encodeURIComponent(telemetryWindow)}`);
-        es.onopen = () => setSnapshot((prev) => ({ ...prev, streamState: "sse" }));
-        es.onmessage = () => void refresh(false);
-        es.addEventListener("telemetry.snapshot", () => void refresh(false));
-        es.onerror = () => {
-          es?.close();
-          es = null;
-          setSnapshot((prev) => (prev.streamState === "sse" ? { ...prev, streamState: "polling" } : prev));
-        };
-      } catch {
-        // Graceful fallback to interval polling
+    if (paused || props?.disablePolling) {
+      streamRef.current?.stop();
+      streamRef.current = null;
+      if (paused) {
+        setSnapshot((prev) => ({
+          ...prev,
+          streamState: "paused",
+          sseStatus: {
+            state: "paused",
+            attempt: 0,
+            nextRetryAt: null,
+            lastEventAt: prev.sseStatus?.lastEventAt ?? null,
+            lastError: null,
+          },
+        }));
       }
+      return;
     }
+    const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
+    const stream = createTelemetryStream({
+      window: telemetryWindow,
+      onStatus: (nextStatus) => {
+        setSnapshot((prev) => ({
+          ...prev,
+          sseStatus: nextStatus,
+          streamState: deriveStreamState(
+            false,
+            nextStatus,
+            prev.warnings.length > 0 && prev.tasks.length === 0,
+          ),
+        }));
+      },
+      onEvent: (eventType) => {
+        const now = Date.now();
+        if (eventType !== "telemetry.snapshot" || now - lastSseRefreshRef.current >= SSE_REFRESH_COOLDOWN_MS) {
+          lastSseRefreshRef.current = now;
+          void refresh(false);
+        }
+      },
+    });
+    streamRef.current = stream;
     return () => {
       clearInterval(timer);
-      es?.close();
+      stream.stop();
+      if (streamRef.current === stream) streamRef.current = null;
     };
-  }, [paused, props?.disablePolling, refresh]);
+  }, [paused, props?.disablePolling, telemetryWindow, refresh]);
 
   useEffect(() => {
     if (activeTab === "operator") {
@@ -355,14 +408,45 @@ export function CommandCenterApp(props?: {
   const activeWorkersCount = snapshot.roster.filter((p) => p.status === "active").length;
   const openTasksCount = snapshot.tasks.filter((t) => t.status !== "done").length;
 
+  const effectiveStreamState: CommandCenterSnapshot["streamState"] = paused ? "paused" : snapshot.streamState;
+  const sseAttempt = snapshot.sseStatus?.attempt ?? 0;
   const streamLabel =
-    paused
+    effectiveStreamState === "paused"
       ? "Paused"
-      : snapshot.streamState === "sse"
+      : effectiveStreamState === "sse"
         ? "SSE Live"
-        : snapshot.streamState === "degraded"
-          ? "Degraded"
-          : "Live 10s";
+        : effectiveStreamState === "connecting"
+          ? "SSE Connecting…"
+          : effectiveStreamState === "reconnecting"
+            ? sseAttempt > 0
+              ? `SSE Reconnecting (#${sseAttempt})`
+              : "SSE Reconnecting…"
+            : effectiveStreamState === "degraded"
+              ? "Degraded"
+              : "Live 10s";
+  const retryEtaSec =
+    effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt
+      ? Math.max(1, Math.ceil((snapshot.sseStatus.nextRetryAt - Date.now()) / 1000))
+      : null;
+  const streamTooltipParts: string[] = [];
+  if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
+  if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  if (snapshot.lastUpdatedAt) streamTooltipParts.push(`Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}`);
+  streamTooltipParts.push(paused ? "Click to resume live updates" : "Click to reconnect SSE stream now");
+  const streamTooltip = streamTooltipParts.join(" · ");
+
+  const handleLiveBadgeClick = () => {
+    if (paused) {
+      setPaused(false);
+      return;
+    }
+    if (streamRef.current) {
+      streamRef.current.reconnectNow();
+      showToast("Reconnecting SSE telemetry stream…", "info");
+    } else {
+      void refresh(true);
+    }
+  };
 
   return h(
     "div",
@@ -407,13 +491,22 @@ export function CommandCenterApp(props?: {
             )
           : null,
         h(
-          "span",
-          { className: "scc-live-badge", title: snapshot.lastUpdatedAt ? `Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}` : "Connecting" },
-          h("span", { className: "scc-pulse-dot", "data-state": paused ? "paused" : snapshot.streamState }),
+          "button",
+          {
+            type: "button",
+            className: "scc-live-badge scc-live-badge-btn",
+            "data-sse-state": effectiveStreamState,
+            title: streamTooltip,
+            "aria-label": `${streamLabel} — ${paused ? "resume updates" : "reconnect SSE"}`,
+            onClick: handleLiveBadgeClick,
+          },
+          h("span", { className: "scc-pulse-dot", "data-state": effectiveStreamState }),
           h("span", null, streamLabel),
-          snapshot.lastUpdatedAt
-            ? h("span", { className: "scc-faint" }, `· ${formatRelativeTime(snapshot.lastUpdatedAt)}`)
-            : null,
+          retryEtaSec != null
+            ? h("span", { className: "scc-faint" }, `· ${retryEtaSec}s`)
+            : snapshot.lastUpdatedAt
+              ? h("span", { className: "scc-faint" }, `· ${formatRelativeTime(snapshot.lastUpdatedAt)}`)
+              : null,
         ),
         h(
           "div",
@@ -537,6 +630,7 @@ export function CommandCenterApp(props?: {
                 onSaveBudget: handleSaveBudget,
               })
             : h(OperatorView, {
+                boardSlug: snapshot.boardSlug,
                 approvals: snapshot.approvals,
                 tasks: snapshot.tasks,
                 selectedLogTaskId,
@@ -546,6 +640,7 @@ export function CommandCenterApp(props?: {
                 onSelectLogTask: (taskId: string | null) => setSelectedLogTaskId(taskId),
                 onRefreshLogs: loadLogs,
                 onDecideApproval: handleDecideApproval,
+                onCopyCommand: (_command: string, label: string) => showToast(`Copied ${label}`, "success"),
                 onSafeAction: handleSafeAction,
                 onTerminateRun: handleTerminateRun,
               }),

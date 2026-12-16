@@ -2,6 +2,7 @@ import {
   CORE_STUDIO_PROFILES,
   type ActivityEvent,
   type ApprovalGateItem,
+  type ApprovalGateKind,
   type AttributionDimension,
   type AttributionRow,
   type BudgetAlertState,
@@ -13,6 +14,7 @@ import {
   type ServiceHealthItem,
   type SpecialistProfile,
   type SpecialistStatus,
+  type SseStatus,
   type TaskStatus,
   type TelemetrySnapshot,
   type TelemetryWindow,
@@ -597,11 +599,23 @@ function normalizeTestChecks(studioStateRaw: unknown): TestBuildCheck[] {
   });
 }
 
-function normalizeApprovals(approvalsRaw: unknown, studioStateRaw: unknown): ApprovalGateItem[] {
+const KNOWN_BLOCK_KINDS = new Set(["needs_input", "capability", "transient", "dependency"]);
+
+export function normalizeApprovals(
+  approvalsRaw: unknown,
+  studioStateRaw: unknown,
+  tasks: readonly KanbanTaskItem[] = [],
+  fallbackBoardSlug?: string,
+): ApprovalGateItem[] {
+  const rawEnvelope = asRecord(approvalsRaw);
+  const envelopeBoard = optStr(rawEnvelope.board ?? fallbackBoardSlug ?? null);
+  const taskById = new Map<string, KanbanTaskItem>();
+  for (const t of tasks) taskById.set(t.id, t);
+
   const list = asArray(
-    asRecord(approvalsRaw).approvals ??
-      asRecord(approvalsRaw).pending ??
-      approvalsRaw ??
+    rawEnvelope.approvals ??
+      rawEnvelope.pending ??
+      (Array.isArray(approvalsRaw) ? approvalsRaw : null) ??
       asRecord(studioStateRaw).pending_approvals ??
       asRecord(studioStateRaw).approvals,
   );
@@ -618,21 +632,293 @@ function normalizeApprovals(approvalsRaw: unknown, studioStateRaw: unknown): App
     const rawStatus = str(r.status ?? "pending").toLowerCase();
     const status: ApprovalGateItem["status"] =
       rawStatus === "approved" || rawStatus === "rejected" ? rawStatus : "pending";
+    const taskId = optStr(r.task_id ?? r.taskId);
+    const estimatedImpact = optStr(r.estimated_impact ?? r.estimatedImpact ?? r.cost_impact);
+    const impactTokens = (estimatedImpact ?? "")
+      .split(/\s*\u00b7\s*|\s*[|,]\s*/)
+      .map((part) => part.trim().toLowerCase())
+      .filter(Boolean);
+
+    const explicitGateKind = str(r.gate_kind ?? r.gateKind ?? r.task_status ?? r.kanban_status).toLowerCase();
+    const linkedTask = taskId ? taskById.get(taskId) : undefined;
+    let kind: ApprovalGateKind = "gate";
+    if (
+      explicitGateKind === "review" ||
+      impactTokens.includes("kanban:review") ||
+      (!explicitGateKind && linkedTask?.status === "review")
+    ) {
+      kind = "review";
+    } else if (
+      explicitGateKind === "blocked" ||
+      impactTokens.includes("kanban:blocked") ||
+      Boolean(r.block_kind ?? r.blockKind) ||
+      (!explicitGateKind && linkedTask?.status === "blocked")
+    ) {
+      kind = "blocked";
+    }
+
+    const blockKind =
+      optStr(r.block_kind ?? r.blockKind) ??
+      impactTokens.find((tok) => KNOWN_BLOCK_KINDS.has(tok)) ??
+      null;
+
     return {
       id: str(r.id ?? `approval-${idx}`),
       scope,
+      kind,
+      blockKind,
+      boardSlug: optStr(r.board ?? r.board_slug ?? envelopeBoard),
       target: str(r.target ?? [r.provider, r.model].filter(Boolean).join("/") ?? "Unnamed target"),
       provider: optStr(r.provider),
       model: optStr(r.model),
       requestedBy: str(r.requested_by ?? r.requestedBy ?? r.profile ?? "agent"),
-      taskId: optStr(r.task_id ?? r.taskId),
+      taskId,
       reason: str(r.reason ?? r.description ?? "Pending operator sign-off"),
       riskLevel,
-      estimatedImpact: optStr(r.estimated_impact ?? r.estimatedImpact ?? r.cost_impact),
+      estimatedImpact,
       status,
       createdAt: normalizeEpochMs(r.created_at ?? r.createdAt) ?? Date.now(),
     };
   });
+}
+
+export function buildApprovalCliCommands(
+  item: Pick<ApprovalGateItem, "taskId" | "kind" | "boardSlug">,
+  fallbackBoardSlug?: string,
+): { readonly inspect: string; readonly unblock: string | null } {
+  const board = item.boardSlug || fallbackBoardSlug || null;
+  const boardFlag = board && board !== "default" ? `--board ${board} ` : "";
+  if (item.taskId) {
+    return {
+      inspect: `hermes kanban ${boardFlag}show ${item.taskId}`,
+      unblock:
+        item.kind === "blocked"
+          ? `hermes kanban ${boardFlag}unblock ${item.taskId} --reason "Approved by operator"`
+          : null,
+    };
+  }
+  return {
+    inspect: `hermes kanban ${boardFlag}list`,
+    unblock: null,
+  };
+}
+
+export interface ReconnectDelayOptions {
+  readonly baseMs?: number;
+  readonly maxMs?: number;
+  readonly jitterRatio?: number;
+  readonly random?: () => number;
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  options: ReconnectDelayOptions = {},
+): number {
+  const baseMs = Math.max(100, options.baseMs ?? 1000);
+  const maxMs = Math.max(baseMs, options.maxMs ?? 30_000);
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const raw = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt - 1));
+  const jitterRatio = Math.max(0, Math.min(0.5, options.jitterRatio ?? 0));
+  if (jitterRatio === 0) return Math.round(raw);
+  const rng = options.random ?? Math.random;
+  const spread = raw * jitterRatio;
+  return Math.max(100, Math.round(raw + (rng() * 2 - 1) * spread));
+}
+
+export interface EventSourceLike {
+  onopen: ((ev?: any) => void) | null;
+  onmessage: ((ev?: any) => void) | null;
+  onerror: ((ev?: any) => void) | null;
+  addEventListener(type: string, listener: (ev?: any) => void): void;
+  close(): void;
+}
+
+export interface TelemetryStreamOptions {
+  readonly window: TelemetryWindow;
+  readonly onEvent: (eventType: string, data: unknown) => void;
+  readonly onStatus: (status: SseStatus) => void;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly jitterRatio?: number;
+  readonly EventSourceCtor?: new (url: string) => EventSourceLike;
+  readonly setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimeoutFn?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly nowFn?: () => number;
+  readonly randomFn?: () => number;
+}
+
+export interface TelemetryStreamHandle {
+  stop(): void;
+  reconnectNow(): void;
+  getStatus(): SseStatus;
+}
+
+export function createTelemetryStream(options: TelemetryStreamOptions): TelemetryStreamHandle {
+  const EventSourceImpl =
+    options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+  const scheduleTimeout = options.setTimeoutFn ?? setTimeout;
+  const cancelTimeout = options.clearTimeoutFn ?? clearTimeout;
+  const now = options.nowFn ?? Date.now;
+
+  let stopped = false;
+  let es: EventSourceLike | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let status: SseStatus = {
+    state: EventSourceImpl ? "connecting" : "unsupported",
+    attempt: 0,
+    nextRetryAt: null,
+    lastEventAt: null,
+    lastError: EventSourceImpl ? null : "EventSource unavailable in runtime",
+  };
+
+  const emit = (next: SseStatus) => {
+    status = next;
+    options.onStatus(next);
+  };
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      cancelTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const closeSource = () => {
+    if (es) {
+      es.onopen = null;
+      es.onmessage = null;
+      es.onerror = null;
+      try {
+        es.close();
+      } catch {
+        // ignore close errors
+      }
+      es = null;
+    }
+  };
+
+  const scheduleReconnect = (reason: string) => {
+    if (stopped) return;
+    closeSource();
+    clearRetry();
+    const nextAttempt = status.attempt + 1;
+    const delayMs = computeReconnectDelayMs(nextAttempt, {
+      baseMs: options.baseDelayMs ?? 1000,
+      maxMs: options.maxDelayMs ?? 30_000,
+      jitterRatio: options.jitterRatio ?? 0.15,
+      random: options.randomFn,
+    });
+    emit({
+      state: "reconnecting",
+      attempt: nextAttempt,
+      nextRetryAt: now() + delayMs,
+      lastEventAt: status.lastEventAt,
+      lastError: reason,
+    });
+    retryTimer = scheduleTimeout(() => {
+      retryTimer = null;
+      if (!stopped) connect();
+    }, delayMs);
+  };
+
+  const handleIncoming = (eventType: string, ev?: any) => {
+    if (stopped) return;
+    let parsed: unknown = ev?.data;
+    if (typeof ev?.data === "string") {
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch {
+        parsed = ev.data;
+      }
+    }
+    emit({
+      state: "connected",
+      attempt: 0,
+      nextRetryAt: null,
+      lastEventAt: now(),
+      lastError: null,
+    });
+    options.onEvent(eventType, parsed);
+  };
+
+  const connect = () => {
+    if (stopped) return;
+    if (!EventSourceImpl) {
+      emit({
+        state: "unsupported",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: status.lastEventAt,
+        lastError: "EventSource unavailable in runtime",
+      });
+      return;
+    }
+    closeSource();
+    clearRetry();
+    emit({
+      state: status.attempt > 0 ? "reconnecting" : "connecting",
+      attempt: status.attempt,
+      nextRetryAt: null,
+      lastEventAt: status.lastEventAt,
+      lastError: status.lastError,
+    });
+    try {
+      const url = `${TELEMETRY_BASE}/stream?window=${encodeURIComponent(options.window)}`;
+      const source = new EventSourceImpl(url);
+      es = source;
+      source.onopen = () => {
+        if (stopped || es !== source) return;
+        emit({
+          state: "connected",
+          attempt: 0,
+          nextRetryAt: null,
+          lastEventAt: status.lastEventAt,
+          lastError: null,
+        });
+      };
+      source.onmessage = (ev) => {
+        if (es !== source) return;
+        handleIncoming("message", ev);
+      };
+      source.addEventListener("telemetry.snapshot", (ev) => {
+        if (es !== source) return;
+        handleIncoming("telemetry.snapshot", ev);
+      });
+      source.addEventListener("telemetry.event", (ev) => {
+        if (es !== source) return;
+        handleIncoming("telemetry.event", ev);
+      });
+      source.addEventListener("budget.alert", (ev) => {
+        if (es !== source) return;
+        handleIncoming("budget.alert", ev);
+      });
+      source.onerror = () => {
+        if (stopped || es !== source) return;
+        scheduleReconnect("SSE stream interrupted");
+      };
+    } catch (err) {
+      scheduleReconnect(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  connect();
+
+  return {
+    stop() {
+      stopped = true;
+      clearRetry();
+      closeSource();
+    },
+    reconnectNow() {
+      if (stopped) return;
+      clearRetry();
+      status = { ...status, attempt: 0, nextRetryAt: null, lastError: null };
+      connect();
+    },
+    getStatus() {
+      return status;
+    },
+  };
 }
 
 export function parseWorkerLogs(raw: unknown, defaultSource = "gateway"): WorkerLogLine[] {
@@ -742,7 +1028,7 @@ export class CommandCenterClient {
       safeGet<any>(this.fetchJSON, `${TELEMETRY_BASE}/vault`),
       safeGet<any>(this.fetchJSON, `${TELEMETRY_BASE}/bridges?probe=false`),
       safeGet<any>(this.fetchJSON, `${TELEMETRY_BASE}/studio-state${boardQuery}`),
-      safeGet<any>(this.fetchJSON, `${TELEMETRY_BASE}/approvals`),
+      safeGet<any>(this.fetchJSON, `${TELEMETRY_BASE}/approvals${boardQuery}`),
       safeGet<any>(this.fetchJSON, MODEL_STUDIO_RPC, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -821,7 +1107,12 @@ export class CommandCenterClient {
     );
 
     const testChecks = normalizeTestChecks(studioStateData);
-    const approvals = normalizeApprovals(approvalsRes.ok ? approvalsRes.data : null, studioStateData);
+    const approvals = normalizeApprovals(
+      approvalsRes.ok ? approvalsRes.data : null,
+      studioStateData,
+      tasks,
+      resolvedBoard,
+    );
 
     return {
       lastUpdatedAt: Date.now(),

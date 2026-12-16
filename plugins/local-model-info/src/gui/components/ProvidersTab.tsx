@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import type { Context } from "@opencode/plugin/gui";
-import type { ConfigScope, ManagedProviderInfo, ProviderApiKeyHealth, ProviderApiMode, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
+import { classifyBridgeStatus, classifyProviderHealth } from "../../shared/provider-status.js";
+import type { ConfigScope, LoopbackBridgeStatus, ManagedProviderInfo, ProviderApiKeyHealth, ProviderApiMode, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 
 function keyHealthBadge(health: ProviderApiKeyHealth | undefined): { readonly label: string; readonly cls: string } | null {
@@ -8,13 +9,13 @@ function keyHealthBadge(health: ProviderApiKeyHealth | undefined): { readonly la
   const now = Date.now();
   if (health.cooldownUntil && health.cooldownUntil > now) {
     const secs = Math.max(1, Math.ceil((health.cooldownUntil - now) / 1000));
-    return { label: `Cooldown ${secs}s`, cls: "ms-badge-warning" };
+    return { label: `Cooldown ${secs}s`, cls: "ms-badge-warn" };
   }
   switch (health.status) {
     case "ok":
       return { label: health.latencyMs != null ? `OK ${health.latencyMs}ms` : "OK", cls: "ms-badge-success" };
     case "rate_limited":
-      return { label: "429 Rate limited", cls: "ms-badge-warning" };
+      return { label: "429 Rate limited", cls: "ms-badge-warn" };
     case "billing_required":
       return { label: "402 Quota", cls: "ms-badge-danger" };
     case "auth_failed":
@@ -82,19 +83,41 @@ export function ProvidersTab(props: {
   });
 
   const providers = () => props.store.providersData()?.providers ?? [];
+  const bridgeById = createMemo(() => {
+    const map = new Map<string, LoopbackBridgeStatus>();
+    for (const b of props.store.bridgeHealth()?.bridges ?? []) map.set(b.providerID, b);
+    return map;
+  });
+  const bridgeSummaries = createMemo(() =>
+    (props.store.bridgeHealth()?.bridges ?? []).map((bridge) => ({
+      bridge,
+      health: classifyBridgeStatus(bridge),
+    })),
+  );
+  const hasOfflineBridge = createMemo(() =>
+    bridgeSummaries().some((entry) => entry.health.kind === "offline_unreachable"),
+  );
+  const hasAuthBridge = createMemo(() =>
+    bridgeSummaries().some((entry) => entry.health.kind === "auth_required"),
+  );
   const editingProvider = createMemo(() => {
     if (drawerMode() !== "edit") return null;
     const id = formId();
     return providers().find((p) => p.id === id) ?? null;
   });
+  const editingHealth = createMemo(() => {
+    const p = editingProvider();
+    return p ? classifyProviderHealth(p, bridgeById().get(p.id)) : null;
+  });
   const defaultModel = () => props.store.providersData()?.defaultModel;
 
   const stats = createMemo(() => {
     const list = providers();
+    const bridges = bridgeById();
     return {
       total: list.length,
       dynamic: list.filter((p) => p.discoveryMode === "auto" || p.discoveryMode === "opt-in").length,
-      errors: list.filter((p) => Boolean(p.lastError)).length,
+      errors: list.filter((p) => classifyProviderHealth(p, bridges.get(p.id)).isProblem).length,
       models: list.reduce((acc, p) => acc + p.modelCount, 0),
     };
   });
@@ -102,13 +125,14 @@ export function ProvidersTab(props: {
   const filteredProviders = createMemo(() => {
     const q = query().toLowerCase().trim();
     const kind = filterKind();
+    const bridges = bridgeById();
     return providers().filter((p) => {
       if (q && !`${p.id} ${p.name} ${p.baseURL}`.toLowerCase().includes(q)) return false;
       if (kind === "dynamic" && p.discoveryMode !== "auto" && p.discoveryMode !== "opt-in") return false;
       if (kind === "global" && !p.inGlobalConfig) return false;
       if (kind === "project" && !p.inProjectConfig) return false;
       if (kind === "builtin" && (p.inGlobalConfig || p.inProjectConfig)) return false;
-      if (kind === "errors" && !p.lastError) return false;
+      if (kind === "errors" && !classifyProviderHealth(p, bridges.get(p.id)).isProblem) return false;
       return true;
     });
   });
@@ -485,34 +509,56 @@ export function ProvidersTab(props: {
           </div>
         </Show>
 
-        <Show when={(props.store.bridgeHealth()?.bridges.length ?? 0) > 0}>
-          <div class="ms-status-strip" style={{ "flex-wrap": "wrap", gap: "8px", "align-items": "center" }}>
-            <strong style={{ "font-size": "11.5px" }}>Local bridges:</strong>
-            <For each={props.store.bridgeHealth()?.bridges ?? []}>
-              {(b) => (
-                <span
-                  class={`ms-badge ${
-                    b.status === "online"
-                      ? "ms-badge-success"
-                      : b.status === "quota_exhausted" || b.status === "auth_required"
-                        ? "ms-badge-warning"
-                        : "ms-badge-danger"
-                  }`}
-                  title={`${b.baseURL}${b.message ? ` — ${b.message}` : ""}`}
-                >
-                  {b.name}: {b.status === "online" ? `OK${b.latencyMs != null ? ` ${b.latencyMs}ms` : ""}${b.modelCount != null ? ` (${b.modelCount})` : ""}` : b.message || b.status}
-                </span>
-              )}
-            </For>
-            <button
-              type="button"
-              class="ms-btn ms-btn-ghost ms-btn-sm"
-              style={{ "margin-left": "auto" }}
-              disabled={props.store.bridgeHealthLoading()}
-              onClick={() => void props.store.loadBridgeHealth()}
-            >
-              {props.store.bridgeHealthLoading() ? "Checking…" : "Check bridges"}
-            </button>
+        <Show when={bridgeSummaries().length > 0}>
+          <div
+            class="ms-status-strip"
+            style={{ "flex-direction": "column", "align-items": "stretch", gap: "6px" }}
+          >
+            <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "align-items": "center" }}>
+              <strong style={{ "font-size": "11.5px" }}>Local bridges:</strong>
+              <For each={bridgeSummaries()}>
+                {({ bridge: b, health }) => {
+                  const suffix =
+                    health.kind === "online"
+                      ? `Online ${health.detail}`
+                      : `${health.badgeLabel}${health.detail && health.detail.toLowerCase() !== (health.badgeLabel ?? "").toLowerCase() ? ` (${health.detail})` : ""}`;
+                  return (
+                    <span
+                      class={`ms-badge ${health.badgeClass}`}
+                      data-bridge-status={health.kind}
+                      title={`${b.baseURL}${health.detail ? ` — ${health.detail}` : ""}${health.guidance ? ` · ${health.guidance}` : ""}`}
+                    >
+                      {b.name}: {suffix}
+                    </span>
+                  );
+                }}
+              </For>
+              <button
+                type="button"
+                class="ms-btn ms-btn-ghost ms-btn-sm"
+                style={{ "margin-left": "auto" }}
+                disabled={props.store.bridgeHealthLoading()}
+                onClick={() => void props.store.loadBridgeHealth()}
+              >
+                {props.store.bridgeHealthLoading() ? "Checking…" : "Check bridges"}
+              </button>
+            </div>
+            <Show when={hasOfflineBridge()}>
+              <div
+                data-bridge-guidance="offline_unreachable"
+                style={{ "font-size": "11px", color: "var(--ms-danger-fg)" }}
+              >
+                Bridge offline / unreachable (e.g. HTTP 503 or connection refused) — credentials are not rejected. Start or restart your local bridge/tunnel, then click Check bridges or Refresh.
+              </div>
+            </Show>
+            <Show when={hasAuthBridge()}>
+              <div
+                data-bridge-guidance="auth_required"
+                style={{ "font-size": "11px", color: "var(--ms-warn-fg)" }}
+              >
+                Bridge reported Auth required (missing key or HTTP 401/403). Open Edit on the provider to update credentials, $ENV_VAR, or complete OAuth login.
+              </div>
+            </Show>
           </div>
         </Show>
 
@@ -543,8 +589,9 @@ export function ProvidersTab(props: {
                   {(p) => {
                     const editable = p.inGlobalConfig || p.inProjectConfig;
                     const isConfirming = () => confirmRemoveId() === p.id;
+                    const health = () => classifyProviderHealth(p, bridgeById().get(p.id));
                     return (
-                      <tr class="ms-row">
+                      <tr class="ms-row" data-provider-id={p.id}>
                         <td>
                           <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
                             <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
@@ -628,18 +675,46 @@ export function ProvidersTab(props: {
                         </td>
                         <td data-num="true">{p.modelCount.toLocaleString()}</td>
                         <td class="ms-col-hide-sm">
-                          <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
+                          <div style={{ display: "flex", "flex-direction": "column", gap: "3px" }}>
+                            <Show when={health().badgeLabel}>
+                              <div>
+                                <span
+                                  class={`ms-badge ${health().badgeClass}`}
+                                  data-provider-health={health().kind}
+                                  title={health().guidance ?? health().detail}
+                                >
+                                  {health().badgeLabel}
+                                </span>
+                              </div>
+                            </Show>
                             <span
                               style={{
                                 "font-size": "11.5px",
-                                color: p.lastError ? "var(--ms-danger-fg)" : "var(--ms-muted)",
+                                color:
+                                  health().kind === "offline_unreachable" || p.lastError
+                                    ? "var(--ms-danger-fg)"
+                                    : health().kind === "auth_required" || health().kind === "quota_exhausted"
+                                      ? "var(--ms-warn-fg)"
+                                      : "var(--ms-muted)",
                                 overflow: "hidden",
                                 "text-overflow": "ellipsis",
                               }}
-                              title={p.lastError ?? p.status}
+                              title={health().detail}
                             >
-                              {p.lastError ?? p.status}
+                              {health().detail}
                             </span>
+                            <Show when={health().guidance}>
+                              <span
+                                data-provider-guidance={health().kind}
+                                style={{
+                                  "font-size": "10.5px",
+                                  color: "var(--ms-muted)",
+                                  "line-height": 1.35,
+                                }}
+                              >
+                                {health().guidance}
+                              </span>
+                            </Show>
                             <Show when={p.refreshedAt}>
                               <span style={{ "font-size": "10.5px", color: "var(--ms-faint)" }}>
                                 {formatRelativeTime(p.refreshedAt)}
@@ -723,6 +798,24 @@ export function ProvidersTab(props: {
             </button>
           </div>
           <form class="ms-drawer-body" onSubmit={(e) => void handleSave(e)}>
+            <Show when={editingHealth()?.isProblem ? editingHealth() : null}>
+              {(eh) => (
+                <div
+                  class={`ms-alert ${eh().kind === "offline_unreachable" ? "ms-alert-danger" : "ms-alert-warn"}`}
+                  data-provider-health-alert={eh().kind}
+                >
+                  <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "margin-bottom": "4px" }}>
+                    <Show when={eh().badgeLabel}>
+                      <span class={`ms-badge ${eh().badgeClass}`}>{eh().badgeLabel}</span>
+                    </Show>
+                    <strong style={{ "font-size": "12px" }}>{eh().detail}</strong>
+                  </div>
+                  <Show when={eh().guidance}>
+                    <div style={{ "font-size": "11.5px" }}>{eh().guidance}</div>
+                  </Show>
+                </div>
+              )}
+            </Show>
             <label class="ms-field-label">
               <span>Provider ID</span>
               <input

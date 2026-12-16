@@ -208,10 +208,11 @@ function computeBudgetState(currentPeriodUsd, softLimitUsd, hardLimitUsd, existi
   return { softLimitUsd: soft, hardLimitUsd: hard, currentPeriodUsd: spend, periodLabel, severity, alerts };
 }
 function sortAndFilterAttribution(rows, query, sortKey, direction) {
-  const needle = query.trim().toLowerCase();
-  const filtered = needle ? rows.filter(
-    (r) => r.label.toLowerCase().includes(needle) || (r.secondaryLabel ?? "").toLowerCase().includes(needle) || r.key.toLowerCase().includes(needle)
-  ) : [...rows];
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = tokens.length ? rows.filter((r) => {
+    const haystack = `${r.label} ${r.secondaryLabel ?? ""} ${r.key}`.toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  }) : [...rows];
   const factor = direction === "asc" ? 1 : -1;
   filtered.sort((a, b) => {
     if (sortKey === "label") {
@@ -742,9 +743,14 @@ function normalizeTestChecks(studioStateRaw) {
     };
   });
 }
-function normalizeApprovals(approvalsRaw, studioStateRaw) {
+var KNOWN_BLOCK_KINDS = /* @__PURE__ */ new Set(["needs_input", "capability", "transient", "dependency"]);
+function normalizeApprovals(approvalsRaw, studioStateRaw, tasks = [], fallbackBoardSlug) {
+  const rawEnvelope = asRecord(approvalsRaw);
+  const envelopeBoard = optStr(rawEnvelope.board ?? fallbackBoardSlug ?? null);
+  const taskById = /* @__PURE__ */ new Map();
+  for (const t of tasks) taskById.set(t.id, t);
   const list = asArray(
-    asRecord(approvalsRaw).approvals ?? asRecord(approvalsRaw).pending ?? approvalsRaw ?? asRecord(studioStateRaw).pending_approvals ?? asRecord(studioStateRaw).approvals
+    rawEnvelope.approvals ?? rawEnvelope.pending ?? (Array.isArray(approvalsRaw) ? approvalsRaw : null) ?? asRecord(studioStateRaw).pending_approvals ?? asRecord(studioStateRaw).approvals
   );
   return list.map((item, idx) => {
     const r = asRecord(item);
@@ -754,21 +760,217 @@ function normalizeApprovals(approvalsRaw, studioStateRaw) {
     const riskLevel = rawRisk === "high" || rawRisk === "low" ? rawRisk : "medium";
     const rawStatus = str(r.status ?? "pending").toLowerCase();
     const status = rawStatus === "approved" || rawStatus === "rejected" ? rawStatus : "pending";
+    const taskId = optStr(r.task_id ?? r.taskId);
+    const estimatedImpact = optStr(r.estimated_impact ?? r.estimatedImpact ?? r.cost_impact);
+    const impactTokens = (estimatedImpact ?? "").split(/\s*\u00b7\s*|\s*[|,]\s*/).map((part) => part.trim().toLowerCase()).filter(Boolean);
+    const explicitGateKind = str(r.gate_kind ?? r.gateKind ?? r.task_status ?? r.kanban_status).toLowerCase();
+    const linkedTask = taskId ? taskById.get(taskId) : void 0;
+    let kind = "gate";
+    if (explicitGateKind === "review" || impactTokens.includes("kanban:review") || !explicitGateKind && linkedTask?.status === "review") {
+      kind = "review";
+    } else if (explicitGateKind === "blocked" || impactTokens.includes("kanban:blocked") || Boolean(r.block_kind ?? r.blockKind) || !explicitGateKind && linkedTask?.status === "blocked") {
+      kind = "blocked";
+    }
+    const blockKind = optStr(r.block_kind ?? r.blockKind) ?? impactTokens.find((tok) => KNOWN_BLOCK_KINDS.has(tok)) ?? null;
     return {
       id: str(r.id ?? `approval-${idx}`),
       scope,
+      kind,
+      blockKind,
+      boardSlug: optStr(r.board ?? r.board_slug ?? envelopeBoard),
       target: str(r.target ?? [r.provider, r.model].filter(Boolean).join("/") ?? "Unnamed target"),
       provider: optStr(r.provider),
       model: optStr(r.model),
       requestedBy: str(r.requested_by ?? r.requestedBy ?? r.profile ?? "agent"),
-      taskId: optStr(r.task_id ?? r.taskId),
+      taskId,
       reason: str(r.reason ?? r.description ?? "Pending operator sign-off"),
       riskLevel,
-      estimatedImpact: optStr(r.estimated_impact ?? r.estimatedImpact ?? r.cost_impact),
+      estimatedImpact,
       status,
       createdAt: normalizeEpochMs(r.created_at ?? r.createdAt) ?? Date.now()
     };
   });
+}
+function buildApprovalCliCommands(item, fallbackBoardSlug) {
+  const board = item.boardSlug || fallbackBoardSlug || null;
+  const boardFlag = board && board !== "default" ? `--board ${board} ` : "";
+  if (item.taskId) {
+    return {
+      inspect: `hermes kanban ${boardFlag}show ${item.taskId}`,
+      unblock: item.kind === "blocked" ? `hermes kanban ${boardFlag}unblock ${item.taskId} --reason "Approved by operator"` : null
+    };
+  }
+  return {
+    inspect: `hermes kanban ${boardFlag}list`,
+    unblock: null
+  };
+}
+function computeReconnectDelayMs(attempt, options = {}) {
+  const baseMs = Math.max(100, options.baseMs ?? 1e3);
+  const maxMs = Math.max(baseMs, options.maxMs ?? 3e4);
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const raw = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt - 1));
+  const jitterRatio = Math.max(0, Math.min(0.5, options.jitterRatio ?? 0));
+  if (jitterRatio === 0) return Math.round(raw);
+  const rng = options.random ?? Math.random;
+  const spread = raw * jitterRatio;
+  return Math.max(100, Math.round(raw + (rng() * 2 - 1) * spread));
+}
+function createTelemetryStream(options) {
+  const EventSourceImpl = options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? EventSource : void 0);
+  const scheduleTimeout = options.setTimeoutFn ?? setTimeout;
+  const cancelTimeout = options.clearTimeoutFn ?? clearTimeout;
+  const now = options.nowFn ?? Date.now;
+  let stopped = false;
+  let es = null;
+  let retryTimer = null;
+  let status = {
+    state: EventSourceImpl ? "connecting" : "unsupported",
+    attempt: 0,
+    nextRetryAt: null,
+    lastEventAt: null,
+    lastError: EventSourceImpl ? null : "EventSource unavailable in runtime"
+  };
+  const emit = (next) => {
+    status = next;
+    options.onStatus(next);
+  };
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      cancelTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+  const closeSource = () => {
+    if (es) {
+      es.onopen = null;
+      es.onmessage = null;
+      es.onerror = null;
+      try {
+        es.close();
+      } catch {
+      }
+      es = null;
+    }
+  };
+  const scheduleReconnect = (reason) => {
+    if (stopped) return;
+    closeSource();
+    clearRetry();
+    const nextAttempt = status.attempt + 1;
+    const delayMs = computeReconnectDelayMs(nextAttempt, {
+      baseMs: options.baseDelayMs ?? 1e3,
+      maxMs: options.maxDelayMs ?? 3e4,
+      jitterRatio: options.jitterRatio ?? 0.15,
+      random: options.randomFn
+    });
+    emit({
+      state: "reconnecting",
+      attempt: nextAttempt,
+      nextRetryAt: now() + delayMs,
+      lastEventAt: status.lastEventAt,
+      lastError: reason
+    });
+    retryTimer = scheduleTimeout(() => {
+      retryTimer = null;
+      if (!stopped) connect();
+    }, delayMs);
+  };
+  const handleIncoming = (eventType, ev) => {
+    if (stopped) return;
+    let parsed = ev?.data;
+    if (typeof ev?.data === "string") {
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch {
+        parsed = ev.data;
+      }
+    }
+    emit({
+      state: "connected",
+      attempt: 0,
+      nextRetryAt: null,
+      lastEventAt: now(),
+      lastError: null
+    });
+    options.onEvent(eventType, parsed);
+  };
+  const connect = () => {
+    if (stopped) return;
+    if (!EventSourceImpl) {
+      emit({
+        state: "unsupported",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: status.lastEventAt,
+        lastError: "EventSource unavailable in runtime"
+      });
+      return;
+    }
+    closeSource();
+    clearRetry();
+    emit({
+      state: status.attempt > 0 ? "reconnecting" : "connecting",
+      attempt: status.attempt,
+      nextRetryAt: null,
+      lastEventAt: status.lastEventAt,
+      lastError: status.lastError
+    });
+    try {
+      const url = `${TELEMETRY_BASE}/stream?window=${encodeURIComponent(options.window)}`;
+      const source = new EventSourceImpl(url);
+      es = source;
+      source.onopen = () => {
+        if (stopped || es !== source) return;
+        emit({
+          state: "connected",
+          attempt: 0,
+          nextRetryAt: null,
+          lastEventAt: status.lastEventAt,
+          lastError: null
+        });
+      };
+      source.onmessage = (ev) => {
+        if (es !== source) return;
+        handleIncoming("message", ev);
+      };
+      source.addEventListener("telemetry.snapshot", (ev) => {
+        if (es !== source) return;
+        handleIncoming("telemetry.snapshot", ev);
+      });
+      source.addEventListener("telemetry.event", (ev) => {
+        if (es !== source) return;
+        handleIncoming("telemetry.event", ev);
+      });
+      source.addEventListener("budget.alert", (ev) => {
+        if (es !== source) return;
+        handleIncoming("budget.alert", ev);
+      });
+      source.onerror = () => {
+        if (stopped || es !== source) return;
+        scheduleReconnect("SSE stream interrupted");
+      };
+    } catch (err) {
+      scheduleReconnect(err instanceof Error ? err.message : String(err));
+    }
+  };
+  connect();
+  return {
+    stop() {
+      stopped = true;
+      clearRetry();
+      closeSource();
+    },
+    reconnectNow() {
+      if (stopped) return;
+      clearRetry();
+      status = { ...status, attempt: 0, nextRetryAt: null, lastError: null };
+      connect();
+    },
+    getStatus() {
+      return status;
+    }
+  };
 }
 function parseWorkerLogs(raw, defaultSource = "gateway") {
   const rec = asRecord(raw);
@@ -849,7 +1051,7 @@ var CommandCenterClient = class {
       safeGet(this.fetchJSON, `${TELEMETRY_BASE}/vault`),
       safeGet(this.fetchJSON, `${TELEMETRY_BASE}/bridges?probe=false`),
       safeGet(this.fetchJSON, `${TELEMETRY_BASE}/studio-state${boardQuery}`),
-      safeGet(this.fetchJSON, `${TELEMETRY_BASE}/approvals`),
+      safeGet(this.fetchJSON, `${TELEMETRY_BASE}/approvals${boardQuery}`),
       safeGet(this.fetchJSON, MODEL_STUDIO_RPC, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -913,7 +1115,12 @@ var CommandCenterClient = class {
       telemetry.source === "studio-telemetry"
     );
     const testChecks = normalizeTestChecks(studioStateData);
-    const approvals = normalizeApprovals(approvalsRes.ok ? approvalsRes.data : null, studioStateData);
+    const approvals = normalizeApprovals(
+      approvalsRes.ok ? approvalsRes.data : null,
+      studioStateData,
+      tasks,
+      resolvedBoard
+    );
     return {
       lastUpdatedAt: Date.now(),
       boardSlug: resolvedBoard,
@@ -1069,7 +1276,11 @@ var PATHS = {
     "M12 6v6l4 2"
   ],
   play: ["M5 3l14 9-14 9V3z"],
-  pause: ["M6 4h4v16H6z", "M14 4h4v16h-4z"]
+  pause: ["M6 4h4v16H6z", "M14 4h4v16h-4z"],
+  copy: [
+    "M9 9h10v12H9z",
+    "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"
+  ]
 };
 function Icon(props) {
   const size = props.size ?? 15;
@@ -1451,12 +1662,13 @@ function healthTone(level) {
 }
 function BoardView(props) {
   const [assigneeFilter, setAssigneeFilter] = useState("all");
+  const [selectedStatuses, setSelectedStatuses] = useState(props.initialStatuses ? [...props.initialStatuses] : []);
   const [search, setSearch] = useState("");
   const [unblockNote, setUnblockNote] = useState("");
   const assignees = useMemo(() => {
     return [...new Set(props.tasks.map((t) => t.assignee).filter(Boolean))].sort();
   }, [props.tasks]);
-  const filteredTasks = useMemo(() => {
+  const baseFilteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return props.tasks.filter((t) => {
       if (assigneeFilter !== "all" && t.assignee !== assigneeFilter) return false;
@@ -1464,6 +1676,34 @@ function BoardView(props) {
       return t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q) || t.assignee.toLowerCase().includes(q) || (t.blockedReason ?? "").toLowerCase().includes(q);
     });
   }, [props.tasks, assigneeFilter, search]);
+  const statusCounts = useMemo(() => {
+    const counts = {};
+    for (const col of COLUMNS) counts[col.status] = 0;
+    for (const task of baseFilteredTasks) {
+      const bucket = task.status === "triage" ? "todo" : task.status;
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    return counts;
+  }, [baseFilteredTasks]);
+  const toggleStatusChip = (status) => {
+    setSelectedStatuses(
+      (prev) => prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status]
+    );
+  };
+  const filteredTasks = useMemo(() => {
+    if (selectedStatuses.length === 0) return baseFilteredTasks;
+    const allowed = new Set(selectedStatuses);
+    return baseFilteredTasks.filter((t) => {
+      const bucket = t.status === "triage" ? "todo" : t.status;
+      return allowed.has(bucket);
+    });
+  }, [baseFilteredTasks, selectedStatuses]);
+  const visibleColumns = useMemo(() => {
+    if (selectedStatuses.length === 0) return COLUMNS;
+    const allowed = new Set(selectedStatuses);
+    return COLUMNS.filter((col) => allowed.has(col.status));
+  }, [selectedStatuses]);
+  const hasActiveFilters = selectedStatuses.length > 0 || assigneeFilter !== "all" || search.trim().length > 0;
   const grouped = useMemo(() => {
     const map = {};
     for (const col of COLUMNS) map[col.status] = [];
@@ -1528,112 +1768,162 @@ function BoardView(props) {
         description: `Connect the Hermes Kanban dashboard API for board "${props.boardSlug}" to view and control sprint cards.`
       }) : h(
         "div",
-        { className: "scc-board-columns" },
-        ...COLUMNS.map((col) => {
-          const items = grouped[col.status] ?? [];
-          return h(
-            "div",
-            { key: col.status, className: "scc-column", "data-column": col.status },
-            h(
-              "div",
-              { className: "scc-column-head" },
+        null,
+        h(
+          "div",
+          { className: "scc-chip-bar", role: "group", "aria-label": "Filter tasks by status" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "scc-chip",
+              "data-status-chip": "all",
+              "aria-pressed": selectedStatuses.length === 0,
+              onClick: () => setSelectedStatuses([])
+            },
+            h("span", null, "All"),
+            h("span", { className: "scc-chip-count" }, String(baseFilteredTasks.length))
+          ),
+          ...COLUMNS.map((col) => {
+            const active = selectedStatuses.includes(col.status);
+            return h(
+              "button",
+              {
+                key: col.status,
+                type: "button",
+                className: "scc-chip",
+                "data-status-chip": col.status,
+                "data-tone": col.tone,
+                "aria-pressed": active,
+                onClick: () => toggleStatusChip(col.status)
+              },
               h("span", null, col.label),
-              h(StatusPill, { label: String(items.length), tone: col.tone })
-            ),
-            items.length === 0 ? h("div", { className: "scc-faint", style: { fontSize: "11.5px", padding: "8px 2px" } }, "No tasks") : items.map(
-              (task) => h(
+              h("span", { className: "scc-chip-count" }, String(statusCounts[col.status] ?? 0))
+            );
+          }),
+          hasActiveFilters ? h(
+            "button",
+            {
+              type: "button",
+              className: "scc-btn scc-btn-sm",
+              onClick: () => {
+                setSelectedStatuses([]);
+                setAssigneeFilter("all");
+                setSearch("");
+              }
+            },
+            "Clear filters"
+          ) : null
+        ),
+        h(
+          "div",
+          { className: "scc-board-columns" },
+          ...visibleColumns.map((col) => {
+            const items = grouped[col.status] ?? [];
+            return h(
+              "div",
+              { key: col.status, className: "scc-column", "data-column": col.status },
+              h(
                 "div",
-                {
-                  key: task.id,
-                  className: "scc-task-card",
-                  "data-selected": props.selectedTaskId === task.id ? "true" : "false",
-                  onClick: () => props.onSelectTask(props.selectedTaskId === task.id ? null : task.id)
-                },
-                h(
-                  "div",
-                  { className: "scc-between" },
-                  h("span", { className: "scc-mono scc-muted", style: { fontSize: "11px" } }, task.id),
-                  h(StatusPill, {
-                    label: `P${task.priority}`,
-                    tone: task.priority >= 90 ? "warn" : "neutral"
-                  })
-                ),
-                h("div", { className: "scc-task-title" }, task.title),
-                h(
-                  "div",
-                  { className: "scc-row" },
-                  h(StatusPill, { label: task.assignee, tone: "info" }),
-                  task.modelOverride ? h(StatusPill, { label: task.modelOverride, tone: "purple" }) : null
-                ),
-                task.parents.length > 0 || task.children.length > 0 ? h(
-                  "div",
-                  { className: "scc-row scc-faint scc-mono", style: { fontSize: "10.5px" } },
-                  task.parents.length > 0 ? h("span", null, `\u2191 ${task.parents.length} dep${task.unsatisfiedParents.length > 0 ? ` (${task.unsatisfiedParents.length} open)` : ""}`) : null,
-                  task.children.length > 0 ? h("span", null, `\u2193 ${task.children.length} child`) : null
-                ) : null,
-                task.blockedReason ? h("div", { className: "scc-task-blocker" }, task.blockedReason) : null,
-                h(
+                { className: "scc-column-head" },
+                h("span", null, col.label),
+                h(StatusPill, { label: String(items.length), tone: col.tone })
+              ),
+              items.length === 0 ? h("div", { className: "scc-faint", style: { fontSize: "11.5px", padding: "8px 2px" } }, "No tasks") : items.map(
+                (task) => h(
                   "div",
                   {
-                    className: "scc-row",
-                    onClick: (e) => e.stopPropagation()
+                    key: task.id,
+                    className: "scc-task-card",
+                    "data-selected": props.selectedTaskId === task.id ? "true" : "false",
+                    onClick: () => props.onSelectTask(props.selectedTaskId === task.id ? null : task.id)
                   },
                   h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "scc-btn scc-btn-sm",
-                      title: "Increase priority by 10",
-                      disabled: props.busyAction !== null,
-                      onClick: () => void props.onReprioritize(task, task.priority + 10)
-                    },
-                    "+10"
+                    "div",
+                    { className: "scc-between" },
+                    h("span", { className: "scc-mono scc-muted", style: { fontSize: "11px" } }, task.id),
+                    h(StatusPill, {
+                      label: `P${task.priority}`,
+                      tone: task.priority >= 90 ? "warn" : "neutral"
+                    })
                   ),
+                  h("div", { className: "scc-task-title" }, task.title),
                   h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "scc-btn scc-btn-sm",
-                      title: "Decrease priority by 10",
-                      disabled: props.busyAction !== null,
-                      onClick: () => void props.onReprioritize(task, Math.max(0, task.priority - 10))
-                    },
-                    "-10"
+                    "div",
+                    { className: "scc-row" },
+                    h(StatusPill, { label: task.assignee, tone: "info" }),
+                    task.modelOverride ? h(StatusPill, { label: task.modelOverride, tone: "purple" }) : null
                   ),
-                  task.status === "blocked" ? h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "scc-btn scc-btn-sm scc-btn-ok",
-                      disabled: props.busyAction !== null,
-                      onClick: () => void props.onUnblock(task, unblockNote)
-                    },
-                    "Unblock"
+                  task.parents.length > 0 || task.children.length > 0 ? h(
+                    "div",
+                    { className: "scc-row scc-faint scc-mono", style: { fontSize: "10.5px" } },
+                    task.parents.length > 0 ? h("span", null, `\u2191 ${task.parents.length} dep${task.unsatisfiedParents.length > 0 ? ` (${task.unsatisfiedParents.length} open)` : ""}`) : null,
+                    task.children.length > 0 ? h("span", null, `\u2193 ${task.children.length} child`) : null
                   ) : null,
-                  task.status === "running" ? h(
-                    "button",
+                  task.blockedReason ? h("div", { className: "scc-task-blocker" }, task.blockedReason) : null,
+                  h(
+                    "div",
                     {
-                      type: "button",
-                      className: "scc-btn scc-btn-sm scc-btn-warn",
-                      disabled: props.busyAction !== null,
-                      onClick: () => void props.onPauseOrReclaim(task, "reclaim")
+                      className: "scc-row",
+                      onClick: (e) => e.stopPropagation()
                     },
-                    "Reclaim"
-                  ) : task.status === "ready" ? h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "scc-btn scc-btn-sm",
-                      disabled: props.busyAction !== null,
-                      onClick: () => void props.onPauseOrReclaim(task, "pause")
-                    },
-                    "Pause"
-                  ) : null
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "scc-btn scc-btn-sm",
+                        title: "Increase priority by 10",
+                        disabled: props.busyAction !== null,
+                        onClick: () => void props.onReprioritize(task, task.priority + 10)
+                      },
+                      "+10"
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "scc-btn scc-btn-sm",
+                        title: "Decrease priority by 10",
+                        disabled: props.busyAction !== null,
+                        onClick: () => void props.onReprioritize(task, Math.max(0, task.priority - 10))
+                      },
+                      "-10"
+                    ),
+                    task.status === "blocked" ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "scc-btn scc-btn-sm scc-btn-ok",
+                        disabled: props.busyAction !== null,
+                        onClick: () => void props.onUnblock(task, unblockNote)
+                      },
+                      "Unblock"
+                    ) : null,
+                    task.status === "running" ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "scc-btn scc-btn-sm scc-btn-warn",
+                        disabled: props.busyAction !== null,
+                        onClick: () => void props.onPauseOrReclaim(task, "reclaim")
+                      },
+                      "Reclaim"
+                    ) : task.status === "ready" ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "scc-btn scc-btn-sm",
+                        disabled: props.busyAction !== null,
+                        onClick: () => void props.onPauseOrReclaim(task, "pause")
+                      },
+                      "Pause"
+                    ) : null
+                  )
                 )
               )
-            )
-          );
-        })
+            );
+          })
+        )
       )
     ),
     selectedTask ? h(
@@ -1835,10 +2125,23 @@ function TelemetryView(props) {
   const segPct = (n) => totalTokens > 0 ? `${(n / totalTokens * 100).toFixed(2)}%` : "0%";
   const budgetTone = budget.severity === "hard" ? "danger" : budget.severity === "soft" ? "warn" : "ok";
   const budgetRatio = budget.hardLimitUsd > 0 ? budget.currentPeriodUsd / budget.hardLimitUsd : 0;
+  const unfilteredRows = useMemo(
+    () => props.telemetry.attribution[dimension] ?? [],
+    [props.telemetry.attribution, dimension]
+  );
   const rows = useMemo(() => {
-    const list = props.telemetry.attribution[dimension] ?? [];
-    return sortAndFilterAttribution(list, search, sortKey, sortDir);
-  }, [props.telemetry.attribution, dimension, search, sortKey, sortDir]);
+    return sortAndFilterAttribution(unfilteredRows, search, sortKey, sortDir);
+  }, [unfilteredRows, search, sortKey, sortDir]);
+  const quickFilterChips = useMemo(() => {
+    const seen = /* @__PURE__ */ new Set();
+    for (const p of props.telemetry.attribution.provider ?? []) {
+      if (p.label) seen.add(p.label);
+    }
+    for (const m of props.telemetry.attribution.model ?? []) {
+      if (m.secondaryLabel) seen.add(m.secondaryLabel);
+    }
+    return [...seen].slice(0, 8);
+  }, [props.telemetry.attribution]);
   const toggleSort = (key) => {
     if (sortKey === key) {
       setSortDir((prev) => prev === "desc" ? "asc" : "desc");
@@ -2149,11 +2452,25 @@ function TelemetryView(props) {
           h("input", {
             className: "scc-input",
             type: "search",
-            placeholder: `Filter ${dimension}\u2026`,
+            "aria-label": "Filter by provider or model",
+            placeholder: "Filter provider or model\u2026",
             value: search,
             onInput: (e) => setSearch(e.target.value),
             onChange: (e) => setSearch(e.target.value)
           }),
+          search.trim() ? h(
+            "button",
+            {
+              type: "button",
+              className: "scc-btn scc-btn-sm",
+              onClick: () => setSearch("")
+            },
+            "Clear"
+          ) : null,
+          unfilteredRows.length > 0 ? h(StatusPill, {
+            label: search.trim() ? `${rows.length} / ${unfilteredRows.length}` : `${unfilteredRows.length} rows`,
+            tone: search.trim() ? "info" : "neutral"
+          }) : null,
           h(
             "button",
             {
@@ -2167,9 +2484,48 @@ function TelemetryView(props) {
           )
         )
       },
+      quickFilterChips.length > 0 ? h(
+        "div",
+        { className: "scc-chip-bar", role: "group", "aria-label": "Quick provider filters" },
+        h("span", { className: "scc-muted", style: { fontSize: "11px" } }, "Quick filter:"),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "scc-chip",
+            "aria-pressed": search.trim() === "",
+            onClick: () => setSearch("")
+          },
+          "All"
+        ),
+        ...quickFilterChips.map((chip) => {
+          const active = search.trim().toLowerCase() === chip.toLowerCase();
+          return h(
+            "button",
+            {
+              key: chip,
+              type: "button",
+              className: "scc-chip",
+              "data-tone": "info",
+              "aria-pressed": active,
+              onClick: () => setSearch(active ? "" : chip)
+            },
+            chip
+          );
+        })
+      ) : null,
       rows.length === 0 ? h(EmptyState, {
-        title: `No ${dimension} attribution records in ${props.window} window`,
-        description: "Once LLM requests flow through studio-telemetry, per-model, provider, session, role, task, and window rows populate here."
+        title: unfilteredRows.length > 0 && search.trim() ? `No ${dimension} rows matching "${search.trim()}"` : `No ${dimension} attribution records in ${props.window} window`,
+        description: unfilteredRows.length > 0 && search.trim() ? "Try a broader provider/model substring or clear the text filter." : "Once LLM requests flow through studio-telemetry, per-model, provider, session, role, task, and window rows populate here.",
+        action: unfilteredRows.length > 0 && search.trim() ? h(
+          "button",
+          {
+            type: "button",
+            className: "scc-btn scc-btn-sm",
+            onClick: () => setSearch("")
+          },
+          "Clear filter"
+        ) : void 0
       }) : h(
         "div",
         { className: "scc-table-wrap" },
@@ -2226,21 +2582,63 @@ function TelemetryView(props) {
 }
 
 // src/components/OperatorView.ts
+function approvalKindTone(kind) {
+  if (kind === "blocked") return "danger";
+  if (kind === "review") return "purple";
+  return "info";
+}
+function blockKindTone(blockKind) {
+  const lower = blockKind.toLowerCase();
+  if (lower === "capability") return "danger";
+  if (lower === "needs_input") return "warn";
+  return "info";
+}
 function OperatorView(props) {
   const [levelFilter, setLevelFilter] = useState("ALL");
   const [logQuery, setLogQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [approvalNote, setApprovalNote] = useState("");
+  const [approvalKindFilter, setApprovalKindFilter] = useState("all");
+  const [copiedKey, setCopiedKey] = useState(null);
   const [pendingConfirm, setPendingConfirm] = useState(null);
   const logViewportRef = useRef(null);
   const pendingApprovals = useMemo(
     () => props.approvals.filter((a) => a.status === "pending"),
     [props.approvals]
   );
+  const reviewCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "review").length,
+    [pendingApprovals]
+  );
+  const blockedCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "blocked").length,
+    [pendingApprovals]
+  );
+  const gateCount = useMemo(
+    () => pendingApprovals.filter((a) => a.kind === "gate").length,
+    [pendingApprovals]
+  );
+  const filteredApprovals = useMemo(() => {
+    if (approvalKindFilter === "all") return props.approvals;
+    return props.approvals.filter((a) => a.kind === approvalKindFilter);
+  }, [props.approvals, approvalKindFilter]);
   const runningTasks = useMemo(
     () => props.tasks.filter((t) => t.status === "running" && t.currentRunId != null),
     [props.tasks]
   );
+  const copyCliCommand = (key, command, label) => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(command);
+      }
+    } catch {
+    }
+    setCopiedKey(key);
+    props.onCopyCommand?.(command, label);
+    setTimeout(() => {
+      setCopiedKey((prev) => prev === key ? null : prev);
+    }, 1800);
+  };
   const filteredLogs = useMemo(() => {
     const q = logQuery.trim().toLowerCase();
     return props.logs.filter((line) => {
@@ -2284,10 +2682,22 @@ function OperatorView(props) {
           )
         )
       ),
-      h(StatusPill, {
-        label: pendingApprovals.length > 0 ? `${pendingApprovals.length} PENDING` : "CLEAR",
-        tone: pendingApprovals.length > 0 ? "warn" : "ok"
-      })
+      h(
+        "div",
+        { className: "scc-row" },
+        h(StatusPill, {
+          label: `Review: ${reviewCount}`,
+          tone: reviewCount > 0 ? "purple" : "neutral"
+        }),
+        h(StatusPill, {
+          label: `Blocked: ${blockedCount}`,
+          tone: blockedCount > 0 ? "danger" : "neutral"
+        }),
+        h(StatusPill, {
+          label: pendingApprovals.length > 0 ? `${pendingApprovals.length} PENDING` : "CLEAR",
+          tone: pendingApprovals.length > 0 ? "warn" : "ok"
+        })
+      )
     ),
     /* Confirmation bar for gated operator actions */
     pendingConfirm ? h(
@@ -2333,18 +2743,43 @@ function OperatorView(props) {
       {
         title: "Pending Model & Provider Approval Gate",
         icon: h(Icon, { name: "shield" }),
-        right: h("input", {
-          className: "scc-input",
-          style: { minWidth: "220px" },
-          placeholder: "Optional operator audit note\u2026",
-          value: approvalNote,
-          onInput: (e) => setApprovalNote(e.target.value),
-          onChange: (e) => setApprovalNote(e.target.value)
-        })
+        right: h(
+          "div",
+          { className: "scc-row" },
+          props.approvals.length > 0 ? h(
+            "div",
+            { className: "scc-segmented", role: "group", "aria-label": "Filter approvals by kind" },
+            ...[
+              { id: "all", label: `All (${props.approvals.length})` },
+              { id: "review", label: `Review (${reviewCount})` },
+              { id: "blocked", label: `Blocked (${blockedCount})` },
+              ...gateCount > 0 ? [{ id: "gate", label: `Gate (${gateCount})` }] : []
+            ].map(
+              (opt) => h(
+                "button",
+                {
+                  key: opt.id,
+                  type: "button",
+                  "aria-pressed": approvalKindFilter === opt.id,
+                  onClick: () => setApprovalKindFilter(opt.id)
+                },
+                opt.label
+              )
+            )
+          ) : null,
+          h("input", {
+            className: "scc-input",
+            style: { minWidth: "220px" },
+            placeholder: "Optional operator audit note\u2026",
+            value: approvalNote,
+            onInput: (e) => setApprovalNote(e.target.value),
+            onChange: (e) => setApprovalNote(e.target.value)
+          })
+        )
       },
-      props.approvals.length === 0 ? h(EmptyState, {
-        title: "Approval queue is empty",
-        description: "When an agent or specialist requests a new provider origin, model promotion, or budget exception, it will pause here for operator approval."
+      filteredApprovals.length === 0 ? h(EmptyState, {
+        title: props.approvals.length === 0 ? "Approval queue is empty" : `No ${approvalKindFilter} approval items`,
+        description: props.approvals.length === 0 ? "When a Kanban task awaits review/unblock or a specialist requests a provider origin, model promotion, or budget exception, it will appear here." : "Switch the kind filter above to inspect other pending items."
       }) : h(
         "div",
         { className: "scc-table-wrap" },
@@ -2357,10 +2792,10 @@ function OperatorView(props) {
             h(
               "tr",
               null,
-              h("th", null, "Scope"),
+              h("th", null, "Kind / Scope"),
               h("th", null, "Target"),
               h("th", null, "Requested By"),
-              h("th", null, "Reason & Impact"),
+              h("th", null, "Reason & CLI Commands"),
               h("th", null, "Risk"),
               h("th", null, "Status"),
               h("th", null, "Age"),
@@ -2370,23 +2805,83 @@ function OperatorView(props) {
           h(
             "tbody",
             null,
-            ...props.approvals.map(
-              (item) => h(
+            ...filteredApprovals.map((item) => {
+              const cli = buildApprovalCliCommands(item, props.boardSlug);
+              const inspectKey = `${item.id}:inspect`;
+              const unblockKey = `${item.id}:unblock`;
+              return h(
                 "tr",
-                { key: item.id },
-                h("td", null, h(StatusPill, { label: item.scope.toUpperCase(), tone: "purple" })),
+                { key: item.id, "data-approval-kind": item.kind },
+                h(
+                  "td",
+                  null,
+                  h(
+                    "div",
+                    { className: "scc-row", style: { gap: "4px" } },
+                    h(StatusPill, {
+                      label: item.kind.toUpperCase(),
+                      tone: approvalKindTone(item.kind)
+                    }),
+                    h(StatusPill, { label: item.scope.toUpperCase(), tone: "neutral" }),
+                    item.blockKind ? h(StatusPill, {
+                      label: item.blockKind.replace(/_/g, " ").toUpperCase(),
+                      tone: blockKindTone(item.blockKind)
+                    }) : null
+                  )
+                ),
                 h(
                   "td",
                   null,
                   h("div", { className: "scc-mono", style: { fontWeight: 600 } }, item.target),
-                  item.taskId ? h("div", { className: "scc-muted scc-mono", style: { fontSize: "11px" } }, item.taskId) : null
+                  item.taskId ? h("div", { className: "scc-muted scc-mono", style: { fontSize: "11px" } }, item.taskId) : null,
+                  item.provider || item.model ? h(
+                    "div",
+                    { className: "scc-faint scc-mono", style: { fontSize: "10.5px" } },
+                    [item.provider, item.model].filter(Boolean).join("/")
+                  ) : null
                 ),
                 h("td", { className: "scc-mono" }, item.requestedBy),
                 h(
                   "td",
                   null,
                   h("div", null, item.reason),
-                  item.estimatedImpact ? h("div", { className: "scc-muted", style: { fontSize: "11px" } }, `Impact: ${item.estimatedImpact}`) : null
+                  item.estimatedImpact ? h("div", { className: "scc-muted", style: { fontSize: "11px" } }, `Impact: ${item.estimatedImpact}`) : null,
+                  h(
+                    "div",
+                    { className: "scc-cli-stack" },
+                    h(
+                      "div",
+                      { className: "scc-cli-row" },
+                      h("code", { className: "scc-cli-cmd", title: cli.inspect }, cli.inspect),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "scc-btn scc-btn-sm",
+                          "aria-label": `Copy inspect command for ${item.taskId ?? item.id}`,
+                          onClick: () => copyCliCommand(inspectKey, cli.inspect, "Inspect CLI command")
+                        },
+                        h(Icon, { name: copiedKey === inspectKey ? "check" : "copy", size: 12 }),
+                        copiedKey === inspectKey ? "Copied" : "Copy Inspect"
+                      )
+                    ),
+                    cli.unblock ? h(
+                      "div",
+                      { className: "scc-cli-row" },
+                      h("code", { className: "scc-cli-cmd", title: cli.unblock }, cli.unblock),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "scc-btn scc-btn-sm scc-btn-ok",
+                          "aria-label": `Copy unblock command for ${item.taskId ?? item.id}`,
+                          onClick: () => copyCliCommand(unblockKey, cli.unblock, "Unblock CLI command")
+                        },
+                        h(Icon, { name: copiedKey === unblockKey ? "check" : "copy", size: 12 }),
+                        copiedKey === unblockKey ? "Copied" : "Copy Unblock"
+                      )
+                    ) : null
+                  )
                 ),
                 h(
                   "td",
@@ -2443,8 +2938,8 @@ function OperatorView(props) {
                     )
                   ) : h("span", { className: "scc-faint" }, "Decided")
                 )
-              )
-            )
+              );
+            })
           )
         )
       )
@@ -2635,6 +3130,14 @@ function OperatorView(props) {
 var THEME_STORAGE_KEY = "scc:theme-mode:v1";
 var BUDGET_STORAGE_KEY = "scc:budget-limits:v1";
 var POLL_INTERVAL_MS = 1e4;
+var SSE_REFRESH_COOLDOWN_MS = 2500;
+function deriveStreamState(paused, sseStatus, degradedFallback) {
+  if (paused) return "paused";
+  if (sseStatus?.state === "connected") return "sse";
+  if (sseStatus?.state === "connecting") return "connecting";
+  if (sseStatus?.state === "reconnecting") return "reconnecting";
+  return degradedFallback ? "degraded" : "polling";
+}
 function readStoredTheme() {
   try {
     const v = typeof localStorage !== "undefined" ? localStorage.getItem(THEME_STORAGE_KEY) : null;
@@ -2662,6 +3165,13 @@ function createInitialSnapshot(window2) {
     loading: true,
     refreshing: false,
     streamState: "polling",
+    sseStatus: {
+      state: "fallback",
+      attempt: 0,
+      nextRetryAt: null,
+      lastEventAt: null,
+      lastError: null
+    },
     lastUpdatedAt: null,
     boardSlug: "hermes-model-studio",
     availableBoards: ["hermes-model-studio"],
@@ -2718,7 +3228,9 @@ function CommandCenterApp(props) {
   const [telemetryWindow, setTelemetryWindow] = useState("24h");
   const [boardSlug, setBoardSlug] = useState("hermes-model-studio");
   const [budgetLimits, setBudgetLimits] = useState(readStoredBudget);
-  const [paused, setPaused] = useState(Boolean(props?.disablePolling));
+  const [paused, setPaused] = useState(
+    Boolean(props?.disablePolling && (!props?.initialSnapshot || props.initialSnapshot.streamState === "paused"))
+  );
   const [snapshot, setSnapshot] = useState(
     () => props?.initialSnapshot ?? createInitialSnapshot("24h")
   );
@@ -2729,6 +3241,8 @@ function CommandCenterApp(props) {
   const [busyAction, setBusyAction] = useState(null);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
+  const streamRef = useRef(null);
+  const lastSseRefreshRef = useRef(0);
   const client = useMemo(() => {
     const fetcher = props?.fetchJSON ?? getRuntimeBridge().fetchJSON;
     return new CommandCenterClient(fetcher);
@@ -2752,7 +3266,12 @@ function CommandCenterApp(props) {
           ...data,
           loading: false,
           refreshing: false,
-          streamState: paused ? "paused" : prev.streamState === "sse" ? "sse" : data.warnings.length > 0 && data.tasks.length === 0 ? "degraded" : "polling"
+          sseStatus: prev.sseStatus,
+          streamState: deriveStreamState(
+            paused,
+            prev.sseStatus,
+            data.warnings.length > 0 && data.tasks.length === 0
+          )
         }));
         if (isManual) showToast("Studio telemetry and board refreshed", "success");
       } catch (err) {
@@ -2778,28 +3297,53 @@ function CommandCenterApp(props) {
     void refresh(false);
   }, [refresh, props?.initialSnapshot, props?.disablePolling]);
   useEffect(() => {
-    if (paused || props?.disablePolling) return;
-    const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
-    let es = null;
-    if (typeof EventSource !== "undefined") {
-      try {
-        es = new EventSource(`/api/plugins/studio-telemetry/stream?window=${encodeURIComponent(telemetryWindow)}`);
-        es.onopen = () => setSnapshot((prev) => ({ ...prev, streamState: "sse" }));
-        es.onmessage = () => void refresh(false);
-        es.addEventListener("telemetry.snapshot", () => void refresh(false));
-        es.onerror = () => {
-          es?.close();
-          es = null;
-          setSnapshot((prev) => prev.streamState === "sse" ? { ...prev, streamState: "polling" } : prev);
-        };
-      } catch {
+    if (paused || props?.disablePolling) {
+      streamRef.current?.stop();
+      streamRef.current = null;
+      if (paused) {
+        setSnapshot((prev) => ({
+          ...prev,
+          streamState: "paused",
+          sseStatus: {
+            state: "paused",
+            attempt: 0,
+            nextRetryAt: null,
+            lastEventAt: prev.sseStatus?.lastEventAt ?? null,
+            lastError: null
+          }
+        }));
       }
+      return;
     }
+    const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
+    const stream = createTelemetryStream({
+      window: telemetryWindow,
+      onStatus: (nextStatus) => {
+        setSnapshot((prev) => ({
+          ...prev,
+          sseStatus: nextStatus,
+          streamState: deriveStreamState(
+            false,
+            nextStatus,
+            prev.warnings.length > 0 && prev.tasks.length === 0
+          )
+        }));
+      },
+      onEvent: (eventType) => {
+        const now = Date.now();
+        if (eventType !== "telemetry.snapshot" || now - lastSseRefreshRef.current >= SSE_REFRESH_COOLDOWN_MS) {
+          lastSseRefreshRef.current = now;
+          void refresh(false);
+        }
+      }
+    });
+    streamRef.current = stream;
     return () => {
       clearInterval(timer);
-      es?.close();
+      stream.stop();
+      if (streamRef.current === stream) streamRef.current = null;
     };
-  }, [paused, props?.disablePolling, refresh]);
+  }, [paused, props?.disablePolling, telemetryWindow, refresh]);
   useEffect(() => {
     if (activeTab === "operator") {
       void loadLogs();
@@ -2930,7 +3474,28 @@ function CommandCenterApp(props) {
   const pendingApprovalCount = snapshot.approvals.filter((a) => a.status === "pending").length;
   const activeWorkersCount = snapshot.roster.filter((p) => p.status === "active").length;
   const openTasksCount = snapshot.tasks.filter((t) => t.status !== "done").length;
-  const streamLabel = paused ? "Paused" : snapshot.streamState === "sse" ? "SSE Live" : snapshot.streamState === "degraded" ? "Degraded" : "Live 10s";
+  const effectiveStreamState = paused ? "paused" : snapshot.streamState;
+  const sseAttempt = snapshot.sseStatus?.attempt ?? 0;
+  const streamLabel = effectiveStreamState === "paused" ? "Paused" : effectiveStreamState === "sse" ? "SSE Live" : effectiveStreamState === "connecting" ? "SSE Connecting\u2026" : effectiveStreamState === "reconnecting" ? sseAttempt > 0 ? `SSE Reconnecting (#${sseAttempt})` : "SSE Reconnecting\u2026" : effectiveStreamState === "degraded" ? "Degraded" : "Live 10s";
+  const retryEtaSec = effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt ? Math.max(1, Math.ceil((snapshot.sseStatus.nextRetryAt - Date.now()) / 1e3)) : null;
+  const streamTooltipParts = [];
+  if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
+  if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  if (snapshot.lastUpdatedAt) streamTooltipParts.push(`Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}`);
+  streamTooltipParts.push(paused ? "Click to resume live updates" : "Click to reconnect SSE stream now");
+  const streamTooltip = streamTooltipParts.join(" \xB7 ");
+  const handleLiveBadgeClick = () => {
+    if (paused) {
+      setPaused(false);
+      return;
+    }
+    if (streamRef.current) {
+      streamRef.current.reconnectNow();
+      showToast("Reconnecting SSE telemetry stream\u2026", "info");
+    } else {
+      void refresh(true);
+    }
+  };
   return h(
     "div",
     {
@@ -2971,11 +3536,18 @@ function CommandCenterApp(props) {
           `${pendingApprovalCount} Pending Approval${pendingApprovalCount === 1 ? "" : "s"}`
         ) : null,
         h(
-          "span",
-          { className: "scc-live-badge", title: snapshot.lastUpdatedAt ? `Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}` : "Connecting" },
-          h("span", { className: "scc-pulse-dot", "data-state": paused ? "paused" : snapshot.streamState }),
+          "button",
+          {
+            type: "button",
+            className: "scc-live-badge scc-live-badge-btn",
+            "data-sse-state": effectiveStreamState,
+            title: streamTooltip,
+            "aria-label": `${streamLabel} \u2014 ${paused ? "resume updates" : "reconnect SSE"}`,
+            onClick: handleLiveBadgeClick
+          },
+          h("span", { className: "scc-pulse-dot", "data-state": effectiveStreamState }),
           h("span", null, streamLabel),
-          snapshot.lastUpdatedAt ? h("span", { className: "scc-faint" }, `\xB7 ${formatRelativeTime(snapshot.lastUpdatedAt)}`) : null
+          retryEtaSec != null ? h("span", { className: "scc-faint" }, `\xB7 ${retryEtaSec}s`) : snapshot.lastUpdatedAt ? h("span", { className: "scc-faint" }, `\xB7 ${formatRelativeTime(snapshot.lastUpdatedAt)}`) : null
         ),
         h(
           "div",
@@ -3085,6 +3657,7 @@ function CommandCenterApp(props) {
       onWindowChange: (next) => setTelemetryWindow(next),
       onSaveBudget: handleSaveBudget
     }) : h(OperatorView, {
+      boardSlug: snapshot.boardSlug,
       approvals: snapshot.approvals,
       tasks: snapshot.tasks,
       selectedLogTaskId,
@@ -3094,6 +3667,7 @@ function CommandCenterApp(props) {
       onSelectLogTask: (taskId) => setSelectedLogTaskId(taskId),
       onRefreshLogs: loadLogs,
       onDecideApproval: handleDecideApproval,
+      onCopyCommand: (_command, label) => showToast(`Copied ${label}`, "success"),
       onSafeAction: handleSafeAction,
       onTerminateRun: handleTerminateRun
     }),
@@ -3106,7 +3680,7 @@ function CommandCenterApp(props) {
 }
 
 // raw-css:src/styles/command-center.css
-var command_center_default = '/* Studio Command Center \u2014 Dark/Light Theme-Aware Mission Control Stylesheet */\n\n.scc-root {\n  color-scheme: light dark;\n  --scc-bg: var(--background-base, var(--ui-bg-base, light-dark(#f8fafc, #0b1116)));\n  --scc-surface: var(--color-card, var(--ui-bg-elevated, light-dark(#ffffff, #111921)));\n  --scc-surface-2: var(--color-secondary, var(--ui-bg-editor, light-dark(#f1f5f9, #16202a)));\n  --scc-surface-hover: light-dark(rgba(15, 23, 42, 0.05), rgba(255, 255, 255, 0.06));\n  --scc-border: var(--color-border, var(--ui-stroke-tertiary, light-dark(rgba(15, 23, 42, 0.12), rgba(226, 232, 240, 0.12))));\n  --scc-border-strong: var(--ui-stroke-secondary, light-dark(rgba(15, 23, 42, 0.24), rgba(226, 232, 240, 0.22)));\n  --scc-text: var(--color-foreground, var(--ui-text-primary, light-dark(#0f172a, #e2e8f0)));\n  --scc-muted: var(--color-muted-foreground, var(--ui-text-tertiary, light-dark(#475569, #94a3b8)));\n  --scc-faint: var(--ui-text-quaternary, light-dark(#64748b, #64748b));\n  --scc-accent: light-dark(#0f766e, #2dd4bf);\n  --scc-accent-soft: light-dark(rgba(15, 118, 110, 0.12), rgba(45, 212, 191, 0.14));\n  --scc-accent-bd: light-dark(rgba(15, 118, 110, 0.28), rgba(45, 212, 191, 0.34));\n  --scc-ok: light-dark(#15803d, #4ade80);\n  --scc-ok-bg: light-dark(rgba(21, 128, 61, 0.1), rgba(74, 222, 128, 0.14));\n  --scc-ok-bd: light-dark(rgba(21, 128, 61, 0.26), rgba(74, 222, 128, 0.32));\n  --scc-warn: light-dark(#b45309, #fbbf24);\n  --scc-warn-bg: light-dark(rgba(180, 83, 9, 0.12), rgba(251, 191, 36, 0.15));\n  --scc-warn-bd: light-dark(rgba(180, 83, 9, 0.3), rgba(251, 191, 36, 0.35));\n  --scc-danger: light-dark(#b91c1c, #f87171);\n  --scc-danger-bg: light-dark(rgba(185, 28, 28, 0.11), rgba(248, 113, 113, 0.15));\n  --scc-danger-bd: light-dark(rgba(185, 28, 28, 0.28), rgba(248, 113, 113, 0.35));\n  --scc-info: light-dark(#1d4ed8, #60a5fa);\n  --scc-info-bg: light-dark(rgba(29, 78, 216, 0.1), rgba(96, 165, 250, 0.15));\n  --scc-info-bd: light-dark(rgba(29, 78, 216, 0.26), rgba(96, 165, 250, 0.34));\n  --scc-purple: light-dark(#6d28d9, #c084fc);\n  --scc-purple-bg: light-dark(rgba(109, 40, 217, 0.1), rgba(192, 132, 252, 0.14));\n  --scc-font-sans: var(--theme-font-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  --scc-font-mono: var(--theme-font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);\n  --scc-radius: var(--theme-radius, 10px);\n\n  box-sizing: border-box;\n  min-height: 100%;\n  padding: 18px 20px 28px;\n  background: var(--scc-bg);\n  color: var(--scc-text);\n  font-family: var(--scc-font-sans);\n  font-size: 13px;\n  line-height: 1.45;\n  font-variant-numeric: tabular-nums;\n}\n\n.scc-root[data-scc-theme="dark"] {\n  color-scheme: dark;\n  --scc-bg: #0b1116;\n  --scc-surface: #111921;\n  --scc-surface-2: #16202a;\n  --scc-border: rgba(226, 232, 240, 0.12);\n  --scc-border-strong: rgba(226, 232, 240, 0.24);\n  --scc-text: #e2e8f0;\n  --scc-muted: #94a3b8;\n  --scc-faint: #64748b;\n}\n\n.scc-root[data-scc-theme="light"] {\n  color-scheme: light;\n  --scc-bg: #f8fafc;\n  --scc-surface: #ffffff;\n  --scc-surface-2: #f1f5f9;\n  --scc-border: rgba(15, 23, 42, 0.12);\n  --scc-border-strong: rgba(15, 23, 42, 0.24);\n  --scc-text: #0f172a;\n  --scc-muted: #475569;\n  --scc-faint: #64748b;\n}\n\n.scc-root *, .scc-root *::before, .scc-root *::after {\n  box-sizing: border-box;\n}\n\n.scc-mono { font-family: var(--scc-font-mono); }\n.scc-muted { color: var(--scc-muted); }\n.scc-faint { color: var(--scc-faint); }\n.scc-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\n/* Shell header */\n.scc-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  padding: 14px 16px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  margin-bottom: 14px;\n}\n\n.scc-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }\n.scc-brand-mark {\n  width: 34px;\n  height: 34px;\n  border-radius: 9px;\n  display: grid;\n  place-items: center;\n  background: var(--scc-accent-soft);\n  border: 1px solid var(--scc-accent-bd);\n  color: var(--scc-accent);\n  flex-shrink: 0;\n}\n.scc-title { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }\n.scc-subtitle { margin: 2px 0 0; font-size: 12px; color: var(--scc-muted); }\n\n.scc-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n}\n\n.scc-live-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 10px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 500;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n}\n\n.scc-pulse-dot {\n  width: 7px;\n  height: 7px;\n  border-radius: 999px;\n  background: var(--scc-ok);\n  box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.55);\n  animation: scc-pulse 2s infinite;\n}\n.scc-pulse-dot[data-state="degraded"] { background: var(--scc-warn); animation: none; }\n.scc-pulse-dot[data-state="paused"] { background: var(--scc-faint); animation: none; }\n@keyframes scc-pulse {\n  0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.5); }\n  70% { box-shadow: 0 0 0 6px rgba(74, 222, 128, 0); }\n  100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }\n}\n\n/* Navigation Tabs */\n.scc-nav {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 16px;\n}\n.scc-tabs {\n  display: inline-flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  padding: 4px;\n  border-radius: var(--scc-radius);\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface);\n}\n.scc-tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 7px;\n  padding: 7px 12px;\n  border: 1px solid transparent;\n  border-radius: calc(var(--scc-radius) - 3px);\n  background: transparent;\n  color: var(--scc-muted);\n  font-family: inherit;\n  font-size: 12.5px;\n  font-weight: 550;\n  cursor: pointer;\n  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;\n}\n.scc-tab:hover { background: var(--scc-surface-hover); color: var(--scc-text); }\n.scc-tab[aria-selected="true"] {\n  background: var(--scc-accent-soft);\n  border-color: var(--scc-accent-bd);\n  color: var(--scc-accent);\n}\n.scc-tab-count {\n  padding: 1px 6px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 600;\n  background: var(--scc-surface-2);\n  color: var(--scc-text);\n}\n.scc-tab-count[data-alert="true"] {\n  background: var(--scc-danger-bg);\n  color: var(--scc-danger);\n  border: 1px solid var(--scc-danger-bd);\n}\n\n/* Controls */\n.scc-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  min-height: 29px;\n  padding: 0 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  background: var(--scc-surface-2);\n  color: var(--scc-text);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 550;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 110ms ease, border-color 110ms ease, opacity 110ms ease;\n}\n.scc-btn:hover:not(:disabled) { border-color: var(--scc-border-strong); background: var(--scc-surface-hover); }\n.scc-btn:disabled { opacity: 0.48; cursor: not-allowed; }\n.scc-btn-sm { min-height: 24px; padding: 0 8px; font-size: 11.5px; }\n.scc-btn-primary {\n  background: var(--scc-accent);\n  border-color: var(--scc-accent);\n  color: #041c1c;\n}\n.scc-btn-primary:hover:not(:disabled) { opacity: 0.9; background: var(--scc-accent); }\n.scc-btn-ok {\n  background: var(--scc-ok-bg);\n  border-color: var(--scc-ok-bd);\n  color: var(--scc-ok);\n}\n.scc-btn-warn {\n  background: var(--scc-warn-bg);\n  border-color: var(--scc-warn-bd);\n  color: var(--scc-warn);\n}\n.scc-btn-danger {\n  background: var(--scc-danger-bg);\n  border-color: var(--scc-danger-bd);\n  color: var(--scc-danger);\n}\n\n.scc-input, .scc-select {\n  min-height: 29px;\n  padding: 4px 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  background: var(--scc-surface);\n  color: var(--scc-text);\n  font-family: inherit;\n  font-size: 12px;\n  min-width: 0;\n}\n.scc-input:focus, .scc-select:focus {\n  outline: 2px solid var(--scc-accent);\n  outline-offset: 1px;\n}\n\n.scc-segmented {\n  display: inline-flex;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  overflow: hidden;\n  background: var(--scc-surface);\n}\n.scc-segmented button {\n  border: 0;\n  border-right: 1px solid var(--scc-border);\n  background: transparent;\n  color: var(--scc-muted);\n  padding: 4px 9px;\n  font-size: 11.5px;\n  font-weight: 550;\n  font-family: inherit;\n  cursor: pointer;\n}\n.scc-segmented button:last-child { border-right: 0; }\n.scc-segmented button[aria-pressed="true"] {\n  background: var(--scc-accent-soft);\n  color: var(--scc-accent);\n}\n\n/* Pills & Badges */\n.scc-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 600;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  color: var(--scc-muted);\n  white-space: nowrap;\n}\n.scc-pill[data-tone="ok"] { background: var(--scc-ok-bg); border-color: var(--scc-ok-bd); color: var(--scc-ok); }\n.scc-pill[data-tone="warn"] { background: var(--scc-warn-bg); border-color: var(--scc-warn-bd); color: var(--scc-warn); }\n.scc-pill[data-tone="danger"] { background: var(--scc-danger-bg); border-color: var(--scc-danger-bd); color: var(--scc-danger); }\n.scc-pill[data-tone="info"] { background: var(--scc-info-bg); border-color: var(--scc-info-bd); color: var(--scc-info); }\n.scc-pill[data-tone="purple"] { background: var(--scc-purple-bg); border-color: var(--scc-purple); color: var(--scc-purple); }\n\n/* Banners */\n.scc-banner {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 11px 14px;\n  border-radius: var(--scc-radius);\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface);\n  margin-bottom: 14px;\n}\n.scc-banner[data-tone="warn"] { background: var(--scc-warn-bg); border-color: var(--scc-warn-bd); }\n.scc-banner[data-tone="danger"] { background: var(--scc-danger-bg); border-color: var(--scc-danger-bd); }\n.scc-banner[data-tone="ok"] { background: var(--scc-ok-bg); border-color: var(--scc-ok-bd); }\n.scc-banner[data-tone="info"] { background: var(--scc-info-bg); border-color: var(--scc-info-bd); }\n\n/* Cards & Grids */\n.scc-section {\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  overflow: hidden;\n}\n.scc-section-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 12px 14px;\n  border-bottom: 1px solid var(--scc-border);\n}\n.scc-section-title { margin: 0; font-size: 13.5px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; }\n.scc-section-body { padding: 14px; }\n\n.scc-kpi-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));\n  gap: 12px;\n  margin-bottom: 16px;\n}\n.scc-kpi {\n  padding: 13px 14px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n}\n.scc-kpi-label { font-size: 11.5px; color: var(--scc-muted); font-weight: 550; display: flex; justify-content: space-between; gap: 6px; }\n.scc-kpi-value { margin-top: 6px; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }\n.scc-kpi-sub { margin-top: 4px; font-size: 11.5px; color: var(--scc-muted); }\n\n.scc-two-col {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));\n  gap: 14px;\n}\n\n.scc-stack { display: flex; flex-direction: column; gap: 14px; }\n.scc-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.scc-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }\n\n/* Roster grid */\n.scc-roster-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));\n  gap: 12px;\n}\n.scc-profile-card {\n  padding: 14px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  transition: border-color 120ms ease;\n}\n.scc-profile-card:hover { border-color: var(--scc-border-strong); }\n.scc-profile-card[data-status="active"] { border-left: 3px solid var(--scc-ok); }\n.scc-profile-card[data-status="blocked"] { border-left: 3px solid var(--scc-danger); }\n.scc-profile-card[data-status="idle"] { border-left: 3px solid var(--scc-border-strong); }\n.scc-meta-list {\n  display: grid;\n  grid-template-columns: 76px minmax(0, 1fr);\n  gap: 4px 8px;\n  font-size: 12px;\n}\n.scc-meta-key { color: var(--scc-muted); }\n.scc-meta-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\n/* Activity & commits */\n.scc-feed { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow: auto; }\n.scc-feed-item {\n  padding: 9px 11px;\n  border-radius: 8px;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n/* Kanban Board */\n.scc-board-columns {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));\n  gap: 10px;\n  align-items: start;\n}\n.scc-column {\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface-2);\n  padding: 10px;\n  min-height: 150px;\n}\n.scc-column-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-bottom: 8px;\n  padding-bottom: 6px;\n  border-bottom: 1px solid var(--scc-border);\n  font-size: 12px;\n  font-weight: 650;\n  text-transform: uppercase;\n  letter-spacing: 0.04em;\n}\n.scc-task-card {\n  padding: 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 8px;\n  background: var(--scc-surface);\n  margin-bottom: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n  cursor: pointer;\n}\n.scc-task-card:last-child { margin-bottom: 0; }\n.scc-task-card[data-selected="true"] { border-color: var(--scc-accent); box-shadow: 0 0 0 1px var(--scc-accent); }\n.scc-task-title { font-size: 12.5px; font-weight: 600; line-height: 1.35; }\n.scc-task-blocker {\n  padding: 6px 8px;\n  border-radius: 6px;\n  background: var(--scc-danger-bg);\n  border: 1px solid var(--scc-danger-bd);\n  color: var(--scc-danger);\n  font-size: 11.5px;\n}\n\n/* Health Matrix */\n.scc-matrix-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));\n  gap: 10px;\n}\n.scc-health-tile {\n  padding: 11px 12px;\n  border: 1px solid var(--scc-border);\n  border-radius: 8px;\n  background: var(--scc-surface-2);\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n/* Token Bar */\n.scc-stacked-bar {\n  display: flex;\n  width: 100%;\n  height: 12px;\n  border-radius: 999px;\n  overflow: hidden;\n  background: var(--scc-surface-2);\n  border: 1px solid var(--scc-border);\n}\n.scc-bar-seg { height: 100%; transition: width 220ms ease; }\n.scc-bar-input { background: var(--series-input-token, #38bdf8); }\n.scc-bar-output { background: var(--series-output-token, #34d399); }\n.scc-bar-reasoning { background: #a78bfa; }\n.scc-bar-cache-read { background: #fbbf24; }\n.scc-bar-cache-write { background: #fb7185; }\n\n.scc-progress-track {\n  height: 8px;\n  border-radius: 999px;\n  background: var(--scc-surface-2);\n  overflow: hidden;\n  border: 1px solid var(--scc-border);\n}\n.scc-progress-fill { height: 100%; background: var(--scc-ok); transition: width 220ms ease; }\n.scc-progress-fill[data-tone="warn"] { background: var(--scc-warn); }\n.scc-progress-fill[data-tone="danger"] { background: var(--scc-danger); }\n\n/* Tables */\n.scc-table-wrap { overflow-x: auto; }\n.scc-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n}\n.scc-table th, .scc-table td {\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--scc-border);\n  text-align: left;\n  vertical-align: middle;\n}\n.scc-table th {\n  font-size: 11px;\n  text-transform: uppercase;\n  letter-spacing: 0.04em;\n  color: var(--scc-muted);\n  font-weight: 650;\n  background: var(--scc-surface-2);\n  white-space: nowrap;\n}\n.scc-table th button {\n  all: unset;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.scc-table tbody tr:hover { background: var(--scc-surface-hover); }\n.scc-num { text-align: right !important; font-family: var(--scc-font-mono); }\n\n/* Log Viewer */\n.scc-log-viewport {\n  font-family: var(--scc-font-mono);\n  font-size: 11.5px;\n  line-height: 1.5;\n  background: light-dark(#0f172a, #070b0f);\n  color: #e2e8f0;\n  border-radius: 8px;\n  border: 1px solid var(--scc-border);\n  padding: 10px 12px;\n  max-height: 380px;\n  overflow: auto;\n}\n.scc-log-line { display: grid; grid-template-columns: 145px 52px 110px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }\n.scc-log-level-ERROR { color: #f87171; font-weight: 700; }\n.scc-log-level-WARN { color: #fbbf24; font-weight: 600; }\n.scc-log-level-INFO { color: #38bdf8; }\n.scc-log-level-DEBUG { color: #94a3b8; }\n\n/* Empty & Skeleton */\n.scc-empty {\n  padding: 26px 18px;\n  text-align: center;\n  color: var(--scc-muted);\n  border: 1px dashed var(--scc-border-strong);\n  border-radius: 8px;\n}\n.scc-empty-title { font-size: 13px; font-weight: 600; color: var(--scc-text); margin-bottom: 4px; }\n.scc-skeleton {\n  height: 78px;\n  border-radius: var(--scc-radius);\n  background: linear-gradient(90deg, var(--scc-surface) 25%, var(--scc-surface-2) 50%, var(--scc-surface) 75%);\n  background-size: 200% 100%;\n  animation: scc-shimmer 1.4s infinite;\n}\n@keyframes scc-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }\n\n/* Toast */\n.scc-toast {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  z-index: 60;\n  padding: 10px 14px;\n  border-radius: 9px;\n  border: 1px solid var(--scc-border-strong);\n  background: var(--scc-surface);\n  color: var(--scc-text);\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);\n  font-size: 12.5px;\n  font-weight: 550;\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n}\n.scc-toast[data-kind="error"] { border-color: var(--scc-danger-bd); color: var(--scc-danger); }\n.scc-toast[data-kind="success"] { border-color: var(--scc-ok-bd); color: var(--scc-ok); }\n\n/* Slot banner */\n.scc-slot-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 7px 14px;\n  background: var(--scc-warn-bg, rgba(251, 191, 36, 0.14));\n  border-bottom: 1px solid var(--scc-warn-bd, rgba(251, 191, 36, 0.35));\n  color: var(--scc-warn, #fbbf24);\n  font-size: 12px;\n  font-weight: 600;\n}\n';
+var command_center_default = '/* Studio Command Center \u2014 Dark/Light Theme-Aware Mission Control Stylesheet */\n\n.scc-root {\n  color-scheme: light dark;\n  --scc-bg: var(--background-base, var(--ui-bg-base, light-dark(#f8fafc, #0b1116)));\n  --scc-surface: var(--color-card, var(--ui-bg-elevated, light-dark(#ffffff, #111921)));\n  --scc-surface-2: var(--color-secondary, var(--ui-bg-editor, light-dark(#f1f5f9, #16202a)));\n  --scc-surface-hover: light-dark(rgba(15, 23, 42, 0.05), rgba(255, 255, 255, 0.06));\n  --scc-border: var(--color-border, var(--ui-stroke-tertiary, light-dark(rgba(15, 23, 42, 0.12), rgba(226, 232, 240, 0.12))));\n  --scc-border-strong: var(--ui-stroke-secondary, light-dark(rgba(15, 23, 42, 0.24), rgba(226, 232, 240, 0.22)));\n  --scc-text: var(--color-foreground, var(--ui-text-primary, light-dark(#0f172a, #e2e8f0)));\n  --scc-muted: var(--color-muted-foreground, var(--ui-text-tertiary, light-dark(#475569, #94a3b8)));\n  --scc-faint: var(--ui-text-quaternary, light-dark(#64748b, #64748b));\n  --scc-accent: light-dark(#0f766e, #2dd4bf);\n  --scc-accent-soft: light-dark(rgba(15, 118, 110, 0.12), rgba(45, 212, 191, 0.14));\n  --scc-accent-bd: light-dark(rgba(15, 118, 110, 0.28), rgba(45, 212, 191, 0.34));\n  --scc-ok: light-dark(#15803d, #4ade80);\n  --scc-ok-bg: light-dark(rgba(21, 128, 61, 0.1), rgba(74, 222, 128, 0.14));\n  --scc-ok-bd: light-dark(rgba(21, 128, 61, 0.26), rgba(74, 222, 128, 0.32));\n  --scc-warn: light-dark(#b45309, #fbbf24);\n  --scc-warn-bg: light-dark(rgba(180, 83, 9, 0.12), rgba(251, 191, 36, 0.15));\n  --scc-warn-bd: light-dark(rgba(180, 83, 9, 0.3), rgba(251, 191, 36, 0.35));\n  --scc-danger: light-dark(#b91c1c, #f87171);\n  --scc-danger-bg: light-dark(rgba(185, 28, 28, 0.11), rgba(248, 113, 113, 0.15));\n  --scc-danger-bd: light-dark(rgba(185, 28, 28, 0.28), rgba(248, 113, 113, 0.35));\n  --scc-info: light-dark(#1d4ed8, #60a5fa);\n  --scc-info-bg: light-dark(rgba(29, 78, 216, 0.1), rgba(96, 165, 250, 0.15));\n  --scc-info-bd: light-dark(rgba(29, 78, 216, 0.26), rgba(96, 165, 250, 0.34));\n  --scc-purple: light-dark(#6d28d9, #c084fc);\n  --scc-purple-bg: light-dark(rgba(109, 40, 217, 0.1), rgba(192, 132, 252, 0.14));\n  --scc-font-sans: var(--theme-font-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  --scc-font-mono: var(--theme-font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);\n  --scc-radius: var(--theme-radius, 10px);\n\n  box-sizing: border-box;\n  min-height: 100%;\n  padding: 18px 20px 28px;\n  background: var(--scc-bg);\n  color: var(--scc-text);\n  font-family: var(--scc-font-sans);\n  font-size: 13px;\n  line-height: 1.45;\n  font-variant-numeric: tabular-nums;\n}\n\n.scc-root[data-scc-theme="dark"] {\n  color-scheme: dark;\n  --scc-bg: #0b1116;\n  --scc-surface: #111921;\n  --scc-surface-2: #16202a;\n  --scc-border: rgba(226, 232, 240, 0.12);\n  --scc-border-strong: rgba(226, 232, 240, 0.24);\n  --scc-text: #e2e8f0;\n  --scc-muted: #94a3b8;\n  --scc-faint: #64748b;\n}\n\n.scc-root[data-scc-theme="light"] {\n  color-scheme: light;\n  --scc-bg: #f8fafc;\n  --scc-surface: #ffffff;\n  --scc-surface-2: #f1f5f9;\n  --scc-border: rgba(15, 23, 42, 0.12);\n  --scc-border-strong: rgba(15, 23, 42, 0.24);\n  --scc-text: #0f172a;\n  --scc-muted: #475569;\n  --scc-faint: #64748b;\n}\n\n.scc-root *, .scc-root *::before, .scc-root *::after {\n  box-sizing: border-box;\n}\n\n.scc-mono { font-family: var(--scc-font-mono); }\n.scc-muted { color: var(--scc-muted); }\n.scc-faint { color: var(--scc-faint); }\n.scc-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\n/* Shell header */\n.scc-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  padding: 14px 16px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  margin-bottom: 14px;\n}\n\n.scc-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }\n.scc-brand-mark {\n  width: 34px;\n  height: 34px;\n  border-radius: 9px;\n  display: grid;\n  place-items: center;\n  background: var(--scc-accent-soft);\n  border: 1px solid var(--scc-accent-bd);\n  color: var(--scc-accent);\n  flex-shrink: 0;\n}\n.scc-title { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }\n.scc-subtitle { margin: 2px 0 0; font-size: 12px; color: var(--scc-muted); }\n\n.scc-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n}\n\n.scc-live-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 10px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 500;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n}\n\n.scc-pulse-dot {\n  width: 7px;\n  height: 7px;\n  border-radius: 999px;\n  background: var(--scc-ok);\n  box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.55);\n  animation: scc-pulse 2s infinite;\n}\n.scc-pulse-dot[data-state="connecting"] { background: var(--scc-info); }\n.scc-pulse-dot[data-state="reconnecting"] { background: var(--scc-warn); animation: scc-pulse-warn 1.4s infinite; }\n.scc-pulse-dot[data-state="degraded"] { background: var(--scc-danger); animation: none; }\n.scc-pulse-dot[data-state="paused"] { background: var(--scc-faint); animation: none; }\n@keyframes scc-pulse {\n  0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.5); }\n  70% { box-shadow: 0 0 0 6px rgba(74, 222, 128, 0); }\n  100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }\n}\n@keyframes scc-pulse-warn {\n  0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55); }\n  70% { box-shadow: 0 0 0 6px rgba(251, 191, 36, 0); }\n  100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }\n}\n\n/* Navigation Tabs */\n.scc-nav {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 16px;\n}\n.scc-tabs {\n  display: inline-flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  padding: 4px;\n  border-radius: var(--scc-radius);\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface);\n}\n.scc-tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 7px;\n  padding: 7px 12px;\n  border: 1px solid transparent;\n  border-radius: calc(var(--scc-radius) - 3px);\n  background: transparent;\n  color: var(--scc-muted);\n  font-family: inherit;\n  font-size: 12.5px;\n  font-weight: 550;\n  cursor: pointer;\n  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;\n}\n.scc-tab:hover { background: var(--scc-surface-hover); color: var(--scc-text); }\n.scc-tab[aria-selected="true"] {\n  background: var(--scc-accent-soft);\n  border-color: var(--scc-accent-bd);\n  color: var(--scc-accent);\n}\n.scc-tab-count {\n  padding: 1px 6px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 600;\n  background: var(--scc-surface-2);\n  color: var(--scc-text);\n}\n.scc-tab-count[data-alert="true"] {\n  background: var(--scc-danger-bg);\n  color: var(--scc-danger);\n  border: 1px solid var(--scc-danger-bd);\n}\n\n/* Controls */\n.scc-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  min-height: 29px;\n  padding: 0 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  background: var(--scc-surface-2);\n  color: var(--scc-text);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 550;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 110ms ease, border-color 110ms ease, opacity 110ms ease;\n}\n.scc-btn:hover:not(:disabled) { border-color: var(--scc-border-strong); background: var(--scc-surface-hover); }\n.scc-btn:disabled { opacity: 0.48; cursor: not-allowed; }\n.scc-btn-sm { min-height: 24px; padding: 0 8px; font-size: 11.5px; }\n.scc-btn-primary {\n  background: var(--scc-accent);\n  border-color: var(--scc-accent);\n  color: #041c1c;\n}\n.scc-btn-primary:hover:not(:disabled) { opacity: 0.9; background: var(--scc-accent); }\n.scc-btn-ok {\n  background: var(--scc-ok-bg);\n  border-color: var(--scc-ok-bd);\n  color: var(--scc-ok);\n}\n.scc-btn-warn {\n  background: var(--scc-warn-bg);\n  border-color: var(--scc-warn-bd);\n  color: var(--scc-warn);\n}\n.scc-btn-danger {\n  background: var(--scc-danger-bg);\n  border-color: var(--scc-danger-bd);\n  color: var(--scc-danger);\n}\n\n.scc-input, .scc-select {\n  min-height: 29px;\n  padding: 4px 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  background: var(--scc-surface);\n  color: var(--scc-text);\n  font-family: inherit;\n  font-size: 12px;\n  min-width: 0;\n}\n.scc-input:focus, .scc-select:focus {\n  outline: 2px solid var(--scc-accent);\n  outline-offset: 1px;\n}\n\n.scc-segmented {\n  display: inline-flex;\n  border: 1px solid var(--scc-border);\n  border-radius: 7px;\n  overflow: hidden;\n  background: var(--scc-surface);\n}\n.scc-segmented button {\n  border: 0;\n  border-right: 1px solid var(--scc-border);\n  background: transparent;\n  color: var(--scc-muted);\n  padding: 4px 9px;\n  font-size: 11.5px;\n  font-weight: 550;\n  font-family: inherit;\n  cursor: pointer;\n}\n.scc-segmented button:last-child { border-right: 0; }\n.scc-segmented button[aria-pressed="true"] {\n  background: var(--scc-accent-soft);\n  color: var(--scc-accent);\n}\n\n/* Pills & Badges */\n.scc-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 600;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  color: var(--scc-muted);\n  white-space: nowrap;\n}\n.scc-pill[data-tone="ok"] { background: var(--scc-ok-bg); border-color: var(--scc-ok-bd); color: var(--scc-ok); }\n.scc-pill[data-tone="warn"] { background: var(--scc-warn-bg); border-color: var(--scc-warn-bd); color: var(--scc-warn); }\n.scc-pill[data-tone="danger"] { background: var(--scc-danger-bg); border-color: var(--scc-danger-bd); color: var(--scc-danger); }\n.scc-pill[data-tone="info"] { background: var(--scc-info-bg); border-color: var(--scc-info-bd); color: var(--scc-info); }\n.scc-pill[data-tone="purple"] { background: var(--scc-purple-bg); border-color: var(--scc-purple); color: var(--scc-purple); }\n\n/* Banners */\n.scc-banner {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 11px 14px;\n  border-radius: var(--scc-radius);\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface);\n  margin-bottom: 14px;\n}\n.scc-banner[data-tone="warn"] { background: var(--scc-warn-bg); border-color: var(--scc-warn-bd); }\n.scc-banner[data-tone="danger"] { background: var(--scc-danger-bg); border-color: var(--scc-danger-bd); }\n.scc-banner[data-tone="ok"] { background: var(--scc-ok-bg); border-color: var(--scc-ok-bd); }\n.scc-banner[data-tone="info"] { background: var(--scc-info-bg); border-color: var(--scc-info-bd); }\n\n/* Cards & Grids */\n.scc-section {\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  overflow: hidden;\n}\n.scc-section-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 12px 14px;\n  border-bottom: 1px solid var(--scc-border);\n}\n.scc-section-title { margin: 0; font-size: 13.5px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; }\n.scc-section-body { padding: 14px; }\n\n.scc-kpi-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));\n  gap: 12px;\n  margin-bottom: 16px;\n}\n.scc-kpi {\n  padding: 13px 14px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n}\n.scc-kpi-label { font-size: 11.5px; color: var(--scc-muted); font-weight: 550; display: flex; justify-content: space-between; gap: 6px; }\n.scc-kpi-value { margin-top: 6px; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }\n.scc-kpi-sub { margin-top: 4px; font-size: 11.5px; color: var(--scc-muted); }\n\n.scc-two-col {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));\n  gap: 14px;\n}\n\n.scc-stack { display: flex; flex-direction: column; gap: 14px; }\n.scc-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.scc-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }\n\n/* Roster grid */\n.scc-roster-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));\n  gap: 12px;\n}\n.scc-profile-card {\n  padding: 14px;\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface);\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  transition: border-color 120ms ease;\n}\n.scc-profile-card:hover { border-color: var(--scc-border-strong); }\n.scc-profile-card[data-status="active"] { border-left: 3px solid var(--scc-ok); }\n.scc-profile-card[data-status="blocked"] { border-left: 3px solid var(--scc-danger); }\n.scc-profile-card[data-status="idle"] { border-left: 3px solid var(--scc-border-strong); }\n.scc-meta-list {\n  display: grid;\n  grid-template-columns: 76px minmax(0, 1fr);\n  gap: 4px 8px;\n  font-size: 12px;\n}\n.scc-meta-key { color: var(--scc-muted); }\n.scc-meta-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\n/* Activity & commits */\n.scc-feed { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow: auto; }\n.scc-feed-item {\n  padding: 9px 11px;\n  border-radius: 8px;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n/* Kanban Board */\n.scc-board-columns {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));\n  gap: 10px;\n  align-items: start;\n}\n.scc-column {\n  border: 1px solid var(--scc-border);\n  border-radius: var(--scc-radius);\n  background: var(--scc-surface-2);\n  padding: 10px;\n  min-height: 150px;\n}\n.scc-column-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-bottom: 8px;\n  padding-bottom: 6px;\n  border-bottom: 1px solid var(--scc-border);\n  font-size: 12px;\n  font-weight: 650;\n  text-transform: uppercase;\n  letter-spacing: 0.04em;\n}\n.scc-task-card {\n  padding: 10px;\n  border: 1px solid var(--scc-border);\n  border-radius: 8px;\n  background: var(--scc-surface);\n  margin-bottom: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n  cursor: pointer;\n}\n.scc-task-card:last-child { margin-bottom: 0; }\n.scc-task-card[data-selected="true"] { border-color: var(--scc-accent); box-shadow: 0 0 0 1px var(--scc-accent); }\n.scc-task-title { font-size: 12.5px; font-weight: 600; line-height: 1.35; }\n.scc-task-blocker {\n  padding: 6px 8px;\n  border-radius: 6px;\n  background: var(--scc-danger-bg);\n  border: 1px solid var(--scc-danger-bd);\n  color: var(--scc-danger);\n  font-size: 11.5px;\n}\n\n/* Health Matrix */\n.scc-matrix-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));\n  gap: 10px;\n}\n.scc-health-tile {\n  padding: 11px 12px;\n  border: 1px solid var(--scc-border);\n  border-radius: 8px;\n  background: var(--scc-surface-2);\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n/* Token Bar */\n.scc-stacked-bar {\n  display: flex;\n  width: 100%;\n  height: 12px;\n  border-radius: 999px;\n  overflow: hidden;\n  background: var(--scc-surface-2);\n  border: 1px solid var(--scc-border);\n}\n.scc-bar-seg { height: 100%; transition: width 220ms ease; }\n.scc-bar-input { background: var(--series-input-token, #38bdf8); }\n.scc-bar-output { background: var(--series-output-token, #34d399); }\n.scc-bar-reasoning { background: #a78bfa; }\n.scc-bar-cache-read { background: #fbbf24; }\n.scc-bar-cache-write { background: #fb7185; }\n\n.scc-progress-track {\n  height: 8px;\n  border-radius: 999px;\n  background: var(--scc-surface-2);\n  overflow: hidden;\n  border: 1px solid var(--scc-border);\n}\n.scc-progress-fill { height: 100%; background: var(--scc-ok); transition: width 220ms ease; }\n.scc-progress-fill[data-tone="warn"] { background: var(--scc-warn); }\n.scc-progress-fill[data-tone="danger"] { background: var(--scc-danger); }\n\n/* Tables */\n.scc-table-wrap { overflow-x: auto; }\n.scc-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n}\n.scc-table th, .scc-table td {\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--scc-border);\n  text-align: left;\n  vertical-align: middle;\n}\n.scc-table th {\n  font-size: 11px;\n  text-transform: uppercase;\n  letter-spacing: 0.04em;\n  color: var(--scc-muted);\n  font-weight: 650;\n  background: var(--scc-surface-2);\n  white-space: nowrap;\n}\n.scc-table th button {\n  all: unset;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.scc-table tbody tr:hover { background: var(--scc-surface-hover); }\n.scc-num { text-align: right !important; font-family: var(--scc-font-mono); }\n\n/* Log Viewer */\n.scc-log-viewport {\n  font-family: var(--scc-font-mono);\n  font-size: 11.5px;\n  line-height: 1.5;\n  background: light-dark(#0f172a, #070b0f);\n  color: #e2e8f0;\n  border-radius: 8px;\n  border: 1px solid var(--scc-border);\n  padding: 10px 12px;\n  max-height: 380px;\n  overflow: auto;\n}\n.scc-log-line { display: grid; grid-template-columns: 145px 52px 110px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }\n.scc-log-level-ERROR { color: #f87171; font-weight: 700; }\n.scc-log-level-WARN { color: #fbbf24; font-weight: 600; }\n.scc-log-level-INFO { color: #38bdf8; }\n.scc-log-level-DEBUG { color: #94a3b8; }\n\n/* Empty & Skeleton */\n.scc-empty {\n  padding: 26px 18px;\n  text-align: center;\n  color: var(--scc-muted);\n  border: 1px dashed var(--scc-border-strong);\n  border-radius: 8px;\n}\n.scc-empty-title { font-size: 13px; font-weight: 600; color: var(--scc-text); margin-bottom: 4px; }\n.scc-skeleton {\n  height: 78px;\n  border-radius: var(--scc-radius);\n  background: linear-gradient(90deg, var(--scc-surface) 25%, var(--scc-surface-2) 50%, var(--scc-surface) 75%);\n  background-size: 200% 100%;\n  animation: scc-shimmer 1.4s infinite;\n}\n@keyframes scc-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }\n\n/* Toast */\n.scc-toast {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  z-index: 60;\n  padding: 10px 14px;\n  border-radius: 9px;\n  border: 1px solid var(--scc-border-strong);\n  background: var(--scc-surface);\n  color: var(--scc-text);\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);\n  font-size: 12.5px;\n  font-weight: 550;\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n}\n.scc-toast[data-kind="error"] { border-color: var(--scc-danger-bd); color: var(--scc-danger); }\n.scc-toast[data-kind="success"] { border-color: var(--scc-ok-bd); color: var(--scc-ok); }\n\n/* Slot banner */\n.scc-slot-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 7px 14px;\n  background: var(--scc-warn-bg, rgba(251, 191, 36, 0.14));\n  border-bottom: 1px solid var(--scc-warn-bd, rgba(251, 191, 36, 0.35));\n  color: var(--scc-warn, #fbbf24);\n  font-size: 12px;\n  font-weight: 600;\n}\n\n/* Filter chips */\n.scc-chip-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 12px;\n}\n.scc-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  min-height: 25px;\n  padding: 2px 9px;\n  border-radius: 999px;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  color: var(--scc-muted);\n  font-family: inherit;\n  font-size: 11.5px;\n  font-weight: 550;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;\n}\n.scc-chip:hover { border-color: var(--scc-border-strong); color: var(--scc-text); }\n.scc-chip[aria-pressed="true"] {\n  background: var(--scc-accent-soft);\n  border-color: var(--scc-accent-bd);\n  color: var(--scc-accent);\n}\n.scc-chip[data-tone="ok"][aria-pressed="true"] { background: var(--scc-ok-bg); border-color: var(--scc-ok-bd); color: var(--scc-ok); }\n.scc-chip[data-tone="warn"][aria-pressed="true"] { background: var(--scc-warn-bg); border-color: var(--scc-warn-bd); color: var(--scc-warn); }\n.scc-chip[data-tone="danger"][aria-pressed="true"] { background: var(--scc-danger-bg); border-color: var(--scc-danger-bd); color: var(--scc-danger); }\n.scc-chip[data-tone="info"][aria-pressed="true"] { background: var(--scc-info-bg); border-color: var(--scc-info-bd); color: var(--scc-info); }\n.scc-chip[data-tone="purple"][aria-pressed="true"] { background: var(--scc-purple-bg); border-color: var(--scc-purple); color: var(--scc-purple); }\n.scc-chip-count {\n  font-family: var(--scc-font-mono);\n  font-size: 10.5px;\n  opacity: 0.85;\n}\n\n/* Copyable CLI command snippets */\n.scc-cli-stack {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  margin-top: 6px;\n}\n.scc-cli-row {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.scc-cli-cmd {\n  font-family: var(--scc-font-mono);\n  font-size: 11px;\n  padding: 2px 7px;\n  border-radius: 5px;\n  border: 1px solid var(--scc-border);\n  background: var(--scc-surface-2);\n  color: var(--scc-text);\n  max-width: 360px;\n  overflow-x: auto;\n  white-space: nowrap;\n}\n.scc-live-badge-btn {\n  cursor: pointer;\n  font-family: inherit;\n  color: inherit;\n}\n.scc-live-badge-btn:hover { border-color: var(--scc-border-strong); }\n';
 
 // src/desktop-entry.ts
 var ROUTE_PATH = "/studio-command-center";

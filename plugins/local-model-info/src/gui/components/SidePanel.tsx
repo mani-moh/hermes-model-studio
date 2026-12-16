@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { metrics, modelRef } from "../../shared/explorer.js";
+import { classifyProviderHealth } from "../../shared/provider-status.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, getStudioStore } from "../services/studioStore.js";
 import { VerificationBadge } from "./VerificationBadge.js";
@@ -24,6 +25,7 @@ export function SidePanel(props: {
       void store.loadVerifications();
     } else if (tab === "providers") {
       void store.loadProviders();
+      void store.loadBridgeHealth();
     } else {
       void store.loadVerifications();
     }
@@ -134,17 +136,44 @@ export function SidePanel(props: {
       <Show when={subTab() === "providers"}>
         <div class="ms-side-list">
           <For each={store.providersData()?.providers ?? []}>
-            {(p) => (
-              <div class="ms-side-card">
-                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
-                  <strong>{p.name}</strong>
-                  <span class="ms-badge">{p.modelCount} models</span>
+            {(p) => {
+              const health = () =>
+                classifyProviderHealth(
+                  p,
+                  store.bridgeHealth()?.bridges.find((b) => b.providerID === p.id) ?? null,
+                );
+              return (
+                <div class="ms-side-card">
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                    <strong>{p.name}</strong>
+                    <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
+                      <Show when={health().badgeLabel}>
+                        <span class={`ms-badge ${health().badgeClass}`} data-provider-health={health().kind}>
+                          {health().badgeLabel}
+                        </span>
+                      </Show>
+                      <span class="ms-badge">{p.modelCount} models</span>
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      "font-size": "11px",
+                      color:
+                        health().kind === "offline_unreachable" || p.lastError
+                          ? "var(--ms-danger-fg)"
+                          : health().kind === "auth_required" || health().kind === "quota_exhausted"
+                            ? "var(--ms-warn-fg)"
+                            : "var(--ms-muted)",
+                    }}
+                  >
+                    {health().detail}
+                  </div>
+                  <Show when={health().guidance}>
+                    <div style={{ "font-size": "10.5px", color: "var(--ms-muted)" }}>{health().guidance}</div>
+                  </Show>
                 </div>
-                <div style={{ "font-size": "11px", color: p.lastError ? "var(--ms-danger-fg)" : "var(--ms-muted)" }}>
-                  {p.lastError ?? p.status}
-                </div>
-              </div>
-            )}
+              );
+            }}
           </For>
         </div>
       </Show>

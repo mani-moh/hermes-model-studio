@@ -238,7 +238,7 @@ export interface LoopbackBridgeStatus {
   readonly name: string;
   readonly baseURL: string;
   readonly ok: boolean;
-  readonly status: "online" | "auth_required" | "quota_exhausted" | "offline";
+  readonly status: "online" | "auth_required" | "quota_exhausted" | "offline" | "unreachable";
   readonly httpStatus?: number | null;
   readonly latencyMs?: number | null;
   readonly modelCount?: number | null;

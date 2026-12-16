@@ -62,10 +62,23 @@ export function TelemetryView(props: {
     budget.severity === "hard" ? "danger" : budget.severity === "soft" ? "warn" : "ok";
   const budgetRatio = budget.hardLimitUsd > 0 ? budget.currentPeriodUsd / budget.hardLimitUsd : 0;
 
+  const unfilteredRows = useMemo(
+    () => props.telemetry.attribution[dimension] ?? [],
+    [props.telemetry.attribution, dimension],
+  );
   const rows = useMemo(() => {
-    const list = props.telemetry.attribution[dimension] ?? [];
-    return sortAndFilterAttribution(list, search, sortKey, sortDir);
-  }, [props.telemetry.attribution, dimension, search, sortKey, sortDir]);
+    return sortAndFilterAttribution(unfilteredRows, search, sortKey, sortDir);
+  }, [unfilteredRows, search, sortKey, sortDir]);
+  const quickFilterChips = useMemo(() => {
+    const seen = new Set<string>();
+    for (const p of props.telemetry.attribution.provider ?? []) {
+      if (p.label) seen.add(p.label);
+    }
+    for (const m of props.telemetry.attribution.model ?? []) {
+      if (m.secondaryLabel) seen.add(m.secondaryLabel);
+    }
+    return [...seen].slice(0, 8);
+  }, [props.telemetry.attribution]);
 
   const toggleSort = (key: AttributionSortKey) => {
     if (sortKey === key) {
@@ -401,11 +414,29 @@ export function TelemetryView(props: {
           h("input", {
             className: "scc-input",
             type: "search",
-            placeholder: `Filter ${dimension}…`,
+            "aria-label": "Filter by provider or model",
+            placeholder: "Filter provider or model…",
             value: search,
             onInput: (e: any) => setSearch(e.target.value),
             onChange: (e: any) => setSearch(e.target.value),
           }),
+          search.trim()
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "scc-btn scc-btn-sm",
+                  onClick: () => setSearch(""),
+                },
+                "Clear",
+              )
+            : null,
+          unfilteredRows.length > 0
+            ? h(StatusPill, {
+                label: search.trim() ? `${rows.length} / ${unfilteredRows.length}` : `${unfilteredRows.length} rows`,
+                tone: search.trim() ? "info" : "neutral",
+              })
+            : null,
           h(
             "button",
             {
@@ -419,10 +450,60 @@ export function TelemetryView(props: {
           ),
         ),
       },
+      quickFilterChips.length > 0
+        ? h(
+            "div",
+            { className: "scc-chip-bar", role: "group", "aria-label": "Quick provider filters" },
+            h("span", { className: "scc-muted", style: { fontSize: "11px" } }, "Quick filter:"),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "scc-chip",
+                "aria-pressed": search.trim() === "",
+                onClick: () => setSearch(""),
+              },
+              "All",
+            ),
+            ...quickFilterChips.map((chip) => {
+              const active = search.trim().toLowerCase() === chip.toLowerCase();
+              return h(
+                "button",
+                {
+                  key: chip,
+                  type: "button",
+                  className: "scc-chip",
+                  "data-tone": "info",
+                  "aria-pressed": active,
+                  onClick: () => setSearch(active ? "" : chip),
+                },
+                chip,
+              );
+            }),
+          )
+        : null,
       rows.length === 0
         ? h(EmptyState, {
-            title: `No ${dimension} attribution records in ${props.window} window`,
-            description: "Once LLM requests flow through studio-telemetry, per-model, provider, session, role, task, and window rows populate here.",
+            title:
+              unfilteredRows.length > 0 && search.trim()
+                ? `No ${dimension} rows matching "${search.trim()}"`
+                : `No ${dimension} attribution records in ${props.window} window`,
+            description:
+              unfilteredRows.length > 0 && search.trim()
+                ? "Try a broader provider/model substring or clear the text filter."
+                : "Once LLM requests flow through studio-telemetry, per-model, provider, session, role, task, and window rows populate here.",
+            action:
+              unfilteredRows.length > 0 && search.trim()
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "scc-btn scc-btn-sm",
+                      onClick: () => setSearch(""),
+                    },
+                    "Clear filter",
+                  )
+                : undefined,
           })
         : h(
             "div",
