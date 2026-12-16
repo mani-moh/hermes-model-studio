@@ -374,6 +374,63 @@ class HermesHostTests(unittest.TestCase):
         self.assertEqual(classify_discovery_auth_status("auth_error", has_api_key=True), "auth_required")
         self.assertEqual(classify_discovery_auth_status("ok", has_api_key=True), "ok")
 
+    def test_standalone_python_without_hermes_core_expands_env_vars_and_resolves_credentials(self):
+        from studio.host import HermesHost, expand_env_vars
+        (self.home / ".env").write_text(
+            "DOTENV_TOKEN=dotenv-secret-42\nDOTENV_PORT=18080\n",
+            encoding="utf-8",
+        )
+        blocked = {
+            "hermes_cli": None,
+            "hermes_cli.config": None,
+            "hermes_cli.runtime_provider": None,
+            "hermes_cli.runtime_provider_custom": None,
+            "agent": None,
+            "agent.secret_scope": None,
+            "agent.credential_pool": None,
+        }
+        self.backend.doc["providers"]["standalone_braced"] = {
+            "api": "http://127.0.0.1:${DOTENV_PORT}/v1",
+            "api_key": "${DOTENV_TOKEN}",
+        }
+        self.backend.doc["providers"]["standalone_env_prefix"] = {
+            "api": "http://127.0.0.1:${env:DOTENV_PORT}/v1",
+            "api_key": "${env:DOTENV_TOKEN}",
+        }
+        self.backend.doc["providers"]["standalone_fallback"] = {
+            "api": "http://127.0.0.1:18080/v1",
+            "api_key": "${UNSET_STANDALONE_VAR}",
+            "key_env": "DOTENV_TOKEN",
+        }
+        self.backend.doc["providers"]["standalone_missing"] = {
+            "api": "http://127.0.0.1:18080/v1",
+            "api_key": "${UNSET_STANDALONE_VAR}",
+        }
+        host = HermesHost(
+            backend=self.backend,
+            home=lambda: self.home,
+            data_dir=lambda: self.home / "plugin-data" / "model-studio",
+        )
+        with patch.dict(sys.modules, blocked), patch.dict(os.environ, {"ENV_ONLY_KEY": "env-secret-99"}):
+            expanded = expand_env_vars(
+                {
+                    "url": "http://127.0.0.1:${DOTENV_PORT}/v1",
+                    "key": "${env:ENV_ONLY_KEY}",
+                    "vault": "${vault:provider/key}",
+                    "missing": "${UNSET_STANDALONE_VAR}",
+                },
+                home=self.home,
+            )
+            self.assertEqual(expanded["url"], "http://127.0.0.1:18080/v1")
+            self.assertEqual(expanded["key"], "env-secret-99")
+            self.assertEqual(expanded["vault"], "${vault:provider/key}")
+            self.assertEqual(expanded["missing"], "${UNSET_STANDALONE_VAR}")
+            providers = host.providers()
+            self.assertEqual(host.credential("custom:standalone_braced", providers["custom:standalone_braced"]), "dotenv-secret-42")
+            self.assertEqual(host.credential("custom:standalone_env_prefix", providers["custom:standalone_env_prefix"]), "dotenv-secret-42")
+            self.assertEqual(host.credential("custom:standalone_fallback", providers["custom:standalone_fallback"]), "dotenv-secret-42")
+            self.assertEqual(host.credential("custom:standalone_missing", providers["custom:standalone_missing"]), "")
+
 
 if __name__ == "__main__":
     unittest.main()

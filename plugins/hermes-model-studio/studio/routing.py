@@ -78,33 +78,93 @@ def endpoint_info(host, identity, entry, model, *, workspace=None, state=None):
 def _workspace(host):
     if _WORKSPACE.get():
         return _WORKSPACE.get()
+    ctx = getattr(host, "ctx", None)
+    if ctx is not None:
+        session_cwd = getattr(ctx, "session_cwd", None)
+        if callable(session_cwd):
+            try:
+                value = session_cwd()
+                return str(Path(value).resolve()) if value and Path(value).is_absolute() and Path(value).is_dir() else None
+            except Exception:
+                pass
+    return None
+
+
+def _normalize_provider_name(value):
+    return str(value or "").strip().lower().replace(" ", "-")
+
+
+def _custom_provider_aliases(name, key=""):
+    aliases = set()
+    for raw in (name, key):
+        norm = _normalize_provider_name(raw)
+        if not norm:
+            continue
+        bare = norm.removeprefix("custom:")
+        aliases.add(bare)
+        aliases.add("custom:" + bare)
+    return aliases
+
+
+def _shadowed_by_builtin(requested_norm):
+    if requested_norm == "custom" or requested_norm.startswith("custom:"):
+        return False
     try:
-        from hermes_cli.plugin_session import session_cwd
-        from pathlib import Path
-        value = session_cwd()
-        return str(Path(value).resolve()) if value and Path(value).is_absolute() and Path(value).is_dir() else None
+        from providers import get_provider_profile
+        profile = get_provider_profile(requested_norm)
     except ImportError:
+        return False
+    if profile is None:
+        return False
+    canonical = getattr(profile, "name", None) or getattr(profile, "id", None) or ""
+    return str(canonical).strip().lower() == requested_norm
+
+
+def _named_custom_provider_config_path(requested_provider, config):
+    """Pure-Python equivalent of named_custom_provider_config_path using public providers API."""
+    if not isinstance(requested_provider, str) or not isinstance(config, dict):
         return None
+    requested_norm = _normalize_provider_name(requested_provider)
+    if not requested_norm or requested_norm == "auto":
+        return None
+    shadowed = _shadowed_by_builtin(requested_norm)
+    providers_map = config.get("providers")
+    if isinstance(providers_map, dict):
+        scan = (
+            {k: v for k, v in providers_map.items() if isinstance(k, str) and _normalize_provider_name(k) == requested_norm}
+            if shadowed
+            else providers_map
+        )
+        for ep_name, entry in scan.items():
+            if not isinstance(entry, dict) or entry.get("enabled") is False:
+                continue
+            if requested_norm not in _custom_provider_aliases(str(entry.get("name", "") or ep_name), str(ep_name)):
+                continue
+            if not entry_url(entry):
+                continue
+            return ("providers", ep_name)
+    if shadowed:
+        return None
+    custom_list = config.get("custom_providers")
+    if isinstance(custom_list, list):
+        for idx, entry in enumerate(custom_list):
+            if not isinstance(entry, dict) or entry.get("enabled") is False:
+                continue
+            if not entry_url(entry) or not entry.get("name"):
+                continue
+            key = entry.get("provider_key") or entry["name"]
+            if requested_norm in _custom_provider_aliases(str(entry.get("name", "")), str(key)):
+                return ("custom_providers", idx)
+    return None
 
 
 def _exact_source(host, provider, config, workspace):
-    try:
-        from hermes_cli.runtime_provider_custom import named_custom_provider_config_path
-        path = named_custom_provider_config_path(provider, config)
-    except ImportError:
-        path = None
-    else:
-        if path is None:
-            return None
-    if path:
-        entry = config[path[0]][path[1]]
-        key = path[1] if path[0] == "providers" else entry.get("provider_key") or entry.get("name")
-        return canonical_id(key), entry
-    entries = host.providers(config=config)
-    source = entries.get(provider)
-    if source is None and isinstance(provider, str) and not provider.startswith("custom:"):
-        source = next((source for source in entries.values() if str(source["key"]).lower() == provider.lower()), None)
-    return (canonical_id(source["key"]), source["entry"]) if source else None
+    path = _named_custom_provider_config_path(provider, config)
+    if path is None:
+        return None
+    entry = config[path[0]][path[1]]
+    key = path[1] if path[0] == "providers" else entry.get("provider_key") or entry.get("name")
+    return canonical_id(key), entry
 
 
 def _selected(host, provider, model, config, explicit_url, *, workspace=None, actual_url=None):

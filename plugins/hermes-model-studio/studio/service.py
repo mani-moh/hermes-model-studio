@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from .errors import StudioError, generation_failure
-from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, models_dict, provider_key, route_fingerprint
+from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, expand_env_vars, models_dict, provider_key, route_fingerprint
 from .process import NodeCore, process_env, run_json_process
 from .routing import configured_protocol, endpoint_info, protocol
 from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
@@ -55,6 +55,32 @@ _IDENTITY_MAX_LENGTH = 256
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_GOOGLE_HIDDEN_MODELS = frozenset({
+    "gemini-1.5-flash", "gemini-1.5-flash-8b", "gemini-1.5-pro",
+    "gemini-2.0-flash", "gemini-2.0-flash-lite",
+    "gemma-3-1b", "gemma-3-1b-it", "gemma-3-2b", "gemma-3-2b-it",
+    "gemma-3-4b", "gemma-3-4b-it", "gemma-3-12b", "gemma-3-12b-it",
+    "gemma-3-27b", "gemma-3-27b-it", "gemma-4-26b-a4b-it", "gemma-4-26b-it",
+    "gemma-4-31b-it",
+})
+
+
+def _owner_secret_scope(home):
+    """Resolve the owning profile's secret scope using public agent.secret_scope and hermes_constants."""
+    from agent.secret_scope import build_profile_secret_scope, current_secret_scope
+    from hermes_constants import get_hermes_home
+    active = current_secret_scope()
+    if active is not None:
+        return dict(active)
+    profile_scope = dict(build_profile_secret_scope(Path(home)))
+    try:
+        if Path(home).resolve() == Path(get_hermes_home()).resolve():
+            merged = dict(os.environ)
+            merged.update(profile_scope)
+            return merged
+    except OSError:
+        pass
+    return profile_scope
 
 
 def _classify_key_error(message):
@@ -370,7 +396,7 @@ class StudioService:
         builtin_auth = None
         if source is None and self.host._backend is None:
             from providers import get_provider_profile
-            from hermes_cli.auth import read_credential_pool
+            from agent.credential_pool import read_credential_pool
             profile = get_provider_profile(provider)
             if profile is not None:
                 endpoint = protocol(profile.api_mode_for_model(model, api_key=None) or profile.api_mode)
@@ -426,9 +452,8 @@ class StudioService:
     def _discover(self, input, source, *, cancel):
         from .host import base_url, origin, has_request_headers
         original = entry_url(source["entry"]) if source else None
-        if source is not None and self.host._backend is None:
-            from hermes_cli.config import _expand_env_vars
-            original = _expand_env_vars(original)
+        if source is not None and original:
+            original = expand_env_vars(original, home=self.host.home())
         url = base_url(input.get("baseURL") or original)
         key = input.get("apiKey", "")
         key_id = input.get("keyId")
@@ -454,12 +479,7 @@ class StudioService:
             raw_url = entry_url(source["entry"])
             if not raw_url:
                 continue
-            if self.host._backend is None:
-                try:
-                    from hermes_cli.config import _expand_env_vars
-                    raw_url = _expand_env_vars(raw_url)
-                except Exception:
-                    pass
+            raw_url = expand_env_vars(raw_url, home=self.host.home())
             if not _is_loopback_url(raw_url):
                 continue
             targets.append((identity, source, raw_url.rstrip("/")))
@@ -861,6 +881,20 @@ class StudioService:
                 _, (_, evicted_size, _) = self._normalized_catalog_cache.popitem(last=False)
                 self._normalized_catalog_cache_bytes -= evicted_size
 
+    def _load_models_dev_cache(self):
+        """Read Hermes's on-disk models_dev_cache.json without opening sockets or private imports."""
+        cache_path = self.host.home() / "models_dev_cache.json"
+        try:
+            if not cache_path.is_file():
+                return {}
+            data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _should_hide_catalog_model(self, provider, model_id):
+        return (provider or "").strip().lower() in {"gemini", "google"} and (model_id or "").strip().lower() in _GOOGLE_HIDDEN_MODELS
+
     def _catalog(self, *, session_id, workspace):
         cache_key = self._catalog_key(workspace)
         if cache_key is not None:
@@ -873,8 +907,11 @@ class StudioService:
         entries = self.host.providers(session_id=session_id, workspace=workspace, state=state)
         providers, models = {}, {}
         if self.host._backend is None:
-            from hermes_cli.inventory import build_models_payload, load_picker_context
-            payload = build_models_payload(load_picker_context(), probe_custom_providers=False, probe_current_custom_provider=False, non_blocking_catalogs=True, pricing=True, pricing_cache_only=True, capabilities=True)
+            try:
+                from hermes_cli.inventory import build_models_payload, load_picker_context
+                payload = build_models_payload(load_picker_context(), probe_custom_providers=False, probe_current_custom_provider=False, non_blocking_catalogs=True, pricing=True, pricing_cache_only=True, capabilities=True)
+            except ImportError:
+                payload = {}
             for row in payload.get("providers", []):
                 identity = row["slug"]
                 configured = canonical_id(identity.removeprefix("custom:"))
@@ -888,22 +925,17 @@ class StudioService:
             # shortcut: upstream picker rows for these built-ins are curated/overlap-stripped
             # (openrouter 45->1, kilocode 129 cached subset); Studio is a multi-provider
             # tester and must not inherit _strip_aggregator_overlaps. Supplement each built-in
-            # row from the cached models.dev chat catalog (allow_network=False -- zero sockets
-            # on open; Hermes' background refresh heals the cache). Dedupe is per (provider,id)
-            # only: an id also served by a custom:* proxy stays under BOTH providers. A
-            # configured custom:<slug> twin owns its catalog, so the supplement is skipped then.
+            # row from the on-disk models.dev cache JSON (zero sockets on open; Hermes'
+            # background refresh heals the cache). Dedupe is per (provider,id) only: an id
+            # also served by a custom:* proxy stays under BOTH providers. A configured
+            # custom:<slug> twin owns its catalog, so the supplement is skipped then.
             # Filter = OpenCode chat-registry semantics: not deprecated, not image/video type,
             # text output when modalities are known; tool_call is NOT required (OpenCode lists
             # tool-less chat models too, e.g. perplexity/sonar).
             _builtin_sources = (("openrouter", "openrouter"), ("kilocode", "kilo"), ("requesty", "requesty"), ("gemini", "google"), ("nvidia", "nvidia"), ("zai", "zai"))
             _needs_supplement = any(pid in providers and ("custom:" + pid) not in entries for pid, _src in _builtin_sources)
             if _needs_supplement:
-                try:
-                    from agent.models_dev import fetch_models_dev as _fetch_mdev
-                    from agent.models_dev import _should_hide_from_provider_catalog as _hide
-                    _registry = _fetch_mdev(allow_network=False) or {}
-                except Exception:
-                    _registry, _hide = {}, None
+                _registry = self._load_models_dev_cache()
                 for _pid, _src_key in _builtin_sources:
                     if _pid not in providers or ("custom:" + _pid) in entries:
                         continue
@@ -926,12 +958,8 @@ class StudioService:
                         _out = (_raw.get("modalities") or {}).get("output")
                         if isinstance(_out, list) and _out and "text" not in _out:
                             continue
-                        if _hide is not None:
-                            try:
-                                if _hide(_pid, _mid):
-                                    continue
-                            except Exception:
-                                pass
+                        if self._should_hide_catalog_model(_pid, _mid):
+                            continue
                         _lim = _raw.get("limit") or {}
                         _cost = _raw.get("cost") or {}
                         _efforts = []
@@ -984,21 +1012,16 @@ class StudioService:
             catalog, _ = self._catalog(session_id=session_id, workspace=workspace)
             if not any(row["providerID"] == model["providerID"] and row["id"] == model["id"] for row in catalog):
                 raise StudioError("not_found", "Model not found on the selected provider.")
-        import hermes_cli
-        from agent.secret_scope import current_secret_scope
-        from tui_gateway.launch_profile_policy import owner_secret_scope
-        secret_scope = current_secret_scope()
-        secret_scope = dict(owner_secret_scope(self.host.home()) if secret_scope is None else secret_scope)
+        import hermes_cli.config as _hermes_config
+        secret_scope = _owner_secret_scope(self.host.home())
         config = self.host.effective_config(workspace=workspace)
         env = process_env()
         env.update({"HERMES_HOME": str(self.host.home()), "PYTHONDONTWRITEBYTECODE": "1"})
-        from hermes_cli.config_backend import get_config_backend
-        backend = get_config_backend()
+        backend = _hermes_config.get_config_backend()
         for name in backend.deployment_env_names() | backend.protected_env_names():
-            import os
             if name in os.environ:
                 env[name] = os.environ[name]
-        job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(hermes_cli.__file__).resolve().parent.parent), "pythonPath": [p for p in sys.path if isinstance(p, str) and p]}
+        job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(_hermes_config.__file__).resolve().parent.parent), "pythonPath": [p for p in sys.path if isinstance(p, str) and p]}
         result = run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=60, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
         source = entries.get(model["providerID"])
         if source is not None and isinstance(result, dict):
