@@ -56,4 +56,4 @@ Use `npm run build:legacy --prefix plugins/local-model-info` explicitly for lega
 
 Never commit credentials, live configuration, captured conversations or private verification captures. Credentials go only to the configured provider; public research downloads must never receive them. Source-host evidence retains its provenance and cannot certify an untested Hermes route.
 
-Read [security guidance](SECURITY.md), [contributing](CONTRIBUTING.md), [third-party notices](THIRD_PARTY_NOTICES.md), [changelog](CHANGELOG.md), and [fingerprinting research](docs/fingerprinting-research-2026-12-11.md). Historical release reports describe their original target and revision.
+Read [security guidance](SECURITY.md), [contributing](CONTRIBUTING.md), [third-party notices](THIRD_PARTY_NOTICES.md), and [changelog](CHANGELOG.md). Historical release reports describe their original target and revision.
