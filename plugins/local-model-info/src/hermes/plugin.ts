@@ -13,7 +13,12 @@ function SolidSurface(props: { studio: HermesStudio; surface: "shell" | "setting
     return props.surface === "shell" ? mountHermesShell(element.current, props.studio) :
       mountHermesSurface(element.current, props.studio, props.surface, props.sessionID);
   }, [props.studio, props.surface, props.sessionID]);
-  return createElement("div", { ref: element, style: props.surface === "side" || props.surface === "settings" ? { height: "100%", minHeight: 0, overflow: "auto" } : undefined });
+  const style = props.surface === "side" || props.surface === "settings"
+    ? { height: "100%", minHeight: 0, overflow: "auto" }
+    : props.surface === "composer"
+      ? { pointerEvents: "none", position: "relative", zIndex: 0 }
+      : undefined;
+  return createElement("div", { ref: element, style });
 }
 
 function ComposerSurface(props: { studio: HermesStudio }) {
@@ -59,7 +64,11 @@ const plugin: HermesPlugin = {
       },
     } }));
     let disposeRows: (() => void) | undefined;
+    let lastRowSignature: string | null = null;
     const refreshRows = () => {
+      const signature = studio.rowDecorationSignature();
+      if (disposeRows && signature === lastRowSignature) return;
+      lastRowSignature = signature;
       disposeRows?.();
       disposeRows = ctx.register({ id: "verification", area: MODEL_MENU_ROW_AREA, data: {
         decorate: ({ provider, model }: { provider: string; model: string }) => {
