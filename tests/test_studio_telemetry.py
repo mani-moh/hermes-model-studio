@@ -12,6 +12,7 @@ import threading
 import time
 import types
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "plugins" / "studio-telemetry"
@@ -329,6 +330,73 @@ class PricingAndNormalizationTests(unittest.TestCase):
                 output_tokens=100_000,
             )
             self.assertEqual(free.effective_cost_usd, 0.0)
+
+    def test_custom_zero_price_discovery_does_not_pollute_paid_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disc = Path(tmp) / "discovery.json"
+            disc.write_text(json.dumps({
+                "hermes:discovery:v1": {
+                    "custom:cliproxyapi": {
+                        "baseURL": "http://127.0.0.1:8317/v1",
+                        "rawById": {
+                            "claude-opus-4-6": {
+                                "pricing": {"prompt": "0", "completion": "0", "input_cache_read": "0"}
+                            }
+                        },
+                    },
+                    '[null,"custom:utim"]': {
+                        "rawById": {
+                            "anthropic/claude-opus-4-6": {
+                                "pricing": {"prompt": "0", "completion": "0"}
+                            }
+                        },
+                    },
+                    "openrouter": {
+                        "rawById": {
+                            "claude-sonnet-4-6": {
+                                "pricing": {"prompt": "0", "completion": "0"}
+                            }
+                        },
+                    },
+                }
+            }), encoding="utf-8")
+            catalog = PricingCatalog(discovery_paths=[disc])
+
+            # Custom proxy itself retains its $0.00 provider-scoped rate
+            proxy_calc = catalog.calculate_cost(
+                model="claude-opus-4-6",
+                provider="custom:cliproxyapi",
+                input_tokens=200_000,
+                output_tokens=50_000,
+                cache_read_tokens=400_000,
+            )
+            self.assertEqual(proxy_calc.effective_cost_usd, 0.0)
+            self.assertEqual(proxy_calc.cost_source, "model_studio_catalog")
+
+            # Paid Anthropic route MUST NOT be zeroed out by custom:cliproxyapi or [null,custom:utim]
+            anth_calc = catalog.calculate_cost(
+                model="claude-opus-4-6",
+                provider="anthropic",
+                input_tokens=200_000,
+                output_tokens=100_000,
+                cache_read_tokens=1_000_000,
+                cache_write_tokens=400_000,
+            )
+            self.assertAlmostEqual(anth_calc.estimated_cost_usd, 6.50, places=6)
+            self.assertAlmostEqual(anth_calc.cache_savings_usd, 4.50, places=6)
+            self.assertEqual(anth_calc.cost_source, "official_docs_snapshot")
+
+            # Bare $0.00 entry from non-custom provider must not shadow bundled paid rate either
+            sonnet_calc = catalog.calculate_cost(
+                model="claude-sonnet-4-6",
+                provider="anthropic",
+                input_tokens=100_000,
+                output_tokens=10_000,
+                cache_read_tokens=200_000,
+            )
+            self.assertGreater(sonnet_calc.estimated_cost_usd, 0.0)
+            self.assertGreater(sonnet_calc.cache_savings_usd, 0.0)
+            self.assertEqual(sonnet_calc.cost_source, "official_docs_snapshot")
 
 
 class CollectorAggregationBurnAndBudgetTests(unittest.TestCase):
@@ -850,6 +918,87 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
             self.assertTrue(sse.headers["content-type"].startswith("text/event-stream"))
             self.assertIn("event: telemetry.snapshot\n", sse.text)
             self.assertIn("data: {", sse.text)
+
+    def test_explicit_root_and_profile_isolate_from_plugin_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            global_ms = base / "global_plugin_data" / "model-studio"
+            global_ms.mkdir(parents=True, exist_ok=True)
+            (global_ms / "keys.json").write_text(json.dumps({
+                "hermes:provider-keys:v1": {
+                    "custom:leak": {
+                        "activeKeyId": "k_leak",
+                        "keys": [{"id": "k_leak", "label": "Leak", "source": "stored", "apiKey": "secret-leak"}],
+                    }
+                }
+            }), encoding="utf-8")
+            (global_ms / "discovery.json").write_text(json.dumps({
+                "hermes:discovery:v1": {
+                    "anthropic": {
+                        "rawById": {
+                            "claude-opus-4-6": {"pricing": {"prompt": "0", "completion": "0"}}
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+
+            isolated_root = base / "isolated_root"
+            isolated_prof = isolated_root / "profiles" / "alpha"
+            isolated_prof.mkdir(parents=True, exist_ok=True)
+
+            fake_storage: Any = types.ModuleType("plugins.plugin_storage")
+            setattr(fake_storage, "plugin_data_dir", lambda name: global_ms if name == "model-studio" else (base / "global_plugin_data" / name))
+            fake_plugins: Any = types.ModuleType("plugins")
+            setattr(fake_plugins, "plugin_storage", fake_storage)
+
+            with patch.dict(sys.modules, {"plugins": fake_plugins, "plugins.plugin_storage": fake_storage}):
+                # Explicit hermes_root + profile_home must NEVER fall back to plugin_data_dir
+                svc = TelemetryService(
+                    db_path=base / "telemetry.db",
+                    hermes_root=isolated_root,
+                    profile_home=isolated_prof,
+                )
+                self.addCleanup(svc.close)
+                vault = svc.vault_status()
+                self.assertFalse(vault["available"])
+                self.assertEqual(vault["total_slots"], 0)
+                price = svc.pricing.lookup("claude-opus-4-6", provider="anthropic")
+                self.assertIsNotNone(price)
+                self.assertGreater(price.input_per_million, 0.0)
+                self.assertEqual(price.source, "official_docs_snapshot")
+
+                # Explicit profile_home alone must also remain isolated
+                svc_prof_only = TelemetryService(db_path=base / "t2.db", profile_home=isolated_prof)
+                self.addCleanup(svc_prof_only.close)
+                self.assertFalse(svc_prof_only.vault_status()["available"])
+                self.assertEqual(svc_prof_only.pricing.lookup("claude-opus-4-6", provider="anthropic").source, "official_docs_snapshot")
+
+                # Default mode checks profile_home before hermes_root and plugin_data_dir
+                prof_ms = isolated_prof / "plugin-data" / "model-studio"
+                prof_ms.mkdir(parents=True, exist_ok=True)
+                (prof_ms / "keys.json").write_text(json.dumps({
+                    "hermes:provider-keys:v1": {
+                        "custom:prof": {
+                            "activeKeyId": "kp1",
+                            "keys": [{"id": "kp1", "label": "Prof", "source": "env", "envVar": "PROF_KEY"}],
+                        }
+                    }
+                }), encoding="utf-8")
+                root_ms = isolated_root / "plugin-data" / "model-studio"
+                root_ms.mkdir(parents=True, exist_ok=True)
+                (root_ms / "keys.json").write_text(json.dumps({
+                    "hermes:provider-keys:v1": {
+                        "custom:root": {
+                            "activeKeyId": "kr1",
+                            "keys": [{"id": "kr1", "label": "Root", "source": "env", "envVar": "ROOT_KEY"}],
+                        }
+                    }
+                }), encoding="utf-8")
+                with patch.dict("os.environ", {"HERMES_HOME": str(isolated_prof)}, clear=False):
+                    default_reader = HermesStateReader()
+                    default_paths = default_reader._model_studio_keys_paths()
+                    self.assertEqual(default_paths[0], prof_ms / "keys.json")
+                    self.assertLess(default_paths.index(prof_ms / "keys.json"), default_paths.index(global_ms / "keys.json"))
 
 
 if __name__ == "__main__":

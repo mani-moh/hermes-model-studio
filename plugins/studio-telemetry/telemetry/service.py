@@ -9,7 +9,12 @@ from typing import Any, Optional
 
 from .collector import TelemetryCollector
 from .pricing import PricingCatalog
-from .state_reader import HermesStateReader, resolve_hermes_root, resolve_profile_home
+from .state_reader import (
+    HermesStateReader,
+    resolve_hermes_root,
+    resolve_model_studio_data_paths,
+    resolve_profile_home,
+)
 from .store import BudgetThresholds, TelemetryStore
 
 _SERVICE_LOCK = threading.RLock()
@@ -26,22 +31,22 @@ def _default_data_dir(profile_home: Optional[Path] = None) -> Path:
         return resolve_profile_home() / "plugins" / "data" / "studio-telemetry"
 
 
-def _discover_model_studio_catalog_paths(hermes_root: Path, profile_home: Path) -> list[Path]:
-    paths: list[Path] = []
-    try:
-        from plugins.plugin_storage import plugin_data_dir
-        paths.append(Path(plugin_data_dir("model-studio")) / "discovery.json")
-    except Exception:
-        pass
-    for cand in (
-        profile_home / "plugins" / "data" / "model-studio" / "discovery.json",
-        hermes_root / "plugins" / "data" / "model-studio" / "discovery.json",
-        profile_home / "plugin_data" / "model-studio" / "discovery.json",
-        hermes_root / "plugin_data" / "model-studio" / "discovery.json",
-    ):
-        if cand not in paths:
-            paths.append(cand)
-    return paths
+def _discover_model_studio_catalog_paths(
+    hermes_root: Optional[Path] = None,
+    profile_home: Optional[Path] = None,
+    *,
+    explicit_hermes_root: Optional[bool] = None,
+    explicit_profile_home: Optional[bool] = None,
+) -> list[Path]:
+    exp_root = (hermes_root is not None) if explicit_hermes_root is None else explicit_hermes_root
+    exp_prof = (profile_home is not None) if explicit_profile_home is None else explicit_profile_home
+    return resolve_model_studio_data_paths(
+        "discovery.json",
+        explicit_hermes_root=hermes_root if exp_root else None,
+        explicit_profile_home=profile_home if exp_prof else None,
+        hermes_root=hermes_root,
+        profile_home=profile_home,
+    )
 
 
 def _active_profile_name(ctx: Any = None, profile_home: Optional[Path] = None) -> str:
@@ -77,9 +82,11 @@ class TelemetryService:
     ) -> None:
         self.ctx = ctx
         self.started_at = time.time()
-        self._hermes_root = resolve_hermes_root(hermes_root)
-        self._profile_home = resolve_profile_home(profile_home)
-        self.profile_name = _active_profile_name(ctx, self._profile_home if profile_home else None)
+        explicit_root = Path(hermes_root).expanduser().resolve() if hermes_root is not None else None
+        explicit_profile = Path(profile_home).expanduser().resolve() if profile_home is not None else None
+        self._hermes_root = explicit_root if explicit_root is not None else resolve_hermes_root(None)
+        self._profile_home = explicit_profile if explicit_profile is not None else resolve_profile_home(None)
+        self.profile_name = _active_profile_name(ctx, explicit_profile)
 
         if default_budgets is None and ctx is not None and callable(getattr(ctx, "get_config", None)):
             default_budgets = BudgetThresholds(
@@ -90,9 +97,14 @@ class TelemetryService:
             )
             retention_days = int(ctx.get_config("retention_days", retention_days) or retention_days)
 
-        resolved_db = Path(db_path) if db_path is not None else (_default_data_dir(self._profile_home if profile_home else None) / "telemetry.db")
+        resolved_db = Path(db_path) if db_path is not None else (_default_data_dir(explicit_profile or explicit_root) / "telemetry.db")
         self.pricing = pricing or PricingCatalog(
-            discovery_paths=_discover_model_studio_catalog_paths(self._hermes_root, self._profile_home)
+            discovery_paths=_discover_model_studio_catalog_paths(
+                self._hermes_root,
+                self._profile_home,
+                explicit_hermes_root=explicit_root is not None,
+                explicit_profile_home=explicit_profile is not None,
+            )
         )
         self.store = TelemetryStore(
             resolved_db,
@@ -100,8 +112,8 @@ class TelemetryService:
             retention_days=retention_days,
         )
         self.reader = HermesStateReader(
-            hermes_root=self._hermes_root,
-            profile_home=self._profile_home,
+            hermes_root=explicit_root,
+            profile_home=explicit_profile,
             pricing=self.pricing,
         )
         self.collector = TelemetryCollector(

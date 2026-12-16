@@ -310,6 +310,71 @@ def _parse_catalog_rate_per_million(raw: Any) -> Optional[float]:
     return round(val, 8)
 
 
+def _is_loopback_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+    import ipaddress
+
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_discovery_provider_key(prov_key: Any) -> str:
+    raw = str(prov_key or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                for item in reversed(parsed):
+                    if isinstance(item, str) and item.strip():
+                        raw = item.strip()
+                        break
+        except ValueError:
+            pass
+    return raw.lower()
+
+
+_LOCAL_OR_PROXY_PROVIDERS = frozenset({
+    "custom",
+    "ollama",
+    "lmstudio",
+    "lm-studio",
+    "vllm",
+    "llamacpp",
+    "llama.cpp",
+    "local",
+    "localhost",
+    "cliproxyapi",
+})
+
+
+def _is_non_canonical_bare_provider(prov_norm: str, entry: Mapping[str, Any]) -> bool:
+    if not prov_norm:
+        return True
+    if (
+        prov_norm.startswith("custom:")
+        or prov_norm.startswith("local:")
+        or prov_norm in _LOCAL_OR_PROXY_PROVIDERS
+        or prov_norm in SUBSCRIPTION_PROVIDERS
+    ):
+        return True
+    for url_key in ("baseURL", "baseUrl", "base_url", "url", "endpoint"):
+        url_val = entry.get(url_key)
+        if isinstance(url_val, str) and url_val and _is_loopback_url(url_val):
+            return True
+    return False
+
+
 class PricingCatalog:
     """Resolves model pricing from overrides, Model Studio discovery cache, and official rates."""
 
@@ -325,6 +390,7 @@ class PricingCatalog:
             for k, v in overrides.items():
                 self._overrides[k.strip().lower()] = v
         self._catalog_cache: dict[str, ModelPrice] = {}
+        self._catalog_bare: dict[str, ModelPrice] = {}
         self._catalog_mtimes: dict[str, float] = {}
 
     def set_override(self, model: str, price: ModelPrice, *, provider: str = "") -> None:
@@ -362,12 +428,15 @@ class PricingCatalog:
             raw_by_id = entry.get("rawById")
             if not isinstance(raw_by_id, dict):
                 continue
-            prov_norm = str(prov_key).strip().lower()
+            prov_norm = _normalize_discovery_provider_key(prov_key)
             for model_id, rec in raw_by_id.items():
                 if not isinstance(rec, dict):
                     continue
                 pricing = rec.get("pricing")
                 if not isinstance(pricing, dict):
+                    continue
+                currency = str(pricing.get("currency") or "USD").strip().upper()
+                if currency and currency != "USD":
                     continue
                 inp = _parse_catalog_rate_per_million(pricing.get("prompt") if "prompt" in pricing else pricing.get("input"))
                 out = _parse_catalog_rate_per_million(pricing.get("completion") if "completion" in pricing else pricing.get("output"))
@@ -398,8 +467,34 @@ class PricingCatalog:
                     pricing_version="discovery-cache",
                 )
                 mid_norm = str(model_id).strip().lower()
-                self._catalog_cache[f"{prov_norm}/{mid_norm}"] = mp
-                self._catalog_cache.setdefault(mid_norm, mp)
+                if not mid_norm:
+                    continue
+                if prov_norm:
+                    self._catalog_cache[f"{prov_norm}/{mid_norm}"] = mp
+                if (
+                    not _is_non_canonical_bare_provider(prov_norm, entry)
+                    and (mp.input_per_million > 0.0 or mp.output_per_million > 0.0)
+                ):
+                    self._catalog_bare.setdefault(mid_norm, mp)
+
+    def _lookup_bundled(self, mod: str) -> Optional[ModelPrice]:
+        canon = _canonical_model_key(mod)
+        candidates = [mod, canon, canon.replace(".", "-")]
+        for suffix in ("-high", "-medium", "-low", "-max", "-xhigh", "-minimal", "-thinking"):
+            if canon.endswith(suffix):
+                stem = canon[: -len(suffix)]
+                candidates.extend([stem, stem.replace(".", "-")])
+        for cand in candidates:
+            row = _BUNDLED_RATES.get(cand)
+            if row is not None:
+                return ModelPrice(
+                    input_per_million=row[0],
+                    output_per_million=row[1],
+                    cache_read_per_million=row[2],
+                    cache_write_per_million=row[3],
+                    source="official_docs_snapshot",
+                )
+        return None
 
     def lookup(self, model: str, *, provider: str = "", billing_mode: str = "") -> Optional[ModelPrice]:
         prov = (provider or "").strip().lower()
@@ -439,27 +534,14 @@ class PricingCatalog:
         self._load_discovery_caches()
         if prov and f"{prov}/{mod}" in self._catalog_cache:
             return self._catalog_cache[f"{prov}/{mod}"]
-        if mod in self._catalog_cache:
-            return self._catalog_cache[mod]
+        bundled = self._lookup_bundled(mod)
+        if mod in self._catalog_bare:
+            bare_mp = self._catalog_bare[mod]
+            if bare_mp.input_per_million > 0.0 or bare_mp.output_per_million > 0.0 or bundled is None:
+                return bare_mp
 
         # 5. Official docs snapshot (exact, stripped provider prefix, dot->hyphen alias, effort suffix strip)
-        canon = _canonical_model_key(mod)
-        candidates = [mod, canon, canon.replace(".", "-")]
-        for suffix in ("-high", "-medium", "-low", "-max", "-xhigh", "-minimal", "-thinking"):
-            if canon.endswith(suffix):
-                stem = canon[: -len(suffix)]
-                candidates.extend([stem, stem.replace(".", "-")])
-        for cand in candidates:
-            row = _BUNDLED_RATES.get(cand)
-            if row is not None:
-                return ModelPrice(
-                    input_per_million=row[0],
-                    output_per_million=row[1],
-                    cache_read_per_million=row[2],
-                    cache_write_per_million=row[3],
-                    source="official_docs_snapshot",
-                )
-        return None
+        return bundled
 
     def calculate_cost(
         self,

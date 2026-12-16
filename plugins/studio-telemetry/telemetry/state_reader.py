@@ -5,7 +5,6 @@ Uses strictly stdlib + public Hermes APIs (zero private core imports, zero secre
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from .pricing import PricingCatalog
+from .pricing import PricingCatalog, _is_loopback_url
 
 DEFAULT_ORACLE_SYSTEM_SERVICES: tuple[str, ...] = (
     "hermes-gateway.service",
@@ -64,6 +63,40 @@ def resolve_profile_home(explicit_home: Optional[Path | str] = None) -> Path:
     return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser().resolve()
 
 
+def resolve_model_studio_data_paths(
+    filename: str,
+    *,
+    explicit_hermes_root: Optional[Path] = None,
+    explicit_profile_home: Optional[Path] = None,
+    hermes_root: Optional[Path] = None,
+    profile_home: Optional[Path] = None,
+) -> list[Path]:
+    """Resolve candidate Model Studio data paths, isolating explicit roots/profiles from global storage."""
+    explicit_mode = explicit_hermes_root is not None or explicit_profile_home is not None
+    bases: list[Path] = []
+    source_bases = (explicit_profile_home, explicit_hermes_root) if explicit_mode else (profile_home, hermes_root)
+    for base in source_bases:
+        if base is not None and base not in bases:
+            bases.append(base)
+
+    paths: list[Path] = []
+    for base in bases:
+        for parts in (("plugin-data",), ("plugins", "data"), ("plugin_data",)):
+            cand = base.joinpath(*parts, "model-studio", filename)
+            if cand not in paths:
+                paths.append(cand)
+
+    if not explicit_mode:
+        try:
+            from plugins.plugin_storage import plugin_data_dir
+            cand = Path(plugin_data_dir("model-studio")) / filename
+            if cand not in paths:
+                paths.append(cand)
+        except Exception:
+            pass
+    return paths
+
+
 def _open_readonly_sqlite(path: Path) -> Optional[sqlite3.Connection]:
     if not path.is_file():
         return None
@@ -95,22 +128,6 @@ def _safe_yaml_load(path: Path) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _is_loopback_url(url: str) -> bool:
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
-    host = parsed.hostname.lower()
-    if host in ("localhost", "localhost.localdomain"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _safe_display_url(url: str) -> str:
     try:
         parsed = urlsplit(url)
@@ -138,8 +155,8 @@ class HermesStateReader:
         profile_home: Optional[Path | str] = None,
         pricing: Optional[PricingCatalog] = None,
     ) -> None:
-        self._hermes_root = Path(hermes_root).resolve() if hermes_root else None
-        self._profile_home = Path(profile_home).resolve() if profile_home else None
+        self._hermes_root = Path(hermes_root).expanduser().resolve() if hermes_root else None
+        self._profile_home = Path(profile_home).expanduser().resolve() if profile_home else None
         self._pricing = pricing or PricingCatalog()
 
     @property
@@ -516,23 +533,14 @@ class HermesStateReader:
     # --- Multi-key vault slot status (metadata only, NEVER secrets) ----------
 
     def _model_studio_keys_paths(self) -> list[Path]:
-        paths: list[Path] = []
-        try:
-            from plugins.plugin_storage import plugin_data_dir
-            paths.append(Path(plugin_data_dir("model-studio")) / "keys.json")
-        except Exception:
-            pass
-        root = self.hermes_root
-        candidates = [
-            self.profile_home / "plugins" / "data" / "model-studio" / "keys.json",
-            root / "plugins" / "data" / "model-studio" / "keys.json",
-            self.profile_home / "plugin_data" / "model-studio" / "keys.json",
-            root / "plugin_data" / "model-studio" / "keys.json",
-        ]
-        for c in candidates:
-            if c not in paths:
-                paths.append(c)
-        return paths
+        explicit_mode = self._hermes_root is not None or self._profile_home is not None
+        return resolve_model_studio_data_paths(
+            "keys.json",
+            explicit_hermes_root=self._hermes_root,
+            explicit_profile_home=self._profile_home,
+            hermes_root=None if explicit_mode else self.hermes_root,
+            profile_home=None if explicit_mode else self.profile_home,
+        )
 
     def read_vault_status(self, *, keys_path: Optional[Path] = None) -> dict[str, Any]:
         """Inspect Model Studio multi-key vault slot metadata without ever exposing raw secrets."""
