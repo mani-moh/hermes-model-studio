@@ -9,10 +9,21 @@ import { createRequire } from "node:module";
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function loadEsbuild() {
-  for (const pkg of [
-    path.join(pluginRoot, "package.json"),
-    path.resolve(pluginRoot, "../local-model-info/package.json"),
-  ]) {
+  const searchRoots = [
+    path.join(pluginRoot, "node_modules"),
+    path.resolve(pluginRoot, "../local-model-info/node_modules"),
+    ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter).filter(Boolean) : []),
+  ];
+  const worktreesDir = path.resolve(pluginRoot, "../../..");
+  if (path.basename(worktreesDir) === ".worktrees") {
+    const repoRoot = path.dirname(worktreesDir);
+    searchRoots.push(
+      path.join(repoRoot, "plugins/studio-command-center/node_modules"),
+      path.join(repoRoot, "plugins/local-model-info/node_modules"),
+    );
+  }
+  for (const nodeModules of searchRoots) {
+    const pkg = path.join(nodeModules, "esbuild/package.json");
     if (!fs.existsSync(pkg)) continue;
     try {
       return createRequire(pkg)("esbuild");
@@ -304,4 +315,20 @@ test("built desktop plugin bundle exports valid HermesPlugin and registers route
   assert.match(source, /ROUTES_AREA/);
   assert.match(source, /SIDEBAR_NAV_AREA/);
   assert.match(source, /PALETTE_AREA/);
+});
+
+test("built artifacts contain no absolute /home/ or .worktrees/ filesystem paths", () => {
+  const artifacts = [
+    "desktop/plugin.js",
+    "dashboard/dist/index.js",
+    "dashboard/dist/style.css",
+  ];
+  for (const relPath of artifacts) {
+    const fullPath = path.join(pluginRoot, relPath);
+    assert.ok(fs.existsSync(fullPath), `${relPath} must exist after build`);
+    const content = fs.readFileSync(fullPath, "utf8");
+    assert.doesNotMatch(content, /\/home\//, `${relPath} must not leak /home/ paths`);
+    assert.doesNotMatch(content, /\.worktrees\//, `${relPath} must not leak .worktrees/ paths`);
+    assert.doesNotMatch(content, /raw-css:\//, `${relPath} must not emit absolute raw-css module paths`);
+  }
 });

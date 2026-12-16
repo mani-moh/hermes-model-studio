@@ -9,7 +9,7 @@ const documents = [
   "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "SECURITY.md", "CONTRIBUTING.md", "LICENSES",
   "docs/INSTALL.md", "docs/SCORER_PROVENANCE.md", "docs/TRANSPORT_COMPATIBILITY.md",
   "docs/ENDPOINT_VERIFICATION.md", "docs/ERROR_REDACTION_VERIFICATION.md", "docs/BASELINE_VERIFICATION.md",
-  "docs/IMPROVEMENT_PLAN.md", "docs/fingerprinting-research-2026-12-11.md", "docs/DEPENDENCY_AUDIT.md", "docs/RELEASE_1.0.0.md",
+  "docs/DEPENDENCY_AUDIT.md", "docs/RELEASE_1.0.0.md",
 ];
 const sha256 = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 
