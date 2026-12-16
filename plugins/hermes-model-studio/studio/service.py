@@ -993,7 +993,7 @@ class StudioService:
             import os
             if name in os.environ:
                 env[name] = os.environ[name]
-        job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(hermes_cli.__file__).resolve().parent.parent)}
+        job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(hermes_cli.__file__).resolve().parent.parent), "pythonPath": [p for p in sys.path if isinstance(p, str) and p]}
         result = run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=60, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
         source = entries.get(model["providerID"])
         if source is not None and isinstance(result, dict):

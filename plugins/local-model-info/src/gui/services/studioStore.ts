@@ -50,7 +50,7 @@ import { runStyleCheck } from "./styleDetector.js";
 const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
 // Passive reopening reuses the last successful catalog/analysis for this long;
 // fixed from that success (never sliding), then the next passive load refetches.
-const CATALOG_FRESH_MS = 30_000;
+const CATALOG_FRESH_MS = 300_000;
 
 export function formatCount(value: number | null | undefined): string {
   return value == null ? "—" : Number(value).toLocaleString();
@@ -167,7 +167,9 @@ export interface StudioSessionTarget {
 const instances = new Map<string, StudioClientState>();
 
 export function getStudioStore(session: StudioSessionTarget): StudioClientState {
-  const scopeKey = `${session.server.id ?? ""}\0${session.directory}`;
+  const serverId = session.server.id ?? "";
+  // Hermes profiles share one store across chats regardless of transient workspace hydration.
+  const scopeKey = serverId.startsWith("hermes:") ? serverId : `${serverId}\0${session.directory}`;
   const existing = instances.get(scopeKey);
   if (existing) return existing;
 
@@ -180,7 +182,9 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   return createRoot((disposeRoot) => {
   const client = sessionLike.server.client.rpc(StudioRpc) as any;
   const locationOpt = { location: { directory: sessionLike.directory } };
-  const favKey = `local-model-info:favorites:${sessionLike.server.id ?? ""}:${sessionLike.directory}`;
+  const favKey = serverId.startsWith("hermes:")
+    ? `local-model-info:favorites:${serverId}`
+    : `local-model-info:favorites:${serverId}:${sessionLike.directory}`;
   const recentKey = `local-model-info:recent:${sessionLike.server.id ?? ""}`;
   const effortKey = `local-model-info:efforts:${sessionLike.server.id ?? ""}`;
   const hostPreferences = (sessionLike.server.client as unknown as {

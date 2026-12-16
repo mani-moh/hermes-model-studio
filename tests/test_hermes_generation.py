@@ -77,6 +77,69 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(calls[0]["extra_body"], {"base": 1, "variant_knob": True})
         self.assertEqual(calls[0]["extra_headers"], {"X-Variant": "private"})
 
+    def test_http_402_classifies_as_billing_required(self):
+        from studio.errors import generation_failure
+        err = RuntimeError("opaque upstream failure")
+        err.status_code = 402
+        result = generation_failure(err)
+        self.assertEqual(result["error"]["status"], 402)
+        self.assertEqual(result["error"]["hint"], "billing_required")
+
+    def test_generate_worker_inherits_job_python_path(self):
+        import json, subprocess, tempfile
+        worker = Path(__file__).resolve().parents[1] / "plugins" / "hermes-model-studio" / "generate_worker.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            extra = Path(tmp) / "fake_site"
+            extra.mkdir()
+            (extra / "agent").mkdir()
+            (extra / "agent" / "__init__.py").write_text("", encoding="utf-8")
+            (extra / "agent" / "runtime_scope.py").write_text(
+                "import contextlib\n"
+                "def scope_for_profile(h): return h\n"
+                "@contextlib.contextmanager\n"
+                "def bind_state(*a, **kw): yield\n",
+                encoding="utf-8",
+            )
+            (extra / "agent" / "auxiliary_client.py").write_text(
+                "def resolve_provider_client(provider, model=None, api_mode=None, **kw): return None, None\n",
+                encoding="utf-8",
+            )
+            (extra / "hermes_cli").mkdir()
+            (extra / "hermes_cli" / "__init__.py").write_text("", encoding="utf-8")
+            (extra / "hermes_cli" / "runtime_provider_custom.py").write_text(
+                "def _resolve_named_custom_runtime(requested_provider, target_model=None, config=None, **kw): return {}\n",
+                encoding="utf-8",
+            )
+            (extra / "hermes_cli" / "runtime_provider.py").write_text(
+                "import contextlib\n"
+                "def _resolve_named_custom_runtime(requested_provider, target_model=None, config=None, **kw): return {}\n"
+                "@contextlib.contextmanager\n"
+                "def frozen_runtime_config(c): yield\n"
+                "def resolve_runtime_provider(**kw): raise RuntimeError('rate limit reached')\n",
+                encoding="utf-8",
+            )
+            job = {
+                "prompt": "hi",
+                "model": {"providerID": "p", "id": "m"},
+                "home": tmp,
+                "workspace": None,
+                "config": {},
+                "secretScope": {},
+                "hermesRoot": tmp,
+                "pythonPath": [str(extra)],
+            }
+            proc = subprocess.run(
+                [sys.executable, str(worker)],
+                input=json.dumps(job).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=True,
+            )
+            out = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(out["ok"], False)
+            self.assertEqual(out["error"]["hint"], "rate_limited")
+
 
 if __name__ == "__main__":
     unittest.main()

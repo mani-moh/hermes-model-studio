@@ -161,6 +161,7 @@ function createStudioHarness(options = {}) {
       model.endpoint = { ...model.endpoint, mode, effective: mode === 'auto' ? model.endpoint.detected : mode === 'provider-default' ? 'chat-completions' : mode, source: mode === 'auto' ? 'metadata' : 'manual' };
       return { ok: true };
     },
+    bridgeHealth: async () => ({ checkedAt: Date.now(), bridges: [] }),
     ...options.rpc,
   };
   const rpc = new Proxy({}, { get: (_target, name) => name === 'events' ? undefined : async (input, callOptions) => {

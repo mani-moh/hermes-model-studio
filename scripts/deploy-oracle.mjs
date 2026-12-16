@@ -93,21 +93,27 @@ print("SHA:" + h.hexdigest(), flush=True)
     let stderr = "";
     let buf = "";
     let idx = 0;
+    let inFlight = 0;
+    let eofSent = false;
     let started = false;
     let done = false;
+    const WINDOW = 1;
 
-    const sendNext = () => {
-      if (idx >= total) {
+    const pump = () => {
+      while (inFlight < WINDOW && idx < total) {
+        const slice = data.subarray(idx * chunkSize, (idx + 1) * chunkSize).toString("base64");
+        idx++;
+        inFlight++;
+        if (idx % 50 === 0 || idx === total) {
+          process.stdout.write(`  ${idx}/${total} frames\r`);
+        }
+        proc.stdin.write(slice + "\n");
+      }
+      if (idx >= total && inFlight === 0 && !eofSent) {
+        eofSent = true;
         proc.stdin.write("EOF\n");
         proc.stdin.end();
-        return;
       }
-      const slice = data.subarray(idx * chunkSize, (idx + 1) * chunkSize).toString("base64");
-      idx++;
-      if (idx % 50 === 0 || idx === total) {
-        process.stdout.write(`  ${idx}/${total} frames\r`);
-      }
-      proc.stdin.write(slice + "\n");
     };
 
     proc.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
@@ -119,9 +125,10 @@ print("SHA:" + h.hexdigest(), flush=True)
         buf = buf.slice(nl + 1);
         if (!started && line === "READY") {
           started = true;
-          sendNext();
+          pump();
         } else if (started && line === "OK") {
-          sendNext();
+          inFlight = Math.max(0, inFlight - 1);
+          pump();
         } else if (line.startsWith("SHA:")) {
           const got = line.slice(4);
           if (got !== sha) {
@@ -260,6 +267,15 @@ done
 echo "DEPLOYED_RELEASE=${releaseId}"
 `;
     console.log(runRemote(opts, deployScript));
+    if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+      const localPluginDir = path.join(process.env.LOCALAPPDATA, "hermes", "desktop-plugins", "model-studio");
+      const builtBundle = path.join(PLUGIN_DIR, "desktop", "plugin.js");
+      if (fs.existsSync(localPluginDir) && fs.existsSync(builtBundle)) {
+        const dest = path.join(localPluginDir, "plugin.js");
+        fs.copyFileSync(builtBundle, dest);
+        console.log(`Synced local Hermes Desktop plugin bundle -> ${dest} (${fs.statSync(dest).size.toLocaleString()} bytes)`);
+      }
+    }
   } finally {
     fs.rmSync(tarPath, { force: true });
   }

@@ -77,7 +77,13 @@ export function createHermesStudio(plugin: PluginContext) {
       const proxyRpc = Object.fromEntries(
         Object.keys(StudioRpc.methods).map(method => [
           method,
-          (input: unknown, options?: any) => liveTarget().call(method as any, input, options),
+          (input: unknown, options?: any) => {
+            const active = liveTarget();
+            const nextOptions = options?.location
+              ? { ...options, location: { directory: active.session.directory } }
+              : options;
+            return active.call(method as any, input, nextOptions);
+          },
         ]),
       );
       Object.assign(proxyRpc, { events: { on }, on });
@@ -191,16 +197,26 @@ export function createHermesStudio(plugin: PluginContext) {
         previousTarget = target;
         const sameOwner = Boolean(target && prev && target.ownerKey === prev.ownerKey);
         if (!sameOwner) {
-          setDialog(previous => (target && previous?.ownerKey === target.ownerKey) ? previous : undefined);
-          setQuickSwitcher(previous => (target && previous?.ownerKey === target.ownerKey) ? previous : undefined);
           confirmation()?.settle(false);
           if (prev) prev.cancelChecks();
-          for (const [key, entry] of stores) {
-            if (target && key === target.ownerKey) continue;
-            entry.state.dispose();
-            entry.dispose();
-            stores.delete(key);
+          if (target) {
+            // Switched to a live session on a (potentially) different owner:
+            // close modals belonging to another owner and dispose other owners' stores.
+            setDialog(previous => (previous?.ownerKey === target.ownerKey) ? previous : undefined);
+            setQuickSwitcher(previous => (previous?.ownerKey === target.ownerKey) ? previous : undefined);
+            for (const [key, entry] of stores) {
+              if (key === target.ownerKey) continue;
+              entry.state.dispose();
+              entry.dispose();
+              stores.delete(key);
+            }
           }
+          // When target transiently becomes undefined (e.g. clicking a sidebar chat while
+          // Hermes Desktop drops focusedSessionId / focusedSessionOwner before refocus),
+          // keep the cached OwnerStoreEntry warm so refocusing the same profile does not
+          // dispose and refetch the 8,844-model catalog. Open dialogs are already hidden
+          // by <Show when={studio.current()?.ownerKey === dialog.ownerKey}> and liveTarget()
+          // rejects any RPC while unfocused.
         } else if (prev && prev !== target) {
           // Chat changed within the same Hermes profile/workspace: cancel old chat's
           // in-flight checks and confirm prompts, but keep store & open dialog alive.
@@ -366,7 +382,7 @@ function Composer(props: { studio: HermesStudio; target: HermesStudioTarget }) {
   const label = () => verificationLabel(state, ref()) ?? "Check model";
   return <div class="ms-root ms-hermes-composer" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setExpanded(false); } }}>
     <button type="button" class="ms-btn ms-btn-sm" onClick={() => props.studio.open()}>Model Studio</button>
-    <button type="button" class="ms-btn ms-btn-sm" title="Quick Switch Model (Ctrl+K)" onClick={() => props.studio.openQuickSwitcher(props.target.sessionID)}>Quick Switch</button>
+    <button type="button" class="ms-btn ms-btn-sm" title="Quick Switch Model (Ctrl+Shift+K)" onClick={() => props.studio.openQuickSwitcher(props.target.sessionID)}>Quick Switch</button>
     <Show when={active()}>
       <button type="button" class="ms-btn ms-btn-sm" aria-expanded={expanded()} aria-controls="ms-hermes-check-popover"
         title={active() ? `Verification for ${active()!.providerID}/${active()!.modelID}` : undefined} onClick={event => {

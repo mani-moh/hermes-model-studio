@@ -435,6 +435,7 @@ export function ratingTierFromPercentile(percentile: number): RatingTier {
 const PRIORITY_BENCHMARKS = [
   "artificial_analysis_intelligence_index",
   "artificial_analysis_coding_index",
+  "artificial_analysis_engineering_index",
   "artificial_analysis_math_index",
 ];
 
@@ -830,7 +831,9 @@ export function applyTaskScoring<T extends EnrichedModel>(
   return models.map((model) => {
     const evals = model.analysis?.evaluations;
     const intel = evals?.artificial_analysis_intelligence_index;
-    const coding = evals?.artificial_analysis_coding_index;
+    const coding = finite(evals?.artificial_analysis_coding_index)
+      ? evals.artificial_analysis_coding_index
+      : evals?.artificial_analysis_engineering_index;
     const math = evals?.artificial_analysis_math_index;
     const speed = model.analysis?.speed;
     const latency = model.analysis?.latency;

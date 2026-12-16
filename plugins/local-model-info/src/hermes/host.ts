@@ -27,7 +27,7 @@ export function createHermesHost(ctx: PluginContext) {
     // Shared per-profile/workspace catalog model cache so clicking "Use model"
     // never blocks on a full catalog RPC when catalog rows are already loaded.
     const catalogListCache = new Map<string, { readonly models: Array<{ id: string; providerID: string; variants: Array<{ id: string }> }>; readonly loadedAt: number }>();
-    const CATALOG_LIST_TTL_MS = 60_000;
+    const CATALOG_LIST_TTL_MS = 300_000;
     let disposed = false;
     let identity = "";
     let currentCapturedProfile = "";
@@ -124,7 +124,7 @@ export function createHermesHost(ctx: PluginContext) {
       // StudioDialog and the store. Mutations and signaled calls pass through.
       const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve", "bridgeHealth"]);
       const inFlight = new Map<string, Promise<any>>();
-      const ownerKey = JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile, captured.workspace]);
+      const ownerKey = JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile]);
       const cacheCatalogModels = (result: any) => {
         if (!Array.isArray(result?.models)) return;
         catalogListCache.set(ownerKey, {

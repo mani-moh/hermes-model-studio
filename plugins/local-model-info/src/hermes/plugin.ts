@@ -47,7 +47,7 @@ const plugin: HermesPlugin = {
       disposers.push(ctx.register({ id: command.id, area: PALETTE_AREA,
         data: { id: `model-studio.${command.id}`, label: command.title, keywords: ["model", "studio", "provider", "verification", `/${command.id}`], run } }));
       disposers.push(ctx.register({ id: command.id, area: KEYBINDS_AREA, data: { id: `model-studio.${command.id}`, label: command.title,
-        category: "Model Studio", defaults: command.id === "models-info" ? ["mod+shift+m"] : command.id === "quick-switch" ? ["mod+k"] : command.id === "dock-side" ? ["mod+alt+m"] : [], run } }));
+        category: "Model Studio", defaults: command.id === "models-info" ? ["mod+shift+m"] : command.id === "quick-switch" ? ["mod+shift+k"] : command.id === "dock-side" ? ["mod+alt+m"] : [], run } }));
     }
     disposers.push(ctx.register({ id: "commands", area: COMPOSER_AREAS.middleware, data: {
       handler: (draft: { text: string; attachments?: unknown[] }) => {

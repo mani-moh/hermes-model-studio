@@ -48,7 +48,7 @@ def generation_failure(error):
     if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
         failure["status"] = status
         if hint is None:
-            hint = {401: "auth_failed", 403: "auth_failed", 404: "not_found", 408: "timeout", 429: "rate_limited"}.get(status)
+            hint = {401: "auth_failed", 402: "billing_required", 403: "auth_failed", 404: "not_found", 408: "timeout", 429: "rate_limited"}.get(status)
             if status >= 500:
                 hint = "server_error"
     if isinstance(error, TimeoutError):

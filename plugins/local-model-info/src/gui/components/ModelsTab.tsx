@@ -210,8 +210,30 @@ export function ModelsTab(props: {
     props.store.setFilters((prev) => ({ ...prev, ...patch }));
   }
 
+  const [applyingRef, setApplyingRef] = createSignal<string | null>(null);
+
+  async function useRowModel(target: EnrichedModel) {
+    const ref = modelRef(target);
+    if (applyingRef()) return;
+    setApplyingRef(ref);
+    try {
+      await selectModelInComposer({
+        ctx: props.ctx,
+        session: props.session,
+        screen: props.screen,
+        model: target,
+        store: props.store,
+        onSelected: props.onUsed,
+      });
+    } finally {
+      setApplyingRef(null);
+    }
+  }
+
   const codingBenchmark = createMemo(() =>
-    benchmarkOptions().find((b) => /coding/i.test(b.id))?.id ?? null,
+    benchmarkOptions().find((b) => /coding/i.test(b.id))?.id ??
+    benchmarkOptions().find((b) => /engineering/i.test(b.id))?.id ??
+    null,
   );
   const mathBenchmark = createMemo(() =>
     benchmarkOptions().find((b) => /math/i.test(b.id))?.id ?? null,
@@ -1185,18 +1207,10 @@ export function ModelsTab(props: {
                             <button
                               type="button"
                               class="ms-btn ms-btn-sm ms-btn-primary"
-                              onClick={() =>
-                                void selectModelInComposer({
-                                  ctx: props.ctx,
-                                  session: props.session,
-                                  screen: props.screen,
-                                  model,
-                                  store: props.store,
-                                  onSelected: props.onUsed,
-                                })
-                              }
+                              disabled={applyingRef() !== null}
+                              onClick={() => void useRowModel(model)}
                             >
-                              Use
+                              {applyingRef() === rowRef ? "Applying…" : "Use"}
                             </button>
                           </div>
                         </td>
@@ -1224,18 +1238,10 @@ export function ModelsTab(props: {
                                       <button
                                         type="button"
                                         class="ms-btn ms-btn-primary ms-btn-sm"
-                                        onClick={() =>
-                                          void selectModelInComposer({
-                                            ctx: props.ctx,
-                                            session: props.session,
-                                            screen: props.screen,
-                                            model: route,
-                                            store: props.store,
-                                            onSelected: props.onUsed,
-                                          })
-                                        }
+                                        disabled={applyingRef() !== null}
+                                        onClick={() => void useRowModel(route)}
                                       >
-                                        Use
+                                        {applyingRef() === modelRef(route) ? "Applying…" : "Use"}
                                       </button>
                                     </div>
                                   </div>

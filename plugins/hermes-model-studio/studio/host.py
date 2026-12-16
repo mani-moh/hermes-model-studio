@@ -271,12 +271,19 @@ class HermesHost:
             # Isolated plugin hosts have no in-process authority. Read the owning profile's
             # immutable creation receipt, never a cwd supplied by a browser.
             from persistence_assembly import open_persistence_reader
-            with open_persistence_reader(self.home()) as persistence:
-                if persistence.scope.profile_dir.resolve() != self.home():
-                    return None
-                record = persistence.sessions.get(session_id)
-                return getattr(record, "cwd", None) if record else None
-        except (ImportError, AttributeError, KeyError):
+            try:
+                from persistence.core.errors import PersistenceError
+            except ImportError:
+                PersistenceError = ()
+            try:
+                with open_persistence_reader(self.home()) as persistence:
+                    if persistence.scope.profile_dir.resolve() != self.home():
+                        return None
+                    record = persistence.sessions.get(session_id)
+                    return getattr(record, "cwd", None) if record else None
+            except PersistenceError:
+                return None
+        except (ImportError, AttributeError, KeyError, OSError):
             return None
 
     def workspace(self, session_id=None, workspace=None, *, required=False):
@@ -490,23 +497,37 @@ class HermesHost:
         self.discovery_store().transaction(cache)
 
     def cached_discovery(self, identity, *, workspace=None, state=None, discovery_state=None):
-        cache_key = json.dumps([workspace, identity], separators=(",", ":"))
+        keys = [json.dumps([workspace, identity], separators=(",", ":"))]
+        if workspace is not None:
+            keys.append(json.dumps([None, identity], separators=(",", ":")))
         if discovery_state is not None:
-            cache = discovery_state.get(DISCOVERY, {}).get(cache_key)
-            if isinstance(cache, dict):
-                return cache
+            caches = discovery_state.get(DISCOVERY, {})
+            for cache_key in keys:
+                cache = caches.get(cache_key)
+                if isinstance(cache, dict):
+                    return cache
         else:
             disc = self.discovery_store().read_keys((DISCOVERY,))
-            cache = disc.get(DISCOVERY, {}).get(cache_key)
-            if isinstance(cache, dict):
-                return cache
+            caches = disc.get(DISCOVERY, {})
+            for cache_key in keys:
+                cache = caches.get(cache_key)
+                if isinstance(cache, dict):
+                    return cache
         # Fallback for legacy state.json entries or unit tests passing an explicit state dict.
         if state is not None:
-            cache = state.get(DISCOVERY, {}).get(cache_key, {})
-            return cache if isinstance(cache, dict) else {}
+            caches = state.get(DISCOVERY, {})
+            for cache_key in keys:
+                cache = caches.get(cache_key)
+                if isinstance(cache, dict):
+                    return cache
+            return {}
         legacy = self.store().read_keys((DISCOVERY,))
-        cache = legacy.get(DISCOVERY, {}).get(cache_key, {})
-        return cache if isinstance(cache, dict) else {}
+        caches = legacy.get(DISCOVERY, {})
+        for cache_key in keys:
+            cache = caches.get(cache_key)
+            if isinstance(cache, dict):
+                return cache
+        return {}
 
     def cached_metadata(self, identity, model, *, workspace=None, state=None, discovery_state=None, entry=None):
         cached = self.cached_discovery(identity, workspace=workspace, state=state, discovery_state=discovery_state)

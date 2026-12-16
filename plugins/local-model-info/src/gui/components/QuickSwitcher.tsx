@@ -22,7 +22,8 @@ export function QuickSwitcher(props: {
   const [query, setQuery] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
   const [effort, setEffort] = createSignal<string>("");
-  const [applying, setApplying] = createSignal(false);
+  const [applyingRef, setApplyingRef] = createSignal<string | null>(null);
+  const applying = () => applyingRef() !== null;
   let inputEl: HTMLInputElement | undefined;
 
   onMount(() => {
@@ -79,7 +80,7 @@ export function QuickSwitcher(props: {
 
   async function applyItem(item: QuickItem) {
     if (applying()) return;
-    setApplying(true);
+    setApplyingRef(item.ref);
     try {
       const idx = effort() ? item.model.variants.indexOf(effort()) : -1;
       const ok = await selectModelInComposer({
@@ -93,7 +94,7 @@ export function QuickSwitcher(props: {
       });
       if (ok) props.onClose();
     } finally {
-      setApplying(false);
+      setApplyingRef(null);
     }
   }
 
@@ -155,6 +156,9 @@ export function QuickSwitcher(props: {
                 {(v) => <option value={v}>{v}</option>}
               </For>
             </select>
+          </Show>
+          <Show when={applying()}>
+            <span class="ms-badge ms-badge-info" role="status" aria-live="polite">Applying…</span>
           </Show>
           <button type="button" class="ms-btn ms-btn-ghost ms-btn-sm" onClick={props.onClose}>
             Esc
@@ -218,6 +222,9 @@ export function QuickSwitcher(props: {
                           </Show>
                           <Show when={isConfirmedFreeModel(item.model)}>
                             <span class="ms-badge ms-badge-success">Free</span>
+                          </Show>
+                          <Show when={applyingRef() === item.ref}>
+                            <span class="ms-badge ms-badge-info">Applying…</span>
                           </Show>
                           <Show when={isActive()}>
                             <span class="ms-badge ms-badge-info">Active</span>

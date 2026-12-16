@@ -568,7 +568,7 @@ test('catalog-only endpoint refresh does not satisfy the next full catalog load'
   assert.equal(catalogCalls[1].params.input.catalogOnly, undefined, 'The next passive load must fetch the full catalog');
 });
 
-test('passive catalog freshness expires at 30 seconds using the controllable clock', async t => {
+test('passive catalog freshness expires at 5 minutes using the controllable clock', async t => {
   const h = await createHermesHarness({ now: 1_000_000 });
   const bridge = h.exports.createHermesHost(h.ctx);
   await until(() => bridge.current());
@@ -577,12 +577,12 @@ test('passive catalog freshness expires at 30 seconds using the controllable clo
   const catalogCalls = () => h.calls.filter(call => call.params?.method === 'catalog').length;
 
   await store.loadCatalog(false);
-  h.setNow(1_029_999);
+  h.setNow(1_299_999);
   await store.loadCatalog(false);
   assert.equal(catalogCalls(), 1, 'A fresh catalog remains reusable before expiry');
-  h.setNow(1_030_000);
+  h.setNow(1_300_000);
   await store.loadCatalog(false);
-  assert.equal(catalogCalls(), 2, 'The catalog is fetched again at the 30-second boundary');
+  assert.equal(catalogCalls(), 2, 'The catalog is fetched again at the 5-minute boundary');
 });
 
 test('only loaded, disconnected, or cached stale analysis responses remain fresh', async t => {
@@ -1000,4 +1000,66 @@ test('selectModel falls back to session.mutate when config.set rejects with use_
   assert.equal(mutate.params.model, 'x');
   assert.equal(mutate.params.provider, 'p');
   assert.equal(mutate.params.reasoning, 'high');
+});
+
+test('switching chats across transient empty workspace keeps Model Studio open without refetching or workspace errors', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  const dialog = await openDialogWith(h);
+  const catalogBefore = h.calls.filter(call => call.params?.method === 'catalog').length;
+
+  // Simulate real Hermes Desktop hydration: focusedSessionId changes before activeSessionId (workspace briefly empty),
+  // then activeSessionId catches up with a different cwd on the same profile.
+  h.state.focusedSessionId.set('s2');
+  await flush();
+  await until(() => h.calls.some(call => call.method === 'model.options' && call.params.session_id === 's2'));
+  await flush();
+  assert.equal(elements(h.document).find(node => hasClass(node, 'ms-studio-dialog')), dialog, 'Transient empty workspace must not close StudioDialog');
+
+  h.state.activeSessionId.set('s2');
+  h.state.cwd.set('/srv/other-project');
+  await flush();
+  await flush();
+  assert.equal(elements(h.document).find(node => hasClass(node, 'ms-studio-dialog')), dialog, 'Different cwd on same profile must keep StudioDialog mounted');
+  assert.equal(h.calls.filter(call => call.params?.method === 'catalog').length, catalogBefore, 'Transient/changed workspace on same profile must not refetch catalog');
+
+  // Verify subsequent RPC calls succeed and use the new live workspace.
+  await click(button(dialog, 'Providers'));
+  await until(() => h.calls.some(call => call.params?.method === 'providersList'));
+  const provCall = h.calls.find(call => call.params?.method === 'providersList');
+  assert.equal(provCall.params.workspace, '/srv/other-project');
+
+  // Verify quick-switch keybind avoids colliding with Hermes native Ctrl+K command palette.
+  const qsBind = [...h.registrations.values()].find(entry => entry?.area === 'keybinds' && entry?.data?.id === 'model-studio.quick-switch');
+  assert.deepEqual(plain(qsBind?.data?.defaults), ['mod+shift+k']);
+});
+
+test('transient sidebar focus drop retains cached store and restores StudioDialog on refocus without refetching', async t => {
+  const h = await createHermesHarness();
+  t.after(() => h.dispose());
+  const dialog = await openDialogWith(h);
+  const catalogBefore = h.calls.filter(call => call.params?.method === 'catalog').length;
+  const analysisBefore = h.calls.filter(call => call.params?.method === 'analysis').length;
+  assert.equal(catalogBefore, 1);
+  assert.equal(analysisBefore, 1);
+
+  // Simulate clicking a chat in the left sidebar: focusedSessionId drops to null briefly
+  // while the new chat hydrates, then resolves to s2 on the same profile.
+  h.state.focusedSessionId.set(null);
+  await flush();
+  assert.equal(elements(h.document).find(node => hasClass(node, 'ms-studio-dialog')), undefined, 'Unfocused state must fail closed and hide dialog');
+
+  // Also simulate transient focusedSessionOwner drop before refocus.
+  h.state.focusedSessionOwner.set(null);
+  await flush();
+  h.state.focusedSessionOwner.set({ connectionId: 'aws', profile: 'work' });
+  h.changeSession('s2');
+  await flush();
+  await until(() => h.calls.some(call => call.method === 'model.options' && call.params.session_id === 's2'));
+  await flush();
+
+  const dialogAfter = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  assert.ok(dialogAfter, 'Refocusing a chat on the same profile must restore StudioDialog');
+  assert.equal(h.calls.filter(call => call.params?.method === 'catalog').length, catalogBefore, 'Transient focus drop must not dispose store or refetch catalog');
+  assert.equal(h.calls.filter(call => call.params?.method === 'analysis').length, analysisBefore, 'Transient focus drop must not dispose store or refetch analysis');
 });

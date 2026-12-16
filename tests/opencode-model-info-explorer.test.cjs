@@ -570,12 +570,14 @@ test('applyTaskScoring scores strictly from measured metrics and returns null wh
     analysis: aa({ id: `aa-${id}`, slug: id, name: id, evaluations: evals, speed, latency }),
   });
   const coder = mk('coder', { [DEFAULT_BENCHMARK]: 80, artificial_analysis_coding_index: 92 }, 150, 0.5, 2, 6);
+  const engCoder = mk('eng-coder', { [DEFAULT_BENCHMARK]: 78, artificial_analysis_coding_index: null, artificial_analysis_engineering_index: 88 }, 120, 0.7, 2, 6);
   const cheap = mk('cheap', { [DEFAULT_BENCHMARK]: 75 }, 80, 1.0, 0, 0);
   const missingSpeed = mk('slow-none', { [DEFAULT_BENCHMARK]: 90 }, null, null, 10, 30);
 
-  const codingScored = explorer.applyTaskScoring([coder, cheap], 'coding');
+  const codingScored = explorer.applyTaskScoring([coder, engCoder, cheap], 'coding');
   assert.ok(codingScored[0].smartScore > 80);
-  assert.equal(codingScored[1].smartScore, null); // missing coding_index must not be fabricated
+  assert.ok(codingScored[1].smartScore > 80); // falls back to artificial_analysis_engineering_index
+  assert.equal(codingScored[2].smartScore, null); // missing both coding_index and engineering_index must not be fabricated
 
   const fastScored = explorer.applyTaskScoring([coder, missingSpeed], 'fast');
   assert.ok(fastScored[0].smartScore > 50);

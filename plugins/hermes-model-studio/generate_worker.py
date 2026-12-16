@@ -12,7 +12,11 @@ try:
     if len(raw) > MAX_STATE_BYTES:
         raise ValueError()
     job = parse_json(raw)
-    sys.path.insert(0, job["hermesRoot"])
+    for entry in reversed(job.get("pythonPath") or []):
+        if isinstance(entry, str) and entry and entry not in sys.path:
+            sys.path.insert(0, entry)
+    if job["hermesRoot"] not in sys.path:
+        sys.path.insert(0, job["hermesRoot"])
     with contextlib.redirect_stdout(sys.stderr):
         from studio.generation import generate_job
         result = generate_job(job)
