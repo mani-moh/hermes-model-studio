@@ -409,19 +409,19 @@ class ServiceTests(unittest.TestCase):
             calls.append(1)
             return {"providers": [{"slug": "mixed", "name": "Mixed", "is_user_defined": True, "models": ["one"], "capabilities": {"one": {"context_window": 1000}}, "pricing": {}}]}
         inventory.build_models_payload = build
-        backend_mod = types.ModuleType("hermes_cli.config_backend")
+        config_mod = types.ModuleType("hermes_cli.config")
         # Real FileBackend: cache_version(home, version) / version(home) both 1-arg home.
-        backend_mod.get_config_backend = lambda: types.SimpleNamespace(
+        config_mod.get_config_backend = lambda: types.SimpleNamespace(
             version=lambda home: (self.backend.revision,),
             cache_version=lambda home, version: (*version, "digest"))
-        return inventory, backend_mod
+        return inventory, config_mod
 
     def test_live_branch_second_call_hits_memo(self):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}):
             first = self.service._catalog(session_id=None, workspace=None)
             second = self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(first, second)
@@ -431,8 +431,8 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}):
             self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(len(calls), 1)
             self.backend.revision += 1
@@ -443,8 +443,8 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}):
             self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(len(calls), 1)
             cache_file = self.directory / "provider_models_cache.json"
@@ -456,8 +456,8 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}):
             self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(len(calls), 1)
             key = next(iter(self.service._catalog_cache))
@@ -470,8 +470,8 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}), patch.object(self.service, "_file_sig", side_effect=OSError("stat boom")):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}), patch.object(self.service, "_file_sig", side_effect=OSError("stat boom")):
             self.service._catalog(session_id=None, workspace=None)
             self.service._catalog(session_id=None, workspace=None)
             self.assertEqual(len(calls), 2, "stat failure must bypass and never store")
@@ -481,8 +481,8 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         calls = []
-        inventory, backend_mod = self._live_inventory(calls)
-        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config_backend": backend_mod}):
+        inventory, config_mod = self._live_inventory(calls)
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory, "hermes_cli.config": config_mod}):
             first, _ = self.service._catalog(session_id=None, workspace=None)
             first.clear()
             second, _ = self.service._catalog(session_id=None, workspace=None)
@@ -590,6 +590,8 @@ class ServiceTests(unittest.TestCase):
             "zai": {"name": "ZAI", "api": "https://api.z.ai/api/paas/v4", "models": zai_models},
         }
 
+        (self.directory / "models_dev_cache.json").write_text(json.dumps(registry), encoding="utf-8")
+
         def fetch_models_dev(force_refresh=False, *, allow_network=True):
             calls.append(allow_network)
             if allow_network:
@@ -602,10 +604,6 @@ class ServiceTests(unittest.TestCase):
         return fetch_models_dev, should_hide, calls
 
     def _patch_openrouter(self, fetch_models_dev, should_hide):
-        models_dev = types.ModuleType("agent.models_dev")
-        models_dev.fetch_models_dev = fetch_models_dev
-        models_dev._should_hide_from_provider_catalog = should_hide
-        models_dev.PROVIDER_TO_MODELS_DEV = {"openrouter": "openrouter"}
         inventory = types.ModuleType("hermes_cli.inventory")
         inventory.load_picker_context = lambda: None
         # Native-like payload: built-in openrouter row is curated-only, one stale slug.
@@ -618,9 +616,7 @@ class ServiceTests(unittest.TestCase):
             {"slug": "zai", "name": "ZAI", "is_user_defined": False, "models": ["glm-native-one"], "capabilities": {}, "pricing": {}},
             {"slug": "custom:proxy", "name": "Proxy", "is_user_defined": True, "models": ["vendor/beta"], "capabilities": {}, "pricing": {}},
         ]}
-        agent = types.ModuleType("agent")
-        agent.__path__ = []
-        return {"agent": agent, "agent.models_dev": models_dev, "hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory}
+        return {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.inventory": inventory}
 
     def test_openrouter_full_cached_catalog_supplements_native_row(self):
         # Native curated row is near-empty (1 stale slug upstream). The cached
@@ -634,7 +630,7 @@ class ServiceTests(unittest.TestCase):
         self.host._backend = None
         self.host.config = lambda: copy.deepcopy(self.backend.doc)
         modules = self._patch_openrouter(fetch, hide)
-        with patch.dict(sys.modules, modules):
+        with patch.dict(sys.modules, modules), patch.object(self.service, "_should_hide_catalog_model", side_effect=hide):
             catalog = self.service.call("catalog", {})
         self.assertNotEqual(catalog.get("ok"), False, catalog)
         or_models = [m for m in catalog["models"] if m["providerID"] == "openrouter"]
@@ -923,6 +919,55 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(by_id["custom:local_503"]["status"], "offline")
         self.assertEqual(by_id["custom:local_503"]["message"], "HTTP 503")
         self.assertNotEqual(by_id["custom:local_503"]["status"], "auth_required")
+
+    def test_bridge_health_standalone_without_hermes_core_classifies_authenticated_503_as_offline(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/unavailable/models":
+                    if self.headers.get("Authorization") != "Bearer private-key":
+                        self.send_response(401)
+                    else:
+                        self.send_response(503)
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        (self.directory / ".env").write_text(
+            f"MIXED_KEY=private-key\nBRIDGE_PORT={port}\n",
+            encoding="utf-8",
+        )
+        self.backend.doc["providers"]["standalone_503"] = {
+            "api": "http://127.0.0.1:${BRIDGE_PORT}/unavailable",
+            "name": "Standalone Colab Bridge",
+            "api_key": "${MIXED_KEY}",
+        }
+        blocked = {
+            "hermes_cli": None,
+            "hermes_cli.config": None,
+            "hermes_cli.runtime_provider": None,
+            "hermes_cli.runtime_provider_custom": None,
+            "agent": None,
+            "agent.secret_scope": None,
+            "agent.credential_pool": None,
+        }
+        with patch.dict(sys.modules, blocked):
+            res = self.service.call("bridgeHealth", {})
+        by_id = {b["providerID"]: b for b in res["bridges"]}
+        self.assertEqual(by_id["custom:standalone_503"]["status"], "offline")
+        self.assertEqual(by_id["custom:standalone_503"]["message"], "HTTP 503")
+        self.assertNotEqual(by_id["custom:standalone_503"]["status"], "auth_required")
 
     def test_settings_update_aa_match_batch_merges_atomically(self):
         updated = self.service.call("settingsUpdate", {

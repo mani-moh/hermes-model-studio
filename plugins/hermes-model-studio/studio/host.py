@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -29,6 +30,8 @@ _API_MODE_PROTOCOLS = {
 }
 _PROTOCOL_API_MODES = {"responses": "codex_responses", "chat-completions": "chat_completions", "anthropic-messages": "anthropic_messages"}
 _ENV_REF_RE = re.compile(r"^\$(?:([A-Za-z_][A-Za-z0-9_]{0,63})|\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,63})\})$")
+_ENV_EXPAND_RE = re.compile(r"\$\{([^}]+)\}")
+_CONFIG_MUTATION_LOCK = threading.RLock()
 
 
 def parse_env_ref(value):
@@ -36,6 +39,63 @@ def parse_env_ref(value):
         return None
     m = _ENV_REF_RE.fullmatch(value.strip())
     return (m.group(1) or m.group(2)) if m else None
+
+
+def _lookup_env_var(name, *, home=None):
+    """Resolve an env var for ${VAR}/${env:VAR} expansion identically with or without Hermes core."""
+    if not isinstance(name, str) or not name:
+        return None
+    scoped_active = False
+    try:
+        from agent.secret_scope import (
+            current_secret_scope,
+            get_secret,
+            is_multiplex_active,
+            override_home_secret,
+            override_names_routed_home,
+        )
+        if current_secret_scope() is not None:
+            scoped_active = True
+            return get_secret(name)
+        if is_multiplex_active() and override_names_routed_home():
+            scoped_active = True
+            return override_home_secret(name)
+    except Exception:
+        pass
+    val = os.environ.get(name)
+    if val is not None:
+        return val
+    if home is not None and not scoped_active:
+        dotenv_val = _read_dotenv_var(Path(home) / ".env", name)
+        if dotenv_val:
+            return dotenv_val
+    return None
+
+
+def expand_env_vars(obj, *, home=None):
+    """Recursively expand ${VAR} and ${env:VAR} in string values (non-env SecretRefs stay verbatim)."""
+    if isinstance(obj, str):
+        if "${" not in obj:
+            return obj
+        def _replace(match):
+            raw = match.group(0)
+            inner = match.group(1).strip()
+            if inner.startswith("env:"):
+                var_name = inner[4:].strip()
+                if not var_name:
+                    return raw
+            elif ":" in inner:
+                return raw
+            else:
+                var_name = inner
+            resolved = _lookup_env_var(var_name, home=home)
+            return resolved if resolved is not None else raw
+        return _ENV_EXPAND_RE.sub(_replace, obj)
+    if isinstance(obj, dict):
+        return {k: expand_env_vars(v, home=home) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [expand_env_vars(item, home=home) for item in obj]
+    return obj
 
 
 def _read_dotenv_var(dotenv_path, name):
@@ -309,7 +369,7 @@ class HermesHost:
     def backend(self):
         if self._backend is not None:
             return self._backend
-        from hermes_cli.config_backend import get_config_backend
+        from hermes_cli.config import get_config_backend
         return get_config_backend()
 
     def config(self):
@@ -325,32 +385,14 @@ class HermesHost:
             raise StudioError("config_error", "Hermes provider configuration is corrupt.")
         return copy.deepcopy(doc)
 
-    def _live(self, session_id):
-        from gateway.run_api import _ACTIVE_RUNNER
-        from gateway.session_authorities import active_authority
-        from gateway.session_plugin_rpc import _live
-        authority = active_authority(_ACTIVE_RUNNER) if _ACTIVE_RUNNER is not None else None
-        if authority is None or Path(authority.profile_id).resolve() != self.home():
-            return None
-        return _live(authority, session_id)
-
     def session_workspace(self, session_id):
         if self._workspace_lookup:
             return self._workspace_lookup(session_id)
         try:
-            found = self._live(session_id)
-            if found is not None:
-                live = found[1]
-                from gateway.run_api import _ACTIVE_RUNNER
-                from gateway.session_policy import policy_for_source
-                policy = policy_for_source(_ACTIVE_RUNNER, live.source)
-                if policy is not None:
-                    return getattr(policy, "cwd", None)
-            # Isolated plugin hosts have no in-process authority. Read the owning profile's
-            # immutable creation receipt, never a cwd supplied by a browser.
+            # Read the owning profile's immutable creation receipt, never a cwd supplied by a browser.
             from persistence_assembly import open_persistence_reader
             try:
-                from persistence.core.errors import PersistenceError
+                from persistence import PersistenceError
             except ImportError:
                 PersistenceError = ()
             try:
@@ -391,8 +433,11 @@ class HermesHost:
         if config is None:
             self.config()
             if self._backend is None:
-                from hermes_cli.config import load_config
-                doc = load_config()
+                try:
+                    from hermes_cli.config import load_config
+                    doc = load_config()
+                except ImportError:
+                    doc = self.config()
             else:
                 doc = self.config()
         else:
@@ -406,12 +451,7 @@ class HermesHost:
                 else:
                     providers[key] = copy.deepcopy(entry)
         if expand and self._backend is None:
-            try:
-                from hermes_cli.config import _expand_env_vars
-            except ImportError:
-                _expand_env_vars = None
-            if _expand_env_vars is not None:
-                doc = _expand_env_vars(doc)
+            doc = expand_env_vars(doc, home=self.home())
         return doc
 
     def providers(self, *, session_id=None, workspace=None, config=None, state=None):
@@ -441,12 +481,7 @@ class HermesHost:
 
     @contextmanager
     def mutation(self):
-        try:
-            from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
-        except ImportError:
-            from contextlib import nullcontext
-            CONFIG_MUTATION_LOCK = nullcontext()
-        with CONFIG_MUTATION_LOCK, file_lock(self.data_dir() / "providers.lock"):
+        with _CONFIG_MUTATION_LOCK, file_lock(self.data_dir() / "providers.lock"):
             yield
 
     def _write(self, updates):
@@ -454,17 +489,29 @@ class HermesHost:
         for key in updates:
             if backend.locked(self.home(), key):
                 raise StudioError("config_error", "This provider configuration is locked by Hermes policy.")
+        set_updates = {k: v for k, v in updates.items() if v is not None}
+        unset_keys = tuple(k for k, v in updates.items() if v is None)
+        changes = SimpleNamespace(document=None, set=set_updates, unset=unset_keys, extra_content_on_create=None)
         if self._backend is not None:
-            backend.write_changes(self.home(), SimpleNamespace(document=None, set={k: v for k, v in updates.items() if v is not None}, unset=tuple(k for k, v in updates.items() if v is None)))
+            backend.write_changes(self.home(), changes)
         else:
-            from hermes_cli.config_backend import write_config_keys
             from hermes_cli import config as config_mod
             if config_mod.is_managed():
                 raise StudioError("config_error", "Hermes configuration is managed and cannot be edited here.")
             for key in updates:
                 if config_mod.managed_scope.is_key_managed(key):
                     raise StudioError("config_error", "This provider configuration is managed by Hermes policy.")
-            write_config_keys(self.home() / "config.yaml", updates)
+            config_mod.refuse_ignored_write()
+            if set_updates:
+                nested = {}
+                for dotted_key, val in set_updates.items():
+                    parts = dotted_key.split(".")
+                    target = nested
+                    for part in parts[:-1]:
+                        target = target.setdefault(part, {})
+                    target[parts[-1]] = val
+                config_mod.refuse_redacted_config_credentials(nested, lambda: self.config())
+            backend.write_changes(self.home(), changes)
 
     def _update_entry(self, identity, update, *, workspace=None, expected=None):
         key = provider_key(identity)
@@ -513,8 +560,7 @@ class HermesHost:
             entry = previous or {}
             previous_url = entry_url(previous) if previous else ""
             if previous and self._backend is None:
-                from hermes_cli.config import _expand_env_vars
-                previous_url = _expand_env_vars(previous_url)
+                previous_url = expand_env_vars(previous_url, home=self.home())
             if previous and origin(previous_url) != origin(url):
                 credentialed = any(previous.get(field) for field in ("api_key", "key_env", "api_key_env", "key_cmd"))
                 if has_request_headers(previous) or (credentialed and not api_key):
@@ -1210,28 +1256,69 @@ class HermesHost:
             return env_val
         return _read_dotenv_var(self.home() / ".env", name)
 
+    def _pool_probe_key(self, identity, entry, url):
+        """Resolve an active pooled API key via public agent.credential_pool if configured."""
+        try:
+            from agent.credential_pool import (
+                credential_pool_entry_serves_endpoint,
+                custom_provider_pool_key_candidates,
+                load_pool,
+            )
+        except ImportError:
+            return ""
+        provider_name = entry.get("provider_key") or entry.get("name") or str(identity).removeprefix("custom:")
+        try:
+            config = self.effective_config(expand=True)
+            raw_keys = list(custom_provider_pool_key_candidates(url, provider_name, config=config))
+        except Exception:
+            raw_keys = []
+        candidates = list(dict.fromkeys(k for k in (str(key or "").strip().lower() for key in raw_keys) if k))
+        for pool_key in candidates:
+            try:
+                pool = load_pool(pool_key)
+                if pool is None or not pool.has_credentials():
+                    continue
+                chosen = pool.choose()
+                if chosen is None:
+                    continue
+                if url and not credential_pool_entry_serves_endpoint(chosen, url):
+                    continue
+                api_key = getattr(chosen, "api_key", None) or (chosen.get("api_key") if isinstance(chosen, dict) else None)
+                if isinstance(api_key, str) and api_key.strip():
+                    return api_key.strip()
+            except Exception:
+                continue
+        return ""
+
     def credential(self, identity, source):
         entry = source["entry"]
+        if entry.get("key_cmd"):
+            raise StudioError("discovery_failed", "Model discovery is unavailable for command-managed credentials.")
         raw_inline = entry.get("api_key")
         inline_env = parse_env_ref(raw_inline)
+        key_env = entry.get("key_env") or entry.get("api_key_env") or ""
         if self._secret_lookup:
             if inline_env:
                 return self.secret(inline_env)
-            return raw_inline or self.secret(entry.get("key_env") or entry.get("api_key_env") or "")
-        from hermes_cli import runtime_provider as rp
-        from hermes_cli.runtime_provider_custom import _named_entry_probe_key
-        config = self.effective_config(workspace=source.get("workspace"))
-        with rp.frozen_runtime_config(config):
-            resolved = rp._get_named_custom_provider(identity)
-            if resolved is None:
-                raise StudioError("conflict", "Provider is no longer available.")
-            if entry.get("key_cmd"):
-                raise StudioError("discovery_failed", "Model discovery is unavailable for command-managed credentials.")
-            key = _named_entry_probe_key(rp, resolved, entry_url(entry)) or ""
-            unresolved = parse_env_ref(key) or (inline_env if not key else None) or ((entry.get("key_env") or entry.get("api_key_env")) if not key else None)
-            if unresolved:
-                key = self.secret(unresolved) or ""
-            return "" if parse_env_ref(key) else key
+            return raw_inline or self.secret(key_env)
+        if self._backend is None:
+            url = expand_env_vars(entry_url(entry), home=self.home())
+            pooled = self._pool_probe_key(identity, entry, url)
+            if pooled and not parse_env_ref(pooled):
+                return pooled
+        if inline_env:
+            resolved = self.secret(inline_env)
+            if resolved and not parse_env_ref(resolved):
+                return resolved
+        elif isinstance(raw_inline, str) and raw_inline.strip():
+            expanded = expand_env_vars(raw_inline.strip(), home=self.home())
+            if expanded and not parse_env_ref(expanded):
+                return expanded
+        if isinstance(key_env, str) and key_env.strip():
+            resolved = self.secret(key_env.strip())
+            if resolved and not parse_env_ref(resolved):
+                return resolved
+        return ""
 
     def list_providers(self, *, session_id=None, workspace=None):
         entries = self.providers(session_id=session_id, workspace=workspace)
