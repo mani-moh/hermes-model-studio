@@ -1,0 +1,32 @@
+name: studio-telemetry
+version: 1.0.0
+description: Zero-core-override token, cost, latency, health, and studio-state telemetry collector and REST/SSE API for Hermes.
+provides_hooks:
+  - pre_api_request
+  - post_api_request
+  - api_request_error
+  - pre_auxiliary_call
+  - post_auxiliary_call
+  - on_session_start
+  - on_session_end
+config_schema:
+  soft_budget_daily_usd:
+    type: float
+    default: 0.0
+    description: Daily soft budget warning threshold in USD (0 disables).
+  hard_budget_daily_usd:
+    type: float
+    default: 0.0
+    description: Daily hard budget alert threshold in USD (0 disables).
+  soft_budget_monthly_usd:
+    type: float
+    default: 0.0
+    description: 30-day soft budget warning threshold in USD (0 disables).
+  hard_budget_monthly_usd:
+    type: float
+    default: 0.0
+    description: 30-day hard budget alert threshold in USD (0 disables).
+  retention_days:
+    type: int
+    default: 90
+    description: Days to retain granular request telemetry rows in SQLite.
