@@ -701,3 +701,387 @@ test("TelemetryView filters rows by provider/model text and BoardView filters co
   assert.doesNotMatch(boardText, /Finished task/);
   assert.match(boardText, /Clear filters/);
 });
+
+test("mapApiUrlToPluginRestPath maps allowlisted API prefixes and rejects unknown or partial-boundary paths", async () => {
+  const bridge = await bundleToCjs("src/sdk-bridge.ts");
+
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/studio-telemetry/overview?window=24h"),
+    "/proxy/telemetry/overview?window=24h",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/studio-telemetry/approvals/appr-1/approve"),
+    "/proxy/telemetry/approvals/appr-1/approve",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/kanban/board?board=hermes-model-studio"),
+    "/proxy/kanban/board?board=hermes-model-studio",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/kanban/tasks/t_1/comments?board=default"),
+    "/proxy/kanban/tasks/t_1/comments?board=default",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/model-studio/rpc"),
+    "/proxy/model-studio/rpc",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/plugins/model-studio/rpc?debug=1"),
+    "/proxy/model-studio/rpc?debug=1",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/analytics/usage?days=7"),
+    "/proxy/analytics/usage?days=7",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/analytics/usage"),
+    "/proxy/analytics/usage",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/logs?lines=250"),
+    "/proxy/logs?lines=250",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/logs"),
+    "/proxy/logs",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/dashboard/plugins/rescan"),
+    "/proxy/plugins/rescan",
+  );
+  assert.equal(
+    bridge.mapApiUrlToPluginRestPath("/api/dashboard/plugins/rescan?force=1"),
+    "/proxy/plugins/rescan?force=1",
+  );
+
+  // Negative / boundary cases
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/plugins/studio-telemetry/"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/plugins/studio-telemetry-other/overview"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/plugins/kanban-other/board"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/plugins/model-studio/rpc2"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/analytics/usage2"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/logs2"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/dashboard/plugins/rescanning"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("/api/unknown/route"), null);
+  assert.equal(bridge.mapApiUrlToPluginRestPath("https://example.com/api/logs"), null);
+});
+
+test("createDesktopFetchJSON delegates to ctx.rest with parsed JSON bodies and blocks fetch on non-HTTP origins", async () => {
+  const bridge = await bundleToCjs("src/sdk-bridge.ts");
+
+  const restCalls = [];
+  let fetchCalls = 0;
+  const stubFetch = async (url, init) => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({ viaFetch: true, url, method: init?.method ?? "GET" }),
+      text: async () => "",
+    };
+  };
+
+  const fetcher = bridge.createDesktopFetchJSON(
+    async (mappedPath, opts) => {
+      restCalls.push({ mappedPath, opts });
+      return { ok: true, mappedPath, opts };
+    },
+    { fetchImpl: stubFetch, getProtocol: () => "file:" },
+  );
+
+  // GET omits body
+  const boardRes = await fetcher("/api/plugins/kanban/board?board=hermes-model-studio");
+  assert.equal(boardRes.ok, true);
+  assert.equal(restCalls.length, 1);
+  assert.equal(restCalls[0].mappedPath, "/proxy/kanban/board?board=hermes-model-studio");
+  assert.deepEqual(restCalls[0].opts, { method: "GET" });
+  assert.equal(Object.hasOwn(restCalls[0].opts, "body"), false);
+
+  // POST parses JSON string body back to JS object for ctx.rest
+  await fetcher("/api/plugins/model-studio/rpc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method: "bridgeHealth", input: { probe: true } }),
+  });
+  assert.equal(restCalls[1].mappedPath, "/proxy/model-studio/rpc");
+  assert.deepEqual(restCalls[1].opts, {
+    method: "POST",
+    body: { method: "bridgeHealth", input: { probe: true } },
+  });
+
+  // PATCH & PUT parse JSON bodies cleanly
+  await fetcher("/api/plugins/kanban/tasks/t_1?board=default", {
+    method: "PATCH",
+    body: JSON.stringify({ priority: 95 }),
+  });
+  assert.deepEqual(restCalls[2], {
+    mappedPath: "/proxy/kanban/tasks/t_1?board=default",
+    opts: { method: "PATCH", body: { priority: 95 } },
+  });
+
+  await fetcher("/api/plugins/studio-telemetry/budgets", {
+    method: "PUT",
+    body: JSON.stringify({ soft_daily_usd: 20, hard_daily_usd: 60 }),
+  });
+  assert.deepEqual(restCalls[3], {
+    mappedPath: "/proxy/telemetry/budgets",
+    opts: { method: "PUT", body: { soft_daily_usd: 20, hard_daily_usd: 60 } },
+  });
+
+  // Unmapped route fails closed without falling back to fetch
+  await assert.rejects(() => fetcher("/api/not-allowlisted"), /Unsupported Desktop REST route/);
+  assert.equal(fetchCalls, 0);
+
+  // Without ctx.rest on file:// origin -> fails closed and never invokes fetch
+  const fileOriginNoRest = bridge.createDesktopFetchJSON(undefined, {
+    fetchImpl: stubFetch,
+    getProtocol: () => "file:",
+  });
+  await assert.rejects(() => fileOriginNoRest("/api/logs?lines=10"), /non-HTTP origin/);
+  assert.equal(fetchCalls, 0);
+
+  // Without ctx.rest on https:// origin -> cleanly falls back to fetch
+  const httpsFallback = bridge.createDesktopFetchJSON(undefined, {
+    fetchImpl: stubFetch,
+    getProtocol: () => "https:",
+  });
+  const fbRes = await httpsFallback("/api/logs?lines=10");
+  assert.equal(fbRes.viaFetch, true);
+  assert.equal(fbRes.url, "/api/logs?lines=10");
+  assert.equal(fetchCalls, 1);
+
+  // Desktop bundle must never reference window.hermesDesktop
+  const desktopSource = fs.readFileSync(path.join(pluginRoot, "desktop/plugin.js"), "utf8");
+  assert.doesNotMatch(desktopSource, /hermesDesktop/);
+});
+
+test("desktop-entry register(ctx) wires ctx.rest proxy and suppresses SSE on file:// origin", async () => {
+  const esbuild = loadEsbuild();
+  const result = await esbuild.build({
+    absWorkingDir: pluginRoot,
+    entryPoints: ["src/desktop-entry.ts"],
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    target: "es2022",
+    external: ["react", "@hermes/plugin-sdk"],
+    plugins: [
+      {
+        name: "raw-css-test",
+        setup(build) {
+          build.onResolve({ filter: /\.css\?raw$/ }, (args) => ({
+            path: args.path,
+            namespace: "raw-css-test",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "raw-css-test" }, () => ({
+            contents: "export default '';",
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+  const react = createMockReact();
+  const effectCleanups = [];
+  const reactStub = {
+    createElement: react.createElement,
+    Fragment: react.Fragment,
+    ...react.hooks,
+    useEffect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === "function") effectCleanups.push(cleanup);
+    },
+  };
+  const sdkStub = {
+    ROUTES_AREA: "routes",
+    SIDEBAR_NAV_AREA: "sidebar",
+    PALETTE_AREA: "palette",
+    host: { notify() {}, navigate() {} },
+  };
+  const mod = { exports: {} };
+  const fn = new Function("require", "module", "exports", result.outputFiles[0].text);
+  fn(
+    (id) => {
+      if (id === "react") return reactStub;
+      if (id === "@hermes/plugin-sdk") return sdkStub;
+      return createRequire(import.meta.url)(id);
+    },
+    mod,
+    mod.exports,
+  );
+  const plugin = mod.exports.default;
+  assert.equal(typeof mod.exports.mapApiUrlToPluginRestPath, "function");
+
+  const restCalls = [];
+  const contributions = [];
+  const disposers = [];
+  const ctx = {
+    source: "desktop",
+    marker: "ctx-bound",
+    register(c) {
+      contributions.push(c);
+      return () => {};
+    },
+    onDispose(cb) {
+      disposers.push(cb);
+    },
+    async rest(restPath, opts) {
+      assert.equal(this.marker, "ctx-bound", "ctx.rest must retain its ctx binding");
+      restCalls.push({ restPath, opts });
+      return {};
+    },
+  };
+
+  const prevWindow = globalThis.window;
+  const prevEventSource = globalThis.EventSource;
+  const prevFetch = globalThis.fetch;
+  let rawFetchCalls = 0;
+  let esCalls = 0;
+  try {
+    globalThis.window = { location: { protocol: "file:" } };
+    globalThis.fetch = async () => {
+      rawFetchCalls += 1;
+      throw new Error("Raw fetch must not be called in Desktop mode");
+    };
+    globalThis.EventSource = class NoSseInDesktop {
+      constructor() {
+        esCalls += 1;
+      }
+    };
+
+    plugin.register(ctx);
+    const routeContrib = contributions.find((c) => c.area === "routes");
+    assert.ok(routeContrib, "Desktop plugin must register ROUTES_AREA contribution");
+
+    const tree = routeContrib.render();
+    const text = renderTreeText(tree);
+    // Allow initial loadSnapshot microtasks to dispatch
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(rawFetchCalls, 0, "Raw fetch() must never be called when ctx.rest is available");
+    assert.equal(esCalls, 0, "EventSource must never be opened in Desktop mode");
+    assert.ok(restCalls.length > 0, "Snapshot load must route through ctx.rest");
+    assert.ok(
+      restCalls.every((c) => c.restPath.startsWith("/proxy/")),
+      "All Desktop REST calls must route through /proxy/*",
+    );
+    const rpcCall = restCalls.find((c) => c.restPath === "/proxy/model-studio/rpc");
+    assert.ok(rpcCall, "Model Studio RPC call must be proxied");
+    assert.equal(rpcCall.opts.method, "POST");
+    assert.equal(typeof rpcCall.opts.body, "object", "JSON body must be parsed to an object for ctx.rest");
+    assert.match(text, /Desktop REST/);
+  } finally {
+    for (const cleanup of effectCleanups) cleanup();
+    for (const dispose of disposers) dispose();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevEventSource === undefined) delete globalThis.EventSource;
+    else globalThis.EventSource = prevEventSource;
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+  }
+});
+
+test("SSE is suppressed on non-HTTP origins and in Desktop mode with calm Desktop REST polling badge", async () => {
+  const clientMod = await bundleToCjs("src/api/client.ts");
+  const appMod = await bundleToCjs("src/components/CommandCenterApp.ts");
+
+  // 1. Non-HTTP window.location.protocol (file:) suppresses global EventSource when no custom EventSourceCtor is injected
+  const prevWindow = globalThis.window;
+  const prevEventSource = globalThis.EventSource;
+  let globalEventSourceCalls = 0;
+  let timerCalls = 0;
+  try {
+    globalThis.window = { location: { protocol: "file:" } };
+    globalThis.EventSource = class ThrowingEventSource {
+      constructor() {
+        globalEventSourceCalls += 1;
+        throw new Error("EventSource must not be opened on file://");
+      }
+    };
+
+    const statuses = [];
+    const handle = clientMod.createTelemetryStream({
+      window: "24h",
+      setTimeoutFn: () => {
+        timerCalls += 1;
+        return 1;
+      },
+      onStatus: (s) => statuses.push(s),
+      onEvent: () => {},
+    });
+
+    assert.equal(globalEventSourceCalls, 0, "EventSource must never be constructed on file://");
+    assert.equal(timerCalls, 0, "No reconnect timer may be scheduled when SSE is suppressed");
+    assert.equal(statuses.at(-1).state, "fallback");
+    assert.equal(statuses.at(-1).lastError, null);
+    handle.reconnectNow();
+    assert.equal(globalEventSourceCalls, 0, "reconnectNow must remain suppressed on file://");
+    handle.stop();
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevEventSource === undefined) delete globalThis.EventSource;
+    else globalThis.EventSource = prevEventSource;
+  }
+
+  // 2. Explicit disabled flag suppresses even an injected EventSourceCtor
+  let injectedCalls = 0;
+  const disabledStatuses = [];
+  const disabledHandle = clientMod.createTelemetryStream({
+    window: "24h",
+    disabled: true,
+    EventSourceCtor: class ShouldNotRun {
+      constructor() {
+        injectedCalls += 1;
+      }
+    },
+    onStatus: (s) => disabledStatuses.push(s),
+    onEvent: () => {},
+  });
+  assert.equal(injectedCalls, 0);
+  assert.equal(disabledStatuses.at(-1).state, "fallback");
+  assert.equal(disabledStatuses.at(-1).lastError, null);
+  disabledHandle.stop();
+
+  // 3. CommandCenterApp with streamDisabled: true renders calm Desktop REST polling badge and never opens EventSource
+  const react = createMockReact();
+  const effectCleanups = [];
+  const prevEsForApp = globalThis.EventSource;
+  let appEventSourceCalls = 0;
+  try {
+    globalThis.EventSource = class ShouldNotOpenInDesktop {
+      constructor() {
+        appEventSourceCalls += 1;
+      }
+    };
+    appMod.setRuntimeBridge({
+      createElement: react.createElement,
+      Fragment: react.Fragment,
+      ...react.hooks,
+      useEffect(fn) {
+        const cleanup = fn();
+        if (typeof cleanup === "function") effectCleanups.push(cleanup);
+      },
+      fetchJSON: async () => ({}),
+      streamDisabled: true,
+      notify: () => {},
+    });
+    const snap = { ...appMod.createInitialSnapshot("24h"), loading: false };
+    const tree = appMod.CommandCenterApp({ initialTab: "roster", initialSnapshot: snap });
+    const text = renderTreeText(tree);
+    const badge = findNode(tree, (n) => n.type === "button" && n.props?.className?.includes("scc-live-badge"));
+
+    assert.equal(appEventSourceCalls, 0, "CommandCenterApp must not open EventSource when streamDisabled is true");
+    assert.ok(badge, "Live status badge button must be rendered");
+    assert.equal(badge.props["data-sse-state"], "polling");
+    assert.match(text, /Desktop REST/);
+    assert.doesNotMatch(text, /SSE Reconnecting/);
+  } finally {
+    for (const cleanup of effectCleanups) cleanup();
+    if (prevEsForApp === undefined) delete globalThis.EventSource;
+    else globalThis.EventSource = prevEsForApp;
+  }
+});

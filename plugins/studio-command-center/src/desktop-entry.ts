@@ -7,9 +7,15 @@ import {
   type HermesPlugin,
   type PluginContext,
 } from "@hermes/plugin-sdk";
-import { setRuntimeBridge } from "./sdk-bridge.ts";
+import {
+  createDesktopFetchJSON,
+  mapApiUrlToPluginRestPath,
+  setRuntimeBridge,
+} from "./sdk-bridge.ts";
 import { CommandCenterApp } from "./components/CommandCenterApp.ts";
 import commandCenterCss from "./styles/command-center.css?raw";
+
+export { createDesktopFetchJSON, mapApiUrlToPluginRestPath };
 
 const ROUTE_PATH = "/studio-command-center";
 const STYLE_ELEMENT_ID = "scc-desktop-styles";
@@ -29,22 +35,6 @@ function ensureStylesInjected(): () => void {
   };
 }
 
-async function desktopFetchJSON<T = unknown>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    ...init,
-    headers: {
-      Accept: "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`${res.status}: ${text || res.statusText}`);
-  }
-  return (await res.json()) as T;
-}
-
 function DesktopCommandCenterPage() {
   return React.createElement(
     "div",
@@ -58,6 +48,9 @@ const plugin: HermesPlugin = {
   name: "Studio Command Center",
   description: "Live specialist roster, interactive Kanban & Oracle bridge health board, cost & telemetry console, and operator action center.",
   register(ctx: PluginContext) {
+    const desktopFetchJSON = createDesktopFetchJSON(
+      typeof ctx.rest === "function" ? ctx.rest.bind(ctx) : undefined,
+    );
     setRuntimeBridge({
       createElement: (type, props, ...children) => React.createElement(type, props, ...(children as React.ReactNode[])),
       Fragment: React.Fragment,
@@ -67,6 +60,7 @@ const plugin: HermesPlugin = {
       useCallback: React.useCallback,
       useRef: React.useRef,
       fetchJSON: desktopFetchJSON,
+      streamDisabled: true,
       notify: (message, kind) => {
         host.notify?.({ kind, message });
       },

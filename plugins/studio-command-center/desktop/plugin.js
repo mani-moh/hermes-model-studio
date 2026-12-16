@@ -8,6 +8,82 @@ import {
 } from "@hermes/plugin-sdk";
 
 // src/sdk-bridge.ts
+var PLUGIN_REST_PREFIX_MAPPINGS = [
+  { from: "/api/plugins/studio-telemetry/", to: "/proxy/telemetry/", requireSlash: true },
+  { from: "/api/plugins/kanban/", to: "/proxy/kanban/", requireSlash: true },
+  { from: "/api/plugins/model-studio/rpc", to: "/proxy/model-studio/rpc", requireSlash: false },
+  { from: "/api/analytics/usage", to: "/proxy/analytics/usage", requireSlash: false },
+  { from: "/api/logs", to: "/proxy/logs", requireSlash: false },
+  { from: "/api/dashboard/plugins/rescan", to: "/proxy/plugins/rescan", requireSlash: false }
+];
+function mapApiUrlToPluginRestPath(url) {
+  if (typeof url !== "string" || !url.startsWith("/")) return null;
+  for (const mapping of PLUGIN_REST_PREFIX_MAPPINGS) {
+    if (!url.startsWith(mapping.from)) continue;
+    const rest = url.slice(mapping.from.length);
+    if (mapping.requireSlash) {
+      if (!rest) return null;
+      return `${mapping.to}${rest}`;
+    }
+    if (rest === "" || rest.startsWith("?") || rest.startsWith("/")) {
+      return `${mapping.to}${rest}`;
+    }
+  }
+  return null;
+}
+function parseJsonRequestBody(rawBody) {
+  if (rawBody === void 0 || rawBody === null) return void 0;
+  if (typeof rawBody === "string") {
+    if (!rawBody.trim()) return void 0;
+    try {
+      return JSON.parse(rawBody);
+    } catch {
+      return rawBody;
+    }
+  }
+  return rawBody;
+}
+function isHttpOriginProtocol(protocol) {
+  return typeof protocol === "string" && /^https?:$/i.test(protocol);
+}
+function createDesktopFetchJSON(restFn, options = {}) {
+  const getProtocol = options.getProtocol ?? (() => typeof window !== "undefined" && window.location?.protocol ? window.location.protocol : null);
+  return async function desktopFetchJSON(url, init) {
+    if (typeof restFn === "function") {
+      const mappedPath = mapApiUrlToPluginRestPath(url);
+      if (!mappedPath) {
+        throw new Error(`Unsupported Desktop REST route: ${url}`);
+      }
+      const method = (init?.method ?? "GET").toUpperCase();
+      const parsedBody = parseJsonRequestBody(init?.body);
+      const restOptions = parsedBody !== void 0 ? { method, body: parsedBody } : { method };
+      return restFn(mappedPath, restOptions);
+    }
+    const protocol = getProtocol();
+    if (!isHttpOriginProtocol(protocol)) {
+      throw new Error(
+        `Desktop SDK ctx.rest is unavailable on non-HTTP origin (${protocol ?? "unknown"}) for ${url}`
+      );
+    }
+    const fetchImpl = options.fetchImpl ?? (typeof fetch === "function" ? fetch : void 0);
+    if (!fetchImpl) {
+      throw new Error(`fetch is unavailable for ${url}`);
+    }
+    const res = await fetchImpl(url, {
+      credentials: "same-origin",
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...init?.headers ?? {}
+      }
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`${res.status}: ${text || res.statusText}`);
+    }
+    return await res.json();
+  };
+}
 var activeBridge = null;
 function setRuntimeBridge(bridge) {
   activeBridge = bridge;
@@ -817,7 +893,9 @@ function computeReconnectDelayMs(attempt, options = {}) {
   return Math.max(100, Math.round(raw + (rng() * 2 - 1) * spread));
 }
 function createTelemetryStream(options) {
-  const EventSourceImpl = options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? EventSource : void 0);
+  const nonHttpOrigin = !options.EventSourceCtor && typeof window !== "undefined" && Boolean(window.location?.protocol) && !/^https?:$/.test(window.location.protocol);
+  const streamSuppressed = Boolean(options.disabled) || nonHttpOrigin;
+  const EventSourceImpl = streamSuppressed ? void 0 : options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? EventSource : void 0);
   const scheduleTimeout = options.setTimeoutFn ?? setTimeout;
   const cancelTimeout = options.clearTimeoutFn ?? clearTimeout;
   const now = options.nowFn ?? Date.now;
@@ -825,11 +903,11 @@ function createTelemetryStream(options) {
   let es = null;
   let retryTimer = null;
   let status = {
-    state: EventSourceImpl ? "connecting" : "unsupported",
+    state: streamSuppressed ? "fallback" : EventSourceImpl ? "connecting" : "unsupported",
     attempt: 0,
     nextRetryAt: null,
     lastEventAt: null,
-    lastError: EventSourceImpl ? null : "EventSource unavailable in runtime"
+    lastError: streamSuppressed ? null : EventSourceImpl ? null : "EventSource unavailable in runtime"
   };
   const emit = (next) => {
     status = next;
@@ -897,6 +975,16 @@ function createTelemetryStream(options) {
   };
   const connect = () => {
     if (stopped) return;
+    if (streamSuppressed) {
+      emit({
+        state: "fallback",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: status.lastEventAt,
+        lastError: null
+      });
+      return;
+    }
     if (!EventSourceImpl) {
       emit({
         state: "unsupported",
@@ -3243,6 +3331,7 @@ function CommandCenterApp(props) {
   const toastTimer = useRef(null);
   const streamRef = useRef(null);
   const lastSseRefreshRef = useRef(0);
+  const streamDisabled = Boolean(getRuntimeBridge().streamDisabled) || typeof window !== "undefined" && Boolean(window.location?.protocol) && !/^https?:$/.test(window.location.protocol);
   const client = useMemo(() => {
     const fetcher = props?.fetchJSON ?? getRuntimeBridge().fetchJSON;
     return new CommandCenterClient(fetcher);
@@ -3316,6 +3405,29 @@ function CommandCenterApp(props) {
       return;
     }
     const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
+    if (streamDisabled) {
+      streamRef.current?.stop();
+      streamRef.current = null;
+      const restFallbackStatus = {
+        state: "fallback",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: null,
+        lastError: null
+      };
+      setSnapshot((prev) => ({
+        ...prev,
+        sseStatus: restFallbackStatus,
+        streamState: deriveStreamState(
+          false,
+          restFallbackStatus,
+          prev.warnings.length > 0 && prev.tasks.length === 0
+        )
+      }));
+      return () => {
+        clearInterval(timer);
+      };
+    }
     const stream = createTelemetryStream({
       window: telemetryWindow,
       onStatus: (nextStatus) => {
@@ -3343,7 +3455,7 @@ function CommandCenterApp(props) {
       stream.stop();
       if (streamRef.current === stream) streamRef.current = null;
     };
-  }, [paused, props?.disablePolling, telemetryWindow, refresh]);
+  }, [paused, props?.disablePolling, streamDisabled, telemetryWindow, refresh]);
   useEffect(() => {
     if (activeTab === "operator") {
       void loadLogs();
@@ -3476,20 +3588,26 @@ function CommandCenterApp(props) {
   const openTasksCount = snapshot.tasks.filter((t) => t.status !== "done").length;
   const effectiveStreamState = paused ? "paused" : snapshot.streamState;
   const sseAttempt = snapshot.sseStatus?.attempt ?? 0;
-  const streamLabel = effectiveStreamState === "paused" ? "Paused" : effectiveStreamState === "sse" ? "SSE Live" : effectiveStreamState === "connecting" ? "SSE Connecting\u2026" : effectiveStreamState === "reconnecting" ? sseAttempt > 0 ? `SSE Reconnecting (#${sseAttempt})` : "SSE Reconnecting\u2026" : effectiveStreamState === "degraded" ? "Degraded" : "Live 10s";
-  const retryEtaSec = effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt ? Math.max(1, Math.ceil((snapshot.sseStatus.nextRetryAt - Date.now()) / 1e3)) : null;
+  const streamLabel = effectiveStreamState === "paused" ? "Paused" : effectiveStreamState === "sse" ? "SSE Live" : effectiveStreamState === "connecting" ? "SSE Connecting\u2026" : effectiveStreamState === "reconnecting" ? sseAttempt > 0 ? `SSE Reconnecting (#${sseAttempt})` : "SSE Reconnecting\u2026" : effectiveStreamState === "degraded" ? "Degraded" : streamDisabled ? "Desktop REST" : "Live 10s";
+  const retryEtaSec = !streamDisabled && effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt ? Math.max(1, Math.ceil((snapshot.sseStatus.nextRetryAt - Date.now()) / 1e3)) : null;
   const streamTooltipParts = [];
-  if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
-  if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  if (streamDisabled) {
+    streamTooltipParts.push("Desktop REST polling (10s interval)");
+  } else {
+    if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
+    if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  }
   if (snapshot.lastUpdatedAt) streamTooltipParts.push(`Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}`);
-  streamTooltipParts.push(paused ? "Click to resume live updates" : "Click to reconnect SSE stream now");
+  streamTooltipParts.push(
+    paused ? "Click to resume live updates" : streamDisabled ? "Click to refresh now" : "Click to reconnect SSE stream now"
+  );
   const streamTooltip = streamTooltipParts.join(" \xB7 ");
   const handleLiveBadgeClick = () => {
     if (paused) {
       setPaused(false);
       return;
     }
-    if (streamRef.current) {
+    if (!streamDisabled && streamRef.current) {
       streamRef.current.reconnectNow();
       showToast("Reconnecting SSE telemetry stream\u2026", "info");
     } else {
@@ -3542,7 +3660,7 @@ function CommandCenterApp(props) {
             className: "scc-live-badge scc-live-badge-btn",
             "data-sse-state": effectiveStreamState,
             title: streamTooltip,
-            "aria-label": `${streamLabel} \u2014 ${paused ? "resume updates" : "reconnect SSE"}`,
+            "aria-label": `${streamLabel} \u2014 ${paused ? "resume updates" : streamDisabled ? "refresh now" : "reconnect SSE"}`,
             onClick: handleLiveBadgeClick
           },
           h("span", { className: "scc-pulse-dot", "data-state": effectiveStreamState }),
@@ -3700,21 +3818,6 @@ function ensureStylesInjected() {
     if (existing) existing.remove();
   };
 }
-async function desktopFetchJSON(url, init) {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    ...init,
-    headers: {
-      Accept: "application/json",
-      ...init?.headers ?? {}
-    }
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`${res.status}: ${text || res.statusText}`);
-  }
-  return await res.json();
-}
 function DesktopCommandCenterPage() {
   return React.createElement(
     "div",
@@ -3727,6 +3830,9 @@ var plugin = {
   name: "Studio Command Center",
   description: "Live specialist roster, interactive Kanban & Oracle bridge health board, cost & telemetry console, and operator action center.",
   register(ctx) {
+    const desktopFetchJSON = createDesktopFetchJSON(
+      typeof ctx.rest === "function" ? ctx.rest.bind(ctx) : void 0
+    );
     setRuntimeBridge({
       createElement: (type, props, ...children) => React.createElement(type, props, ...children),
       Fragment: React.Fragment,
@@ -3736,6 +3842,7 @@ var plugin = {
       useCallback: React.useCallback,
       useRef: React.useRef,
       fetchJSON: desktopFetchJSON,
+      streamDisabled: true,
       notify: (message, kind) => {
         host.notify?.({ kind, message });
       },
@@ -3773,5 +3880,7 @@ var plugin = {
 };
 var desktop_entry_default = plugin;
 export {
-  desktop_entry_default as default
+  createDesktopFetchJSON,
+  desktop_entry_default as default,
+  mapApiUrlToPluginRestPath
 };

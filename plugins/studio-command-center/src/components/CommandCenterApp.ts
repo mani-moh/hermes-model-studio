@@ -159,6 +159,12 @@ export function CommandCenterApp(props?: {
   const streamRef = useRef<TelemetryStreamHandle | null>(null);
   const lastSseRefreshRef = useRef<number>(0);
 
+  const streamDisabled =
+    Boolean(getRuntimeBridge().streamDisabled) ||
+    (typeof window !== "undefined" &&
+      Boolean(window.location?.protocol) &&
+      !/^https?:$/.test(window.location.protocol));
+
   const client = useMemo(() => {
     const fetcher = props?.fetchJSON ?? getRuntimeBridge().fetchJSON;
     return new CommandCenterClient(fetcher);
@@ -238,6 +244,29 @@ export function CommandCenterApp(props?: {
       return;
     }
     const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
+    if (streamDisabled) {
+      streamRef.current?.stop();
+      streamRef.current = null;
+      const restFallbackStatus: SseStatus = {
+        state: "fallback",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: null,
+        lastError: null,
+      };
+      setSnapshot((prev) => ({
+        ...prev,
+        sseStatus: restFallbackStatus,
+        streamState: deriveStreamState(
+          false,
+          restFallbackStatus,
+          prev.warnings.length > 0 && prev.tasks.length === 0,
+        ),
+      }));
+      return () => {
+        clearInterval(timer);
+      };
+    }
     const stream = createTelemetryStream({
       window: telemetryWindow,
       onStatus: (nextStatus) => {
@@ -265,7 +294,7 @@ export function CommandCenterApp(props?: {
       stream.stop();
       if (streamRef.current === stream) streamRef.current = null;
     };
-  }, [paused, props?.disablePolling, telemetryWindow, refresh]);
+  }, [paused, props?.disablePolling, streamDisabled, telemetryWindow, refresh]);
 
   useEffect(() => {
     if (activeTab === "operator") {
@@ -423,16 +452,28 @@ export function CommandCenterApp(props?: {
               : "SSE Reconnecting…"
             : effectiveStreamState === "degraded"
               ? "Degraded"
-              : "Live 10s";
+              : streamDisabled
+                ? "Desktop REST"
+                : "Live 10s";
   const retryEtaSec =
-    effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt
+    !streamDisabled && effectiveStreamState === "reconnecting" && snapshot.sseStatus?.nextRetryAt
       ? Math.max(1, Math.ceil((snapshot.sseStatus.nextRetryAt - Date.now()) / 1000))
       : null;
   const streamTooltipParts: string[] = [];
-  if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
-  if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  if (streamDisabled) {
+    streamTooltipParts.push("Desktop REST polling (10s interval)");
+  } else {
+    if (snapshot.sseStatus?.lastError) streamTooltipParts.push(snapshot.sseStatus.lastError);
+    if (retryEtaSec != null) streamTooltipParts.push(`Next SSE retry in ~${retryEtaSec}s`);
+  }
   if (snapshot.lastUpdatedAt) streamTooltipParts.push(`Updated ${formatRelativeTime(snapshot.lastUpdatedAt)}`);
-  streamTooltipParts.push(paused ? "Click to resume live updates" : "Click to reconnect SSE stream now");
+  streamTooltipParts.push(
+    paused
+      ? "Click to resume live updates"
+      : streamDisabled
+        ? "Click to refresh now"
+        : "Click to reconnect SSE stream now",
+  );
   const streamTooltip = streamTooltipParts.join(" · ");
 
   const handleLiveBadgeClick = () => {
@@ -440,7 +481,7 @@ export function CommandCenterApp(props?: {
       setPaused(false);
       return;
     }
-    if (streamRef.current) {
+    if (!streamDisabled && streamRef.current) {
       streamRef.current.reconnectNow();
       showToast("Reconnecting SSE telemetry stream…", "info");
     } else {
@@ -497,7 +538,7 @@ export function CommandCenterApp(props?: {
             className: "scc-live-badge scc-live-badge-btn",
             "data-sse-state": effectiveStreamState,
             title: streamTooltip,
-            "aria-label": `${streamLabel} — ${paused ? "resume updates" : "reconnect SSE"}`,
+            "aria-label": `${streamLabel} — ${paused ? "resume updates" : streamDisabled ? "refresh now" : "reconnect SSE"}`,
             onClick: handleLiveBadgeClick,
           },
           h("span", { className: "scc-pulse-dot", "data-state": effectiveStreamState }),

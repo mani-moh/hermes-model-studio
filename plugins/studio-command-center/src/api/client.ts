@@ -737,6 +737,7 @@ export interface TelemetryStreamOptions {
   readonly window: TelemetryWindow;
   readonly onEvent: (eventType: string, data: unknown) => void;
   readonly onStatus: (status: SseStatus) => void;
+  readonly disabled?: boolean;
   readonly baseDelayMs?: number;
   readonly maxDelayMs?: number;
   readonly jitterRatio?: number;
@@ -754,8 +755,15 @@ export interface TelemetryStreamHandle {
 }
 
 export function createTelemetryStream(options: TelemetryStreamOptions): TelemetryStreamHandle {
-  const EventSourceImpl =
-    options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+  const nonHttpOrigin =
+    !options.EventSourceCtor &&
+    typeof window !== "undefined" &&
+    Boolean(window.location?.protocol) &&
+    !/^https?:$/.test(window.location.protocol);
+  const streamSuppressed = Boolean(options.disabled) || nonHttpOrigin;
+  const EventSourceImpl = streamSuppressed
+    ? undefined
+    : options.EventSourceCtor ?? (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
   const scheduleTimeout = options.setTimeoutFn ?? setTimeout;
   const cancelTimeout = options.clearTimeoutFn ?? clearTimeout;
   const now = options.nowFn ?? Date.now;
@@ -764,11 +772,11 @@ export function createTelemetryStream(options: TelemetryStreamOptions): Telemetr
   let es: EventSourceLike | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let status: SseStatus = {
-    state: EventSourceImpl ? "connecting" : "unsupported",
+    state: streamSuppressed ? "fallback" : EventSourceImpl ? "connecting" : "unsupported",
     attempt: 0,
     nextRetryAt: null,
     lastEventAt: null,
-    lastError: EventSourceImpl ? null : "EventSource unavailable in runtime",
+    lastError: streamSuppressed ? null : EventSourceImpl ? null : "EventSource unavailable in runtime",
   };
 
   const emit = (next: SseStatus) => {
@@ -843,6 +851,16 @@ export function createTelemetryStream(options: TelemetryStreamOptions): Telemetr
 
   const connect = () => {
     if (stopped) return;
+    if (streamSuppressed) {
+      emit({
+        state: "fallback",
+        attempt: 0,
+        nextRetryAt: null,
+        lastEventAt: status.lastEventAt,
+        lastError: null,
+      });
+      return;
+    }
     if (!EventSourceImpl) {
       emit({
         state: "unsupported",
