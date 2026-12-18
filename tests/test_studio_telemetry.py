@@ -989,6 +989,10 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
                 self.addCleanup(svc_prof_only.close)
                 self.assertFalse(svc_prof_only.vault_status()["available"])
                 self.assertEqual(svc_prof_only.pricing.lookup("claude-opus-4-6", provider="anthropic").source, "official_docs_snapshot")
+                # Windows may canonicalize TemporaryDirectory paths to their 8.3 form;
+                # close SQLite handles before the TemporaryDirectory cleanup runs.
+                svc_prof_only.close()
+                svc.close()
 
                 # Default mode checks profile_home before hermes_root and plugin_data_dir
                 prof_ms = isolated_prof / "plugin-data" / "model-studio"
@@ -1014,8 +1018,9 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
                 with patch.dict("os.environ", {"HERMES_HOME": str(isolated_prof)}, clear=False):
                     default_reader = HermesStateReader()
                     default_paths = default_reader._model_studio_keys_paths()
-                    self.assertEqual(default_paths[0], prof_ms / "keys.json")
-                    self.assertLess(default_paths.index(prof_ms / "keys.json"), default_paths.index(global_ms / "keys.json"))
+                    profile_keys = prof_ms.resolve() / "keys.json"
+                    self.assertEqual(default_paths[0], profile_keys)
+                    self.assertLess(default_paths.index(profile_keys), default_paths.index(global_ms / "keys.json"))
 
     def test_approvals_endpoint_reads_kanban_review_and_blocked_items_readonly(self):
         from fastapi import FastAPI
