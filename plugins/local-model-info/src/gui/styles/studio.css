@@ -798,6 +798,20 @@ th[aria-sort="descending"] .ms-sort-icon {
   gap: 4px;
 }
 
+.ms-quick-test-result {
+  max-width: 240px;
+  margin-top: 3px;
+  margin-left: auto;
+  color: var(--ms-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ms-quick-test-result.is-error {
+  color: var(--ms-danger-fg);
+}
+
 /* Inspector Drawer */
 .ms-drawer {
   width: 356px;

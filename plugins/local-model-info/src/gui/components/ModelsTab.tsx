@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
+import { StudioRpc } from "../../shared/rpc.js";
 import type { EnrichedModel, ExplorerFilters, TaskPreset } from "../../shared/types.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { selectModelInComposer } from "../services/selection.js";
@@ -11,6 +12,13 @@ import { VerificationBadge } from "./VerificationBadge.js";
 
 const ROW_HEIGHT = 46;
 const OVERSCAN = 12;
+const QUICK_TEST_PROMPT = "Reply with exactly OK.";
+const QUICK_TEST_MAX_OUTPUT_TOKENS = 12;
+const QUICK_TEST_TIMEOUT_MS = 15_000;
+
+type QuickTestResult =
+  | { readonly status: "running"; readonly text?: never }
+  | { readonly status: "success" | "error"; readonly text: string };
 
 function formatCompactContext(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -46,6 +54,7 @@ export function ModelsTab(props: {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportHeight, setViewportHeight] = createSignal(560);
   const [sortStatusText, setSortStatusText] = createSignal("");
+  const [quickTestResults, setQuickTestResults] = createSignal<Record<string, QuickTestResult>>({});
 
   let tableWrapEl: HTMLDivElement | undefined;
   let searchEl: HTMLInputElement | undefined;
@@ -56,6 +65,54 @@ export function ModelsTab(props: {
   const currency = () => filters().currency || "USD";
   const benchmark = () => filters().benchmark || DEFAULT_BENCHMARK;
   const groupedMode = () => Boolean(filters().groupByModel);
+  const quickTestAvailable = () => props.session.server.id.startsWith("hermes:");
+
+  async function runQuickTest(model: EnrichedModel) {
+    const ref = modelRef(model);
+    const controller = new AbortController();
+    const started = Date.now();
+    const timer = setTimeout(() => controller.abort(), QUICK_TEST_TIMEOUT_MS);
+    setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "running" } }));
+    try {
+      const rpcClient = props.session.server.client.rpc(StudioRpc) as any;
+      const result = await rpcClient.generateText(
+        {
+          prompt: QUICK_TEST_PROMPT,
+          maxOutputTokens: QUICK_TEST_MAX_OUTPUT_TOKENS,
+          model: { providerID: model.providerID, id: model.id },
+        },
+        { location: { directory: props.session.directory }, signal: controller.signal },
+      );
+      if (result?.ok === true && typeof result.text === "string") {
+        const metrics = result.metrics;
+        const completionTokens = Number.isFinite(metrics?.completionTokens)
+          ? Math.max(0, metrics.completionTokens)
+          : Math.max(1, Math.ceil(result.text.length / 4));
+        const elapsedSeconds = Math.max(0.001, (Date.now() - started) / 1000);
+        const tokensPerSecond = Number.isFinite(metrics?.tokensPerSecond)
+          ? metrics.tokensPerSecond
+          : completionTokens / elapsedSeconds;
+        const source = metrics?.tokenCountSource === "estimated" ? "estimated tokens" : "tokens";
+        setQuickTestResults((previous) => ({
+          ...previous,
+          [ref]: { status: "success", text: `${completionTokens} ${source} · ${Math.round(tokensPerSecond)} t/s avg` },
+        }));
+      } else {
+        const status = Number.isFinite(result?.error?.status) ? `HTTP ${result.error.status}: ` : "";
+        const detail = typeof result?.error?.detail === "string"
+          ? result.error.detail
+          : "The selected model did not complete the quick test.";
+        setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "error", text: `${status}${detail}` } }));
+      }
+    } catch {
+      const detail = controller.signal.aborted
+        ? `Timed out after ${QUICK_TEST_TIMEOUT_MS / 1000}s. No fallback model was tried.`
+        : "Quick test request failed before a provider response. Check Studio and gateway status.";
+      setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "error", text: detail } }));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   const canonicalGroups = createMemo(() =>
     groupedMode()
@@ -1179,6 +1236,18 @@ export function ModelsTab(props: {
                         </td>
                         <td style={{ "text-align": "right" }} onClick={(e) => e.stopPropagation()}>
                           <div class="ms-row-actions">
+                            <Show when={quickTestAvailable()}>
+                              <button
+                                type="button"
+                                class="ms-btn ms-btn-ghost ms-btn-sm"
+                                aria-label={`Quick test ${model.name}`}
+                                title="Send one tiny, output-capped request to this exact model"
+                                disabled={quickTestResults()[rowRef]?.status === "running"}
+                                onClick={() => void runQuickTest(model)}
+                              >
+                                {quickTestResults()[rowRef]?.status === "running" ? "…" : "Test"}
+                              </button>
+                            </Show>
                             <button
                               type="button"
                               class="ms-btn ms-btn-ghost ms-btn-sm"
@@ -1213,6 +1282,16 @@ export function ModelsTab(props: {
                               {applyingRef() === rowRef ? "Applying…" : "Use"}
                             </button>
                           </div>
+                          <Show when={quickTestResults()[rowRef]}>
+                            {(result) => (
+                              <div
+                                class={result().status === "error" ? "ms-quick-test-result is-error" : "ms-quick-test-result"}
+                                role={result().status === "error" ? "alert" : "status"}
+                              >
+                                {result().text}
+                              </div>
+                            )}
+                          </Show>
                         </td>
                       </tr>
                       <Show when={isExpanded() && group()}>

@@ -19,6 +19,7 @@ ERROR_DETAILS = {
     "timeout": "Provider request timed out or was cancelled. Retry when the provider is available.",
     "auth_failed": "Provider authentication failed. Check its local credentials.",
     "not_found": "Model not found on the provider. Refresh models and check the selection.",
+    "output_limit_unsupported": "This route cannot enforce the quick-test output cap, so no request was sent.",
     "server_error": "Upstream provider server error. Retry later.",
     "unsupported_parameter": "Unsupported parameter in the generation request. Check the provider's supported settings.",
 }
@@ -33,6 +34,7 @@ _HINTS = (
     ("timeout", r"timeout|timed out|abort|cancel"),
     ("auth_failed", r"unauthoriz|invalid.*key|authentication|forbidden"),
     ("not_found", r"not found|does not exist|unknown model"),
+    ("output_limit_unsupported", r"selected route cannot enforce an output limit"),
     ("unsupported_parameter", r"unsupported.*parameter|unknown.*parameter|unrecognized.*parameter|parameter.*not supported"),
     ("server_error", r"bad gateway|service unavailable|overloaded"),
 )

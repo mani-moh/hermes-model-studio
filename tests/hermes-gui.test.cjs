@@ -62,6 +62,30 @@ test('Hermes search accepts the displayed provider/model identifier', async t =>
   assert.equal(rows().length, 0);
 });
 
+test('Models tab quick test uses a bounded probe and shows TPS or a useful failure detail', async t => {
+  const results = [
+    { ok: true, text: 'OK', metrics: { completionTokens: 2, tokensPerSecond: 20, tokenCountSource: 'provider' } },
+    { ok: false, error: { status: 401, detail: 'Provider authentication failed. Check its local credentials.' } },
+  ];
+  const h = await createHermesHarness({ rpc: { generateText: async () => results.shift() } });
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  await click(button(dialog, 'Quick test Fixture X'));
+  await until(() => dialog.textContent.includes('20 t/s'));
+  const testCall = h.calls.find(call => call.params?.method === 'generateText');
+  assert.deepEqual(testCall.params.input.model, { providerID: 'p', id: 'x' });
+  assert.equal(testCall.params.input.maxOutputTokens, 12);
+  assert.ok(testCall.params.input.prompt.length <= 40, 'Quick probe prompt must stay tiny');
+  await click(button(dialog, 'Quick test Fixture X'));
+  await until(() => dialog.textContent.includes('Provider authentication failed'));
+});
+
 test('installed acceptance requires working search and clicks only a visible matching row', async t => {
   const fs = require('node:fs');
   const vm = require('node:vm');

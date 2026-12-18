@@ -1,6 +1,8 @@
 """One exact Hermes call. The owning process enforces cancellation and the wall clock."""
 from __future__ import annotations
 import copy
+import math
+import time
 
 from .errors import StudioError, generation_failure
 from .host import EFFORTS, route_url
@@ -18,6 +20,13 @@ def generate_once(job, *, resolver=None, builder=None):
     client = None
     try:
         model = job["model"]
+        max_output_tokens = job.get("maxOutputTokens")
+        if max_output_tokens is not None and (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or not 1 <= max_output_tokens <= 32
+        ):
+            raise ValueError("invalid max_output_tokens")
         provider, model_id = model["providerID"], model["id"]
         model_config = job.get("modelConfig", {})
         runtime = job.get("runtime", {})
@@ -43,7 +52,8 @@ def generate_once(job, *, resolver=None, builder=None):
 
         def generate(with_system=False):
             messages = ([{"role": "system", "content": "Follow the user's request directly."}] if with_system else []) + [{"role": "user", "content": job["prompt"]}]
-            kwargs = builder(provider, model_id, messages, timeout=45, reasoning_config=reasoning, base_url=runtime.get("base_url"))
+            kwargs = builder(provider, model_id, messages, timeout=45, reasoning_config=reasoning,
+                             base_url=runtime.get("base_url"), max_tokens=max_output_tokens)
             built = kwargs
             kwargs = _merge_kwargs(kwargs, runtime.get("request_overrides", {}))
             if runtime.get("extra_headers"):
@@ -64,14 +74,46 @@ def generate_once(job, *, resolver=None, builder=None):
                         kwargs.setdefault("extra_body", {})[key] = built["extra_body"][key]
                     elif "extra_body" in kwargs:
                         kwargs["extra_body"].pop(key, None)
+            output_limit_applied = False
+            if max_output_tokens is not None:
+                token_keys = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                builder_token_key = next((key for key in token_keys if key in built), None)
+                if builder_token_key is None:
+                    raise ValueError("unsupported parameter: selected route cannot enforce an output limit")
+                for key in token_keys:
+                    if key != builder_token_key:
+                        kwargs.pop(key, None)
+                configured_limit = kwargs.get(builder_token_key)
+                if isinstance(configured_limit, int) and not isinstance(configured_limit, bool):
+                    kwargs[builder_token_key] = min(configured_limit, max_output_tokens)
+                else:
+                    kwargs[builder_token_key] = max_output_tokens
+                output_limit_applied = True
             # The selected route and effort outrank imported static settings.
             kwargs["model"] = model_id
+            started = time.perf_counter()
             response = client.chat.completions.create(**kwargs)
+            elapsed = max(time.perf_counter() - started, 0.001)
             choices = getattr(response, "choices", None)
             if not choices:
                 raise ValueError("Provider response has no choices")
             text = getattr(getattr(choices[0], "message", None), "content", None)
-            return {"ok": True, "text": text if isinstance(text, str) else None}
+            usage = getattr(response, "usage", None)
+            completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else getattr(usage, "completion_tokens", None)
+            provider_usage = isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool) and completion_tokens >= 0
+            if not provider_usage:
+                completion_tokens = max(1, math.ceil(len(text) / 4)) if isinstance(text, str) and text else 0
+            return {
+                "ok": True,
+                "text": text if isinstance(text, str) else None,
+                "metrics": {
+                    "elapsedMs": max(1, round(elapsed * 1000)),
+                    "completionTokens": completion_tokens,
+                    "tokensPerSecond": round(completion_tokens / elapsed, 1),
+                    "tokenCountSource": "provider" if provider_usage else "estimated",
+                    "outputLimitApplied": output_limit_applied,
+                },
+            }
         try:
             return generate()
         except Exception as first:

@@ -7,6 +7,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "hermes
 
 
 class GenerationTests(unittest.TestCase):
+    def test_quick_probe_caps_output_and_returns_measured_token_speed(self):
+        from studio.generation import generate_once
+        calls = []
+        def create(**kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="OK"))],
+                usage=types.SimpleNamespace(completion_tokens=2),
+            )
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        builder_calls = []
+        def build(*args, **kwargs):
+            builder_calls.append(kwargs)
+            return {"model": "one", "messages": args[2], "max_tokens": kwargs["max_tokens"]}
+        result = generate_once({
+            "prompt": "Reply with exactly OK.",
+            "maxOutputTokens": 12,
+            "model": {"providerID": "custom:mixed", "id": "one"},
+            "runtime": {"request_overrides": {"max_tokens": 64}},
+        }, resolver=lambda *args, **kwargs: (client, "one"), builder=build)
+        self.assertTrue(result["ok"])
+        self.assertEqual(builder_calls[0]["max_tokens"], 12)
+        self.assertEqual(calls[0]["max_tokens"], 12)
+        self.assertEqual(result["metrics"]["completionTokens"], 2)
+        self.assertGreater(result["metrics"]["tokensPerSecond"], 0)
+
+    def test_quick_probe_refuses_routes_that_cannot_enforce_its_output_cap(self):
+        from studio.generation import generate_once
+        calls = []
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(
+            create=lambda **kwargs: calls.append(kwargs),
+        )))
+        result = generate_once({
+            "prompt": "Reply with exactly OK.",
+            "maxOutputTokens": 12,
+            "model": {"providerID": "custom:mixed", "id": "one"},
+            "runtime": {},
+        }, resolver=lambda *args, **kwargs: (client, "one"), builder=lambda *args, **kwargs: {"model": "one"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["hint"], "output_limit_unsupported")
+        self.assertEqual(result["error"]["detail"], "This route cannot enforce the quick-test output cap, so no request was sent.")
+        self.assertEqual(calls, [], "An unbounded probe must never be sent")
+
     def test_exact_model_effort_and_private_request_extras_reach_original_builder(self):
         from studio.generation import generate_once
         calls = []
@@ -23,7 +66,9 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(kwargs["reasoning_config"], {"enabled": True, "effort": "xhigh"})
             return {"model": model, "messages": messages, "extra_body": {"kept": 1, "reasoning": {"effort": "xhigh"}}}
         result = generate_once({"prompt": "probe", "model": {"providerID": "custom:mixed", "id": "one", "variant": "xhigh"}, "runtime": {"api_mode": "codex_responses", "base_url": "https://example.test/v1", "api_key": "private-key", "request_overrides": {"extra_body": {"custom": "body"}}}, "modelConfig": {"extra_headers": {"X-Private": "secret"}}}, resolver=resolve, builder=build)
-        self.assertEqual(result, {"ok": True, "text": "probe answer"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["text"], "probe answer")
+        self.assertEqual(result["metrics"]["tokenCountSource"], "estimated")
         self.assertEqual(calls[0]["model"], "one")
         self.assertEqual(calls[0]["extra_body"], {"kept": 1, "reasoning": {"effort": "xhigh"}, "custom": "body"})
         self.assertEqual(calls[0]["extra_headers"], {"X-Private": "secret"})

@@ -62,7 +62,16 @@ export const StudioRpc = Rpc.define({
     catalog: rpc.methods.catalog,
     analysis: rpc.methods.analysis,
     connectAnalysis: rpc.methods.connectAnalysis,
-    generateText: rpc.methods.generateText,
+    generateText: {
+      input: {
+        ...rpc.methods.generateText.input,
+        properties: {
+          ...rpc.methods.generateText.input.properties,
+          maxOutputTokens: { type: "integer", minimum: 1, maximum: 32 },
+        },
+      },
+      output: rpc.methods.generateText.output,
+    },
     modelEndpointSet: {
       input: {
         type: "object",
