@@ -1,71 +1,59 @@
-# OpenCode Model Studio
+# Model Studio for Hermes
 
-A desktop plugin for browsing models, managing providers, comparing published metadata, and running behavioral model checks in OpenCode.
+Browse models, manage providers, compare metadata, choose API endpoints, and run manual behavioral model checks in **Hermes Desktop and Webapp**.
 
-The first numbered release is **v1.0.0**. Download the built plugin from [GitHub Releases](https://github.com/mani-moh/opencode-model-studio/releases) and follow the [installation guide](docs/INSTALL.md). Fingerprinting measures behavioral similarity; it does not prove the identity of a remote model.
+**v1.1.0 is an unpublished experimental development version.** The actual-chat routing adapter still fails Hermes' no-core-overrides admission check. See [installation](docs/INSTALL_HERMES.md), [verification and blockers](docs/HERMES_VERIFICATION.md), [delivery issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1), and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2).
 
-Release checks (2026-12-11): build, typecheck and **114/114 tests pass with no skips**, including current GUI interaction and extracted-package import checks. Runtime dependency audit: zero findings. The development tree retains 16 moderate and 1 high affected package; see the [audit and exposure analysis](docs/DEPENDENCY_AUDIT.md). Generation failures return fixed actionable explanations and validated metadata. See [release evidence](docs/RELEASE_1.0.0.md), [redaction evidence](docs/ERROR_REDACTION_VERIFICATION.md) and [endpoint evidence](docs/ENDPOINT_VERIFICATION.md).
+## Features
 
-## Current capabilities
+- Model search, filters, ranking, favorites, comparison, CSV export, pricing and workload costs.
+- Provider management and cached discovery, with credentials retained on the backend.
+- Per-model Responses, Chat Completions, provider default, and automatic endpoint selection from existing explicit metadata. Detection adds zero requests or generated tokens.
+- Reasoning variants, manual Dubias/CCFingerprint checks, optional experimental style classification, and route-bound verification history.
+- Optional Artificial Analysis integration with a separate credential.
+- Inspector, settings, side panel, command palette, keyboard shortcuts and composer controls.
 
-- Model search, filtering, favorites, comparison, selection and CSV export.
-- Provider management with comment-preserving configuration edits and cached model discovery.
-- Per-model Responses/Chat Completions selection and automatic protocol hints from existing discovery metadata, with zero additional detection requests or generated tokens.
-- Dubias numerical fingerprints, CCFingerprint knowledge/capability checks, and an optional experimental style classifier.
-- Verification history, settings, inspector, composer controls and side panel.
-- Optional Artificial Analysis integration using a separate user-supplied credential.
+Behavioral similarity does not prove remote model identity. Pricing, capabilities, availability, and verification are distinct signals. Automatic free-model checking and its queue/settings have been removed; historical evidence remains readable.
 
-Model identity, capability, provider availability and pricing are different signals. A reference-bank match estimates similarity among candidates in that bank. Provider metadata and response envelopes are claims from the endpoint. Neither is independent proof of model identity.
+## Install and develop
 
-## Development
-
-See the [changelog](CHANGELOG.md) for release history. In the model inspector, **API endpoint** offers Automatic, Responses, Chat Completions and Provider default. Automatic preserves explicit model configuration and uses only unambiguous discovery metadata. [Behavior and limits](docs/ENDPOINT_VERIFICATION.md).
-
-The current dependency lock targets OpenCode plugin SDK 2.5.1. Other desktop versions have not been established as compatible.
+Follow the [Hermes installation and recovery guide](docs/INSTALL_HERMES.md). A remote agent needs the backend on its host and a matching frontend on the PC running native Desktop; hosted Webapp serves its frontend itself. An unbuilt source checkout is not an installable package.
 
 ```powershell
-cd plugins/local-model-info
-npm ci
-npm run typecheck
-npm run build
-cd ../..
-node --test tests/opencode-model-studio.test.mjs
-node --test tests/opencode-model-endpoints.test.mjs tests/opencode-model-info.test.mjs
-# Complete synthetic suite, including GUI and release packaging:
-node --test tests/*.test.mjs tests/*.test.cjs
+npm ci --prefix plugins/local-model-info
+npm run build --prefix plugins/local-model-info
+npm run typecheck --prefix plugins/local-model-info
+node --test tests/hermes-core.test.mjs tests/hermes-gui.test.cjs tests/hermes-gui-cancellation.test.cjs tests/hermes-release.test.mjs tests/opencode-model-*.test.mjs tests/opencode-aa.test.mjs tests/opencode-model-explorer.test.cjs tests/opencode-model-info-explorer.test.cjs
+python -m unittest discover -s tests -p 'test_hermes_*.py'
+python -B tests/hermes-integration-migration.py
 ```
 
-Use that build command only in a checkout that is not loaded by OpenCode. For a loaded development directory, build outside the watched directory:
+The default build produces the native Hermes core, contract and frontend. Shared source remains under `plugins/local-model-info`; shared regression filenames retain historical prefixes. Native CI covers Linux and Windows. Real acceptance requires official Doctor/admission checks and usable UI on Hermes Desktop and Webapp.
 
-```powershell
-cd plugins/local-model-info
-powershell -ExecutionPolicy Bypass -File scripts/safe-build.ps1 -NoSwap
-```
+The final-review fix wave passes 126 native/shared tests, 66 backend tests with four real-host skips, 20 migration fixtures, and native build/typecheck. HTTP manual probes retain their verification binding; native Save/Refresh preserve raw environment references; missing terminal-`:free` limits inherit independent maxima. Installed acceptance remains partial/pending; older installed hashes do not certify this source. The separate local legacy context hotfix is a scoped exception, not renewed OpenCode support. See the [evidence record](docs/HERMES_VERIFICATION.md) for provenance and limits.
 
-Omit `-NoSwap` only when ready to install the build. Installation can interrupt active plugin sessions. The installer replaces individual files with the server bundle written last; the complete update is not atomic. Backups and a log-based rollback attempt are available, but recovery through an interrupted agent session is not guaranteed.
-
-After building in an unwatched checkout, add the absolute `plugins/local-model-info` directory to the `plugins` array in your global OpenCode configuration to load the desktop plugin. Preserve your other configuration entries. See the [OpenCode plugin guide](https://opencode.ai/docs/build/plugins).
+From committed, reviewed source, stage an unpublished native archive with `node scripts/package-release.mjs <output-directory>`. Verify `SHA256SUMS` and extracted `release.json` hashes. Do not publish while Hermes acceptance gates remain open.
 
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `plugins/local-model-info/src/server` | Provider management, metadata, generation RPC and storage |
-| `plugins/local-model-info/src/gui` | Current desktop interface and verifier clients |
-| `plugins/local-model-info/src/shared` | Contracts, scoring and reference data |
-| `plugins/local-model-info/scripts` | Staged build, installation and rollback |
-| `tests/opencode-model-studio.test.mjs` | Current unified regression suite |
-| `docs/IMPROVEMENT_PLAN.md` | Proposed priorities, acceptance criteria and ongoing workflow |
-| `docs/BASELINE_VERIFICATION.md` | Fresh-clone checks, historical failures and dependency audit |
+| `plugins/hermes-model-studio` | Native Python service, registration, generated core/frontend |
+| `plugins/local-model-info/src/hermes` | Hermes UI/host adapter and bundled core entry point |
+| `plugins/local-model-info/src/gui` | Shared views and manual verification clients |
+| `plugins/local-model-info/src/server` | Reused metadata, discovery, provider and storage logic |
+| `plugins/local-model-info/src/shared` | Contracts, scoring, reference data and explorer logic |
+| `scripts/build-hermes.mjs` | Native build, independent of the legacy embed |
+| `docs/HERMES_VERIFICATION.md` | Installed evidence and remaining limitations |
 
-Primary-source [fingerprinting research](docs/fingerprinting-research-2026-12-11.md) compares downloadable catalog contents, request budgets, licensing and limits. It corrects the earlier assumption that another catalog offers a proven cheap exact-identity replacement.
+## Unsupported legacy OpenCode mode
 
-Root JavaScript/CJS implementation files and several older tests are retained for migration review. They are not the source of truth for the current GUI. The plugin-local README contains historical material; use this document for current build instructions.
+OpenCode integration and the Hermes-in-OpenCode embed are retained as **unsupported legacy mode**. They do not define Hermes behavior or block a Hermes release. Published v1.0.0 assets, tags and Git history remain unchanged.
 
-Release numbering starts at 1.0.0, replacing the historical private package label 2.0.0. The Studio title displays the package version. Compatible fixes increment the patch version, features increment the minor version, and incompatible changes increment the major version. Every published release has a Git tag, changelog entry, source revision, file hashes and archive checksum; see [release preparation](docs/INSTALL.md#build-and-verify-a-release-from-source).
+Use `npm run build:legacy --prefix plugins/local-model-info` explicitly for legacy artifacts. Use `node scripts/package-release.mjs <output-directory> --legacy` to package the legacy Studio plugin. The separate embed output stays at `plugins/hermes-tab/gui-experimental.cjs`. See [legacy installation](docs/INSTALL.md). Optional migration/delegation tools are retained and never run automatically on installation.
 
-## Privacy and publication
+## Privacy and research
 
-Local OpenCode configuration, credentials, backups, captured browser fixtures and individual fingerprint captures are excluded from this repository. Credentials must remain on the server and go only to the configured provider. Public research data downloads must never receive provider credentials.
+Never commit credentials, live configuration, captured conversations or private verification captures. Credentials go only to the configured provider; public research downloads must never receive them. Source-host evidence retains its provenance and cannot certify an untested Hermes route.
 
-See [security guidance](SECURITY.md), [contributing](CONTRIBUTING.md), and [third-party notices](THIRD_PARTY_NOTICES.md). Public visibility does not change third-party license terms.
+Read [security guidance](SECURITY.md), [contributing](CONTRIBUTING.md), [third-party notices](THIRD_PARTY_NOTICES.md), and [changelog](CHANGELOG.md). Historical release reports describe their original target and revision.

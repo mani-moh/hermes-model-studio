@@ -34,13 +34,47 @@ test('ambiguous prices are kept as reported and metadata cannot reflect credenti
   assert.ok(!json.includes(secret));
   assert.ok(!json.includes('authorization'));
   assert.ok(!json.includes('settings'));
-  assert.match(json, /<script>/);
+  assert.ok(!json.includes('<script>'), 'non-allowlisted remote fields are not shipped in metadata');
 });
 
 test('all credential field spellings are removed while numeric token limits remain', async () => {
   const { sanitize } = await load();
   const value = sanitize({ api_token: 'private-one', token: 'private-two', auth: 'private-three', nested: { apiToken: 'private-four', token: 42, max_tokens: 1000 } });
   assert.equal(JSON.stringify(value), '{"nested":{"token":42,"max_tokens":1000}}');
+});
+
+test('sanitize keeps discovery model records as objects past the display budget while redacting secrets', async () => {
+  const { sanitize } = await load();
+  assert.equal(typeof sanitize, 'function', 'sanitize is not implemented');
+  const secret = 'fixture-discovery-secret-abcdef';
+  const models = Array.from({ length: 150 }, (_, i) => ({
+    id: `model-${i}`, name: `model-${i}`, endpoint: 'responses',
+    capabilities: { tools: true, input: ['text', 'image'], output: ['text'] },
+    api_key: secret, description: `${secret} ${'y'.repeat(9000)}`,
+  }));
+  const out = sanitize({ nativeModels: models, rawById: Object.fromEntries(models.map(m => [m.id, { id: m.id, api_key: secret, api_type: 'responses' }])) }, [secret]);
+  assert.equal(out.nativeModels.length, 150);
+  assert.ok(out.nativeModels.every(m => m && typeof m === 'object' && typeof m.id === 'string'));
+  assert.equal(out.nativeModels[149].id, 'model-149');
+  assert.equal(JSON.stringify(out).includes(secret), false);
+  assert.equal(out.nativeModels[0].api_key, undefined);
+  assert.ok(out.nativeModels[0].description.length <= 4096);
+  assert.equal(out.rawById['model-149'].api_type, 'responses');
+  assert.equal(JSON.stringify(out).includes('[Additional metadata omitted]'), false);
+});
+
+test('sanitize still marks omitted display blobs, but model records never become sentinel strings', async () => {
+  const { sanitize } = await load();
+  const display = sanitize({ large: Array(100).fill('X'.repeat(12000)) });
+  assert.match(JSON.stringify(display), /Additional metadata omitted/);
+  let deep = { api_key: 'hidden-fixture-secret' };
+  for (let i = 0; i < 8; i++) deep = { deep };
+  const nested = sanitize({ nativeModels: [{ id: 'm', blob: deep, api_key: 'hidden-fixture-secret' }] }, ['hidden-fixture-secret']);
+  assert.equal(nested.nativeModels.length, 1);
+  assert.equal(typeof nested.nativeModels[0], 'object');
+  assert.equal(nested.nativeModels[0].id, 'm');
+  assert.ok(!JSON.stringify(nested).includes('hidden-fixture-secret'));
+  assert.equal(JSON.stringify(nested).includes('[Additional nesting omitted]'), false);
 });
 
 test('reported currency is validated and conflicts remain unknown instead of becoming USD', async () => {
@@ -81,7 +115,29 @@ test('TokenHarbor explicitly priced per-million fields retain zero and cache pri
   assert.equal(row.price.input, 0);
   assert.equal(row.price.output, 15);
   assert.equal(row.price.currency, 'USD');
-  assert.equal(row.metadata.pricing.cache_read_usd_per_1m, 0.3);
+  assert.equal(row.metadata.pricing, undefined, 'pricing is extracted to row.price, not repeated in slim metadata');
+});
+
+test('identity metadata ships only short plain strings for the three identity fields', async () => {
+  const { normalizeModel } = await load();
+  assert.equal(typeof normalizeModel, 'function');
+  const row = normalizeModel({ id: 'x', providerID: 'p' }, {}, {
+    canonical_slug: 'vendor/x', artificial_analysis_id: 'aa-x', canonical_model_id: 'vendor/x',
+    tool_call: true, api_key: 'hidden-fixture-secret', private_nested: { secret: 'also-hidden' },
+  });
+  assert.equal(row.metadata.canonical_slug, 'vendor/x');
+  assert.equal(row.metadata.artificial_analysis_id, 'aa-x');
+  assert.equal(row.metadata.canonical_model_id, 'vendor/x');
+  assert.equal(row.metadata.tool_call, true);
+  assert.ok(!JSON.stringify(row).includes('hidden-fixture-secret'));
+  assert.ok(!JSON.stringify(row).includes('also-hidden'));
+
+  const invalid = normalizeModel({ id: 'x', providerID: 'p' }, {}, {
+    canonical_slug: 42, artificial_analysis_id: '   ', canonical_model_id: 'y'.repeat(300),
+  });
+  assert.equal(invalid.metadata.canonical_slug, undefined);
+  assert.equal(invalid.metadata.artificial_analysis_id, undefined);
+  assert.equal(invalid.metadata.canonical_model_id, undefined);
 });
 
 test('endpoint reads retain quota headers, reject redirects, errors and oversized responses', async t => {

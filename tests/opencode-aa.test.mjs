@@ -114,9 +114,11 @@ test('new AA authentication and tier cannot inherit another request cache after 
   assert.deepEqual(fresh.models, []); assert.deepEqual((await client.get({})).models, []);
 });
 
-test('v3 performance nulls remain unknown with consistent metric provenance', async () => {
+test('v3 performance nulls remain unknown; raw performance blocks are not shipped', async () => {
   const { normalizeAA } = await load();
   const [model] = normalizeAA({ data: [{ id: 'x', slug: 'x', performance_v3: { mean_output_tokens_per_second: null, mean_time_to_first_token_seconds: 2 }, performance: { median_output_tokens_per_second: 90 } }] });
   assert.equal(model.speed, null); assert.equal(model.latency, 2);
-  assert.equal(model.performanceSource, 'Performance v3 mean');
+  // Slim wire shape: scalar speed/latency only, no raw blocks.
+  assert.equal(model.performance, undefined); assert.equal(model.performanceSource, undefined);
+  assert.equal(model.benchmarkCosts, undefined); assert.equal(model.pricing, undefined);
 });

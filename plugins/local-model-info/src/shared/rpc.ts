@@ -62,7 +62,16 @@ export const StudioRpc = Rpc.define({
     catalog: rpc.methods.catalog,
     analysis: rpc.methods.analysis,
     connectAnalysis: rpc.methods.connectAnalysis,
-    generateText: rpc.methods.generateText,
+    generateText: {
+      input: {
+        ...rpc.methods.generateText.input,
+        properties: {
+          ...rpc.methods.generateText.input.properties,
+          maxOutputTokens: { type: "integer", minimum: 1, maximum: 32 },
+        },
+      },
+      output: rpc.methods.generateText.output,
+    },
     modelEndpointSet: {
       input: {
         type: "object",
@@ -72,6 +81,20 @@ export const StudioRpc = Rpc.define({
           mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions"] },
         },
         required: ["providerID", "modelID", "mode"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    // Lazy per-model endpoint resolution: the inspector asks for one model
+    // instead of the catalog shipping endpoint info for every row.
+    endpointResolve: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          modelID: { type: "string", minLength: 1, maxLength: 1024 },
+        },
+        required: ["providerID", "modelID"],
         additionalProperties: false,
       },
       output: { type: "object" },
@@ -87,10 +110,123 @@ export const StudioRpc = Rpc.define({
           providerID: { type: "string", maxLength: 128 },
           baseURL: { type: "string", minLength: 1, maxLength: 2048 },
           apiKey: { type: "string", maxLength: 8192 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
         },
         required: ["baseURL"],
         additionalProperties: false,
       },
+      output: { type: "object" },
+    },
+    providerKeyAdd: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          label: { type: "string", minLength: 1, maxLength: 80 },
+          apiKey: { type: "string", minLength: 1, maxLength: 8192 },
+          scope: { type: "string", enum: ["global", "project"] },
+          activate: { type: "boolean" },
+        },
+        required: ["providerID", "label", "apiKey"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeySelect: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "keyId"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyRemove: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          keyId: { type: "string", minLength: 1, maxLength: 128 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "keyId"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeysImport: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          entries: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string", minLength: 1, maxLength: 80 },
+                apiKey: { type: "string", minLength: 1, maxLength: 8192 },
+              },
+              required: ["label", "apiKey"],
+              additionalProperties: false,
+            },
+          },
+          scope: { type: "string", enum: ["global", "project"] },
+          activateFirst: { type: "boolean" },
+        },
+        required: ["providerID", "entries"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeysTestAll: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          baseURL: { type: "string", minLength: 1, maxLength: 2048 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyRotate: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          reason: { type: "string", enum: ["manual", "auth_failed", "billing_required", "rate_limited", "error"] },
+          cooldownSeconds: { type: "number", minimum: 0, maximum: 86400 },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerKeyPolicySet: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          rotation: { type: "string", enum: ["manual", "failover", "round-robin"] },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "rotation"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    bridgeHealth: {
+      input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" },
     },
     providerSave: {
@@ -104,8 +240,22 @@ export const StudioRpc = Rpc.define({
           scope: { type: "string", enum: ["global", "project"] },
           overwrite: { type: "boolean" },
           discover: { type: "boolean" },
+          apiMode: { type: "string", enum: ["auto", "responses", "chat-completions", "anthropic-messages"] },
         },
         required: ["providerID", "baseURL"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    providerEndpointSet: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          apiMode: { type: "string", enum: ["auto", "responses", "chat-completions", "anthropic-messages"] },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["providerID", "apiMode"],
         additionalProperties: false,
       },
       output: { type: "object" },
@@ -210,14 +360,35 @@ export const StudioRpc = Rpc.define({
         type: "object",
         properties: {
           aaUsePro: { type: "boolean" },
-          autoVerifyFree: { type: "boolean" },
-          autoVerifyConcurrency: { type: "number" },
-          autoVerifyStaleDays: { type: "number" },
-          autoVerifyAllowConfigZero: { type: "boolean" },
           universalReasoningEfforts: { type: "boolean" },
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          aaMatch: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              id: { type: "string", maxLength: 512 },
+            },
+            required: ["providerID", "modelID", "id"],
+            additionalProperties: false,
+          },
+          aaMatchBatch: {
+            type: "array",
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: "object",
+              properties: {
+                providerID: { type: "string", minLength: 1, maxLength: 128 },
+                modelID: { type: "string", minLength: 1, maxLength: 1024 },
+                id: { type: "string", maxLength: 512 },
+              },
+              required: ["providerID", "modelID", "id"],
+              additionalProperties: false,
+            },
+          },
         },
         additionalProperties: false,
       },

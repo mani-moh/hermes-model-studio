@@ -1,6 +1,7 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, capabilities, metrics, modelRef } from "../../shared/explorer.js";
+import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, metrics, modelRef } from "../../shared/explorer.js";
+import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import type { ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
@@ -22,7 +23,23 @@ export function ModelInspector(props: {
   const [selecting, setSelecting] = createSignal(false);
   const [savingEndpoint, setSavingEndpoint] = createSignal(false);
   const [endpointError, setEndpointError] = createSignal("");
-  const endpoint = () => props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint ?? props.model.endpoint;
+  const [aaPanelOpen, setAaPanelOpen] = createSignal(false);
+  const [aaFilter, setAaFilter] = createSignal("");
+  const [aaPending, setAaPending] = createSignal("");
+  const [aaSaving, setAaSaving] = createSignal(false);
+  const [aaError, setAaError] = createSignal("");
+  const [switchingKey, setSwitchingKey] = createSignal(false);
+  // Catalog rows no longer ship endpoint info; resolve lazily (memoized in store).
+  // Falls back to a freshly-fetched catalog row (post-save refresh) when present.
+  const [resolvedEndpoint, setResolvedEndpoint] = createSignal<import("../../shared/endpoints.js").ModelEndpointInfo | null>(null);
+  createEffect(() => {
+    const m = props.model;
+    let live = true;
+    void props.store.resolveEndpoint(m).then((info) => { if (live && info) setResolvedEndpoint(info); });
+    return () => { live = false; };
+  });
+  const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
+    props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
   const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : "Unknown";
 
   const ref = () => modelRef(props.model);
@@ -31,26 +48,145 @@ export function ModelInspector(props: {
   const isFav = () => props.store.favorites().includes(ref());
   const isCompared = () => props.store.compared().includes(ref());
 
+  // Reset per-row choices only when the row itself changes; a settings-driven
+  // enrichment refresh creates a new model object for the same row and must
+  // not discard the pending effort or AA choice in this drawer.
+  let lastRef = "";
   createEffect(() => {
-    const active = props.screen.composer.model();
     const m = props.model;
+    const currentRef = modelRef(m);
+    if (currentRef === lastRef) return;
+    lastRef = currentRef;
+    const active = props.screen.composer.model();
     if (active?.providerID === m.providerID && active?.modelID === m.id && active.variant) {
       const idx = m.variants.indexOf(active.variant);
       setEffortIndex(idx >= 0 ? String(idx) : "");
     } else {
-      setEffortIndex("");
+      const remembered = props.store.getModelEffort(currentRef);
+      const idx = remembered ? m.variants.indexOf(remembered) : -1;
+      setEffortIndex(idx >= 0 ? String(idx) : "");
     }
     setRawOpen(false);
+    setAaPanelOpen(false);
+    setAaFilter("");
+    setAaError("");
+    setAaPending(props.store.settings().aaMatches?.[currentRef] ?? "");
   });
 
   const filters = () => props.store.filters();
   const workload = () => props.store.workload();
   const currency = () => filters().currency || "USD";
   const benchmark = () => filters().benchmark || DEFAULT_BENCHMARK;
-  const val = () => metrics(props.model, { ...workload(), currency: currency() }, benchmark());
-  const intel = () => metrics(props.model);
-  const caps = () => capabilities(props.model);
+  const val = createMemo(() => metrics(props.model, { ...workload(), currency: currency() }, benchmark()));
+  const intel = createMemo(() => metrics(props.model));
+  const caps = createMemo(() => capabilities(props.model));
+  const subRatings = createMemo(() => benchmarkRatings(props.model));
   const providerMeta = () => props.store.catalog()?.providers.find((p) => p.id === props.model.providerID);
+  const managedProvider = createMemo(() =>
+    props.store.providersData()?.providers.find((p) => p.id === props.model.providerID) ?? null,
+  );
+  const providerBridge = createMemo(() =>
+    props.store.bridgeHealth()?.bridges.find((b) => b.providerID === props.model.providerID) ?? null,
+  );
+  const providerHealth = createMemo(() => {
+    const managed = managedProvider();
+    const meta = providerMeta();
+    return classifyProviderHealth(
+      managed
+        ? {
+            id: managed.id,
+            baseURL: managed.baseURL,
+            status: managed.status || meta?.status,
+            lastError: managed.lastError,
+            authSource: managed.authSource,
+          }
+        : meta
+          ? { id: meta.id, status: meta.status }
+          : { id: props.model.providerID },
+      providerBridge(),
+    );
+  });
+
+  async function handleSwitchProviderKey(keyId: string) {
+    setSwitchingKey(true);
+    try {
+      const res = await props.store.selectProviderKey({ providerID: props.model.providerID, keyId });
+      if (!res?.ok) {
+        props.ctx.toast.show({ variant: "error", title: "Could not switch API key", description: res?.message });
+        return;
+      }
+      props.ctx.toast.show({ variant: "success", title: "Active API key updated", description: res.message });
+    } catch (error: any) {
+      props.ctx.toast.show({ variant: "error", title: "Could not switch API key", description: error?.message });
+    } finally {
+      setSwitchingKey(false);
+    }
+  }
+
+  const savedAaId = createMemo(() => props.store.settings().aaMatches?.[ref()] ?? "");
+  const savedAaRecords = createMemo(() => {
+    const id = savedAaId();
+    return id ? (props.store.aaIndex()?.byId.get(id) ?? []) : [];
+  });
+  const aaOptions = createMemo(() => {
+    const byId = new Map<string, { id: string; name: string; slug: string; count: number }>();
+    for (const record of props.store.analysis()?.models ?? []) {
+      const existing = byId.get(record.id);
+      if (existing) existing.count++;
+      else byId.set(record.id, { id: record.id, name: record.name, slug: record.slug, count: 1 });
+    }
+    const needle = aaFilter().trim().toLowerCase();
+    return [...byId.values()]
+      .filter((option) => !needle || `${option.name} ${option.slug} ${option.id}`.toLowerCase().includes(needle))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  });
+  const pendingAmbiguous = createMemo(() => {
+    const id = aaPending();
+    return Boolean(id) && (props.store.aaIndex()?.byId.get(id)?.length ?? 0) > 1;
+  });
+  const pendingUnresolvable = createMemo(() => {
+    const id = aaPending();
+    if (!id) return false;
+    const list = props.store.aaIndex()?.byId.get(id);
+    return !list || list.length !== 1;
+  });
+
+  // A filter that hides the pending choice resets it, so Save can never use a hidden selection.
+  createEffect(() => {
+    const pending = aaPending();
+    if (!pending || !aaFilter()) return;
+    if (!aaOptions().some((option) => option.id === pending)) setAaPending("");
+  });
+
+  let aaSaveSeq = 0;
+  async function handleAaSave(id: string) {
+    const targetRef = ref();
+    const target = { providerID: props.model.providerID, modelID: props.model.id };
+    const stillCurrent = () => ref() === targetRef;
+    const saveSeq = ++aaSaveSeq;
+    setAaSaving(true);
+    setAaError("");
+    try {
+      await props.store.updateSettings({ aaMatch: { providerID: target.providerID, modelID: target.modelID, id } });
+      // A save finishing after a row change must not touch the new row's picker.
+      if (!stillCurrent()) return;
+      setAaPending(id);
+      props.ctx.toast.show({
+        variant: "success",
+        title: id ? "AA match saved" : "Automatic AA matching restored",
+        description: id
+          ? `This model now uses the saved AA configuration. No extra AA requests were sent.`
+          : "This model returns to automatic AA matching. No extra AA requests were sent.",
+      });
+      setAaPanelOpen(false);
+    } catch (error: any) {
+      if (!stillCurrent()) return;
+      setAaError(error?.message || "Could not save the AA match.");
+    } finally {
+      // Only the latest started save clears the shared saving flag (even across rows).
+      if (saveSeq === aaSaveSeq) setAaSaving(false);
+    }
+  }
 
   async function handleUseModel() {
     setSelecting(true);
@@ -61,6 +197,7 @@ export function ModelInspector(props: {
         screen: props.screen,
         model: props.model,
         variantIndex: effortIndex() === "" ? "" : Number(effortIndex()),
+        store: props.store,
         onSelected: props.onUsed,
       });
     } finally {
@@ -161,6 +298,25 @@ export function ModelInspector(props: {
       </div>
 
       <div class="ms-drawer-body">
+        <Show when={providerHealth().isProblem}>
+          <div
+            class={`ms-alert ${providerHealth().kind === "offline_unreachable" ? "ms-alert-danger" : "ms-alert-warn"}`}
+            role="status"
+            data-provider-health-alert={providerHealth().kind}
+          >
+            <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "margin-bottom": "4px" }}>
+              <Show when={providerHealth().badgeLabel}>
+                <span class={`ms-badge ${providerHealth().badgeClass}`} data-provider-health={providerHealth().kind}>
+                  {providerHealth().badgeLabel}
+                </span>
+              </Show>
+              <strong style={{ "font-size": "12px" }}>{providerHealth().detail}</strong>
+            </div>
+            <Show when={providerHealth().guidance}>
+              <div style={{ "font-size": "11.5px" }}>{providerHealth().guidance}</div>
+            </Show>
+          </div>
+        </Show>
         {/* Action Bar */}
         <div class="ms-card">
           <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
@@ -212,6 +368,26 @@ export function ModelInspector(props: {
               Copy ID
             </button>
           </div>
+          <Show when={(managedProvider()?.apiKeys?.length ?? 0) > 1}>
+            <label class="ms-field-label" style={{ "margin-top": "4px" }}>
+              <span>Active API Key ({managedProvider()!.name})</span>
+              <select
+                class="ms-select"
+                aria-label={`Active API key for ${props.model.providerID}`}
+                disabled={switchingKey()}
+                value={managedProvider()!.activeApiKeyId ?? managedProvider()!.apiKeys!.find((k) => k.active)?.id ?? ""}
+                onChange={(e) => void handleSwitchProviderKey(e.currentTarget.value)}
+              >
+                <For each={managedProvider()!.apiKeys}>
+                  {(k) => (
+                    <option value={k.id}>
+                      {k.label} ({k.maskedKey})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
+          </Show>
         </div>
 
         <div class="ms-card">
@@ -249,8 +425,19 @@ export function ModelInspector(props: {
         <div class="ms-card">
           <div class="ms-card-title">
             <span>Identity Check (Dubias + CCFP)</span>
-            <VerificationBadge record={verification()} progress={progress()} compact />
+            <VerificationBadge
+              record={verification()}
+              progress={progress()}
+              currentRouteFingerprint={managedProvider()?.routeFingerprint}
+              compact
+            />
           </div>
+
+          <Show when={Boolean(verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
+            <div class="ms-alert ms-alert-warn">
+              <strong>Stale route:</strong> Provider endpoint, active API key, or protocol changed since this model was last verified. Run a fresh check to confirm identity.
+            </div>
+          </Show>
 
           <Show when={verification()?.errorMessage || verification()?.errorStage}>
             <div class={verification()?.decision === "failed" ? "ms-alert ms-alert-danger" : "ms-alert ms-alert-warn"}>
@@ -441,25 +628,63 @@ export function ModelInspector(props: {
           </div>
           <Show
             when={props.model.analysis}
-            fallback={<div style={{ "font-size": "12px", color: "var(--ms-muted)" }}>No unambiguous AA match.</div>}
+            fallback={(
+              <>
+                <div style={{ "font-size": "12px", color: "var(--ms-muted)" }}>No AA match.</div>
+                <Show when={savedAaId()}>
+                  <div class="ms-alert ms-alert-warn">
+                    Saved AA ID <strong>{savedAaId()}</strong> is not available in current AA data
+                    {savedAaRecords().length > 1 ? " (ambiguous)" : ""}. No score is shown.
+                  </div>
+                </Show>
+              </>
+            )}
           >
             {(aa) => (
               <>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Matched config</span>
-                  <span class="ms-kv-v">{aa().name}</span>
+                  <span class="ms-kv-v">
+                    {aa().name}
+                    {aa().slug ? <span style={{ color: "var(--ms-muted)" }}> ({aa().slug})</span> : null}
+                  </span>
+                </div>
+                <div class="ms-kv">
+                  <span class="ms-kv-k">Match source</span>
+                  <span class="ms-kv-v">{props.model.matchMethod === "Manual correction" ? "Manual correction (saved)" : "Automatic match"}</span>
                 </div>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Intelligence Index</span>
                   <span class="ms-kv-v">{formatCount(intel().score)}</span>
                 </div>
+                <Show when={intel().score == null}>
+                  <div class="ms-muted">Matched, but AA has no Intelligence Index measurement for this config.</div>
+                </Show>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Selected benchmark</span>
-                  <span class="ms-kv-v">
-                    {formatCount(val().score)}
-                    {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
+                  <span class="ms-kv-v" style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                    <span>
+                      {formatCount(val().score)}
+                      {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
+                    </span>
+                    <Show when={props.model.ratingTier}>
+                      <span class={`ms-badge ${props.model.ratingTier === "S" || props.model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}>
+                        Tier {props.model.ratingTier}{props.model.percentile != null ? ` · P${props.model.percentile}` : ""}
+                      </span>
+                    </Show>
                   </span>
                 </div>
+                <Show when={subRatings().length > 1}>
+                  <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin": "4px 0" }}>
+                    <For each={subRatings().slice(0, 8)}>
+                      {(item) => (
+                        <span class="ms-badge" title={item.key}>
+                          {item.label}: {formatCount(item.score)}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <div class="ms-kv">
                   <span class="ms-kv-k">Speed / TTFT</span>
                   <span class="ms-kv-v">
@@ -478,6 +703,103 @@ export function ModelInspector(props: {
               </>
             )}
           </Show>
+
+          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "margin-top": "8px" }}>
+            <Show when={savedAaId() || props.model.analysis}>
+              <span class="ms-muted" role="status">
+                {savedAaId()
+                  ? props.model.analysis
+                    ? `Manual correction saved: ${savedAaId()}`
+                    : `Manual correction saved: ${savedAaId()} (unavailable)`
+                  : "Automatic AA match"}
+              </span>
+            </Show>
+            <Show when={savedAaId()}>
+              <button
+                type="button"
+                class="ms-btn ms-btn-sm ms-btn-ghost"
+                disabled={aaSaving()}
+                onClick={() => void handleAaSave("")}
+              >
+                Use automatic matching
+              </button>
+            </Show>
+          </div>
+
+          <button
+            type="button"
+            class="ms-btn ms-btn-sm ms-btn-ghost"
+            aria-expanded={aaPanelOpen()}
+            onClick={() => setAaPanelOpen((v) => !v)}
+            style={{ "margin-top": "6px" }}
+          >
+            {savedAaId() ? "Change AA match" : "Correct AA match"}
+          </button>
+
+          <Show when={aaPanelOpen()}>
+            <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+              <label class="ms-field-label">
+                <span>Filter AA models</span>
+                <input
+                  type="search"
+                  class="ms-input"
+                  aria-label={`Filter AA models for ${props.model.name}`}
+                  placeholder="Filter by AA name, slug or ID…"
+                  value={aaFilter()}
+                  onInput={(e) => setAaFilter(e.currentTarget.value)}
+                />
+              </label>
+              <label class="ms-field-label">
+                <span>Artificial Analysis model</span>
+                <select
+                  class="ms-select"
+                  aria-label={`Artificial Analysis model for ${props.model.name}`}
+                  value={aaPending()}
+                  onChange={(e) => setAaPending(e.currentTarget.value)}
+                >
+                  <option value="">Automatic matching</option>
+                  <For each={aaOptions()}>
+                    {(option) => (
+                      <option value={option.id}>
+                        {option.name} ({option.slug}){option.count > 1 ? " · ambiguous AA ID" : ""}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <Show when={pendingUnresolvable()}>
+                <div class="ms-alert ms-alert-warn">
+                  {pendingAmbiguous()
+                    ? "That AA ID is used by multiple records in current AA data, so it cannot resolve to one config."
+                    : "That AA ID is not in current AA data, so it cannot be saved. Use automatic matching to clear it."}
+                </div>
+              </Show>
+              <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+                <button
+                  type="button"
+                  class="ms-btn ms-btn-sm ms-btn-primary"
+                  disabled={aaSaving() || !aaPending() || pendingUnresolvable()}
+                  onClick={() => void handleAaSave(aaPending())}
+                >
+                  {aaSaving() ? "Saving…" : "Save AA match"}
+                </button>
+                <button
+                  type="button"
+                  class="ms-btn ms-btn-sm ms-btn-ghost"
+                  disabled={aaSaving()}
+                  onClick={() => { setAaPending(savedAaId()); setAaFilter(""); setAaError(""); }}
+                >
+                  Reset choice
+                </button>
+              </div>
+              <div class="ms-muted">
+                Uses the AA records already loaded. Saving sends no extra AA requests.
+              </div>
+            </div>
+          </Show>
+          <Show when={aaError()}>
+            <div class="ms-alert ms-alert-danger" role="alert" style={{ "margin-top": "8px" }}>{aaError()}</div>
+          </Show>
         </div>
 
         {/* Raw JSON (lazy) */}
@@ -491,8 +813,13 @@ export function ModelInspector(props: {
             <span>Provider Status &amp; Raw Metadata</span>
             <span>{rawOpen() ? "▲" : "▼"}</span>
           </button>
-          <div style={{ "font-size": "11.5px", color: "var(--ms-muted)" }}>
-            {providerMeta()?.status ?? "Catalog data"}
+          <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "font-size": "11.5px", color: "var(--ms-muted)" }}>
+            <Show when={providerHealth().badgeLabel}>
+              <span class={`ms-badge ${providerHealth().badgeClass}`} data-provider-health={providerHealth().kind}>
+                {providerHealth().badgeLabel}
+              </span>
+            </Show>
+            <span>{providerHealth().isProblem ? providerHealth().detail : providerMeta()?.status ?? "Catalog data"}</span>
           </div>
           <Show when={rawOpen()}>
             <pre class="ms-raw-json">{rawJson()}</pre>

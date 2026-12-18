@@ -112,12 +112,6 @@ export default Plugin.define({
           description: "Connect your Artificial Analysis key for live benchmarks",
           keywords: "artificial analysis aa benchmarks intelligence speed",
         },
-        {
-          id: "ms-auto-verify-free",
-          title: "Auto-verify confirmed free models",
-          description: "Background Dubias identity checks for free models",
-          keywords: "dubias verify free background check",
-        },
       ],
       render: ({ target }) => (
         <SettingsPageView
@@ -131,6 +125,7 @@ export default Plugin.define({
     // Palette + slash commands (preserving all existing slash commands)
     ctx.add(Command, () => ({
       id: "models-info",
+      bind: "mod+shift+m",
       title: "Open Model Studio",
       description: "Browse models, Artificial Analysis benchmarks, providers, and verification",
       keywords: "models picker explorer artificial analysis studio",
@@ -175,6 +170,8 @@ export default Plugin.define({
 
     ctx.add(Command, () => ({
       id: "dock-side",
+      bind: "mod+alt+m",
+      slash: { name: "dock-side" },
       title: "Dock Model Studio in side panel",
       description: "Open the compact Model Studio companion beside your chat",
       keywords: "model studio side panel dock",

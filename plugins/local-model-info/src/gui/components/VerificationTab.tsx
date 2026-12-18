@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
 import type { VerificationMethod, VerificationRecord } from "../../shared/types.js";
@@ -15,6 +15,8 @@ export function VerificationTab(props: {
   const [statusFilter, setStatusFilter] = createSignal<"all" | "matched" | "mismatch" | "not_model" | "failed">("all");
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
   const [confirmClear, setConfirmClear] = createSignal(false);
+  const [loadedVerifs, setLoadedVerifs] = createSignal(false);
+  onMount(() => { void props.store.loadVerifications().finally(() => setLoadedVerifs(true)); });
 
   const records = createMemo(() =>
     Object.values(props.store.verifications).sort((a, b) => (b.checkedAt ?? 0) - (a.checkedAt ?? 0)),
@@ -183,18 +185,6 @@ export function VerificationTab(props: {
           <button type="button" class="ms-btn ms-btn-sm" onClick={() => void verifyActiveModel("ccfp")}>
             CCFP only
           </button>
-          <Show
-            when={props.store.autoQueueRunning()}
-            fallback={
-              <button type="button" class="ms-btn ms-btn-sm" onClick={() => props.store.verifyMissingFreeModels()}>
-                Verify free models
-              </button>
-            }
-          >
-            <button type="button" class="ms-btn ms-btn-sm" onClick={() => props.store.pauseAutoQueue()}>
-              Pause queue ({props.store.autoQueueRemaining()})
-            </button>
-          </Show>
           <button type="button" class="ms-btn ms-btn-sm" onClick={exportJson}>
             Export JSON
           </button>
@@ -241,7 +231,7 @@ export function VerificationTab(props: {
                 fallback={
                   <tr>
                     <td colSpan={6} style={{ padding: "32px", "text-align": "center", color: "var(--ms-muted)" }}>
-                      No verification records yet. Click “Check active model” or “Verify free models”.
+                      {loadedVerifs() ? "No verification records yet. Click “Check active” to verify the selected model." : "Loading…"}
                     </td>
                   </tr>
                 }
@@ -258,6 +248,11 @@ export function VerificationTab(props: {
                         <td>
                           <div style={{ display: "flex", "flex-direction": "column" }}>
                             <strong style={{ "font-weight": 500 }}>{rec.modelID}</strong>
+                            <Show when={rec.provenance}>
+                              <span class="ms-badge" title={rec.provenance?.route ?? "Historical evidence from the original host"}>
+                                {rec.provenance?.host === "opencode" ? "OpenCode history" : "Hermes"}
+                              </span>
+                            </Show>
                             <span style={{ "font-size": "11px", color: "var(--ms-faint)", "font-family": "var(--ms-font-mono)" }}>
                               {rec.providerID}
                             </span>

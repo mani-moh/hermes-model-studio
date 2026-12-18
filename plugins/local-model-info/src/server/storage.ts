@@ -1,16 +1,74 @@
-import type { ConfigScope, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord } from "../shared/types.js";
+import { randomUUID } from "node:crypto";
+import type { AAMatchPatch, ConfigScope, ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { isEndpointMode, type ModelEndpointMode } from "../shared/endpoints.js";
+import { modelRef } from "../shared/explorer.js";
 
 const SETTINGS_KEY = "studio:settings:v1";
 const MODEL_ENDPOINTS_KEY = "studio:model-endpoints:v1";
 const VERIFICATION_KEY = "studio:verification:v1";
 const STYLE_BANK_KEY = "studio:style-bank:v1";
+const PROVIDER_KEYS_KEY = "studio:provider-keys:v1";
+const PROVIDER_KEYS_PER_PROVIDER_LIMIT = 32;
 const VERIFICATION_LIMIT = 5000;
 const STYLE_BANK_LIMIT = 500;
 const HISTORY_LIMIT = 10;
+const AA_MATCHES_LIMIT = 2000;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+function boundedId(value: unknown, max: number, allowEmpty = false): string | null {
+  if (typeof value !== "string" || value.length > max || CONTROL_CHARS.test(value)) return null;
+  if (!allowEmpty && !value.trim()) return null;
+  return value;
+}
+
+function sanitizeAaMatches(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const matches: Record<string, string> = {};
+  let accepted = 0;
+  for (const [ref, value] of Object.entries(raw)) {
+    if (accepted >= AA_MATCHES_LIMIT) break;
+    const aaId = boundedId(value, 512);
+    if (!aaId || ref.length > 2048 || CONTROL_CHARS.test(ref)) continue;
+    let providerID: string;
+    let modelID: string;
+    try {
+      const parsed = JSON.parse(ref) as unknown;
+      if (!Array.isArray(parsed) || parsed.length !== 2) continue;
+      const provider = boundedId(parsed[0], 128);
+      const model = boundedId(parsed[1], 1024);
+      if (!provider || !model) continue;
+      providerID = provider;
+      modelID = model;
+    } catch { continue; }
+    const canonical = modelRef({ providerID, id: modelID });
+    if (canonical.length > 2048) continue;
+    if (!(canonical in matches)) accepted++;
+    matches[canonical] = aaId;
+  }
+  return matches;
+}
+
+function validateAaMatch(value: unknown): AAMatchPatch {
+  if (!isRecord(value)) throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  if (Object.keys(value).some(key => key !== "providerID" && key !== "modelID" && key !== "id")) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
+  const providerID = boundedId(value.providerID, 128);
+  const modelID = boundedId(value.modelID, 1024);
+  const id = boundedId(value.id, 512, true);
+  // Only exactly empty id clears; whitespace-only ids would sanitize away silently.
+  if (!providerID || !modelID || id === null || (id !== "" && !id.trim())) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
+  // Reject refs whose canonical serialization exceeds the stored-key bound instead of dropping them later.
+  if (modelRef({ providerID, id: modelID }).length > 2048) {
+    throw Object.assign(new Error("Invalid AA match update."), { code: "invalid_input" });
+  }
+  return { providerID, modelID, id };
+}
 const INVALID_DUBIAS_LABELS = new Set(["暂不可评分", "不像语言模型回答"]);
 
 export interface StorageBackendLike {
@@ -68,14 +126,11 @@ export function parseOptions(raw: unknown): PluginOptionsSnapshot {
 export function defaultSettings(options: PluginOptionsSnapshot): StudioSettings {
   return {
     aaUsePro: false,
-    autoVerifyFree: false,
-    autoVerifyConcurrency: 1,
-    autoVerifyStaleDays: 30,
-    autoVerifyAllowConfigZero: false,
     universalReasoningEfforts: true,
     defaultProviderScope: "global",
     displayStyle: options.displayStyle,
     providerDiscoverOverrides: {},
+    aaMatches: {},
   };
 }
 
@@ -83,14 +138,6 @@ function sanitizeSettings(raw: unknown, fallback: StudioSettings): StudioSetting
   if (!isRecord(raw)) return fallback;
   const scope = (v: unknown): ConfigScope | undefined => (v === "global" || v === "project" ? v : undefined);
   const style = (v: unknown): "slug" | "name" | undefined => (v === "slug" || v === "name" ? v : undefined);
-  const concurrency =
-    typeof raw.autoVerifyConcurrency === "number" && Number.isInteger(raw.autoVerifyConcurrency)
-      ? Math.max(1, Math.min(6, raw.autoVerifyConcurrency))
-      : fallback.autoVerifyConcurrency;
-  const staleDays =
-    typeof raw.autoVerifyStaleDays === "number" && Number.isFinite(raw.autoVerifyStaleDays)
-      ? Math.max(1, Math.min(365, Math.round(raw.autoVerifyStaleDays)))
-      : fallback.autoVerifyStaleDays;
 
   const overrides: Record<string, boolean> = {};
   if (isRecord(raw.providerDiscoverOverrides)) {
@@ -101,16 +148,21 @@ function sanitizeSettings(raw: unknown, fallback: StudioSettings): StudioSetting
 
   return {
     aaUsePro: typeof raw.aaUsePro === "boolean" ? raw.aaUsePro : fallback.aaUsePro,
-    autoVerifyFree: typeof raw.autoVerifyFree === "boolean" ? raw.autoVerifyFree : fallback.autoVerifyFree,
-    autoVerifyConcurrency: concurrency,
-    autoVerifyStaleDays: staleDays,
-    autoVerifyAllowConfigZero:
-      typeof raw.autoVerifyAllowConfigZero === "boolean" ? raw.autoVerifyAllowConfigZero : fallback.autoVerifyAllowConfigZero,
     universalReasoningEfforts:
       typeof raw.universalReasoningEfforts === "boolean" ? raw.universalReasoningEfforts : fallback.universalReasoningEfforts,
     defaultProviderScope: scope(raw.defaultProviderScope) ?? fallback.defaultProviderScope,
     displayStyle: style(raw.displayStyle) ?? fallback.displayStyle,
     providerDiscoverOverrides: overrides,
+    aaMatches: sanitizeAaMatches(raw.aaMatches),
+  };
+}
+
+function provenance(value: unknown): VerificationProvenance | undefined {
+  if (!isRecord(value) || value.host !== "opencode" && value.host !== "hermes") return undefined;
+  return { host: value.host,
+    ...(typeof value.route === "string" ? { route: value.route.slice(0, 2048) } : {}),
+    ...(value.endpoint === "responses" || value.endpoint === "chat-completions" ? { endpoint: value.endpoint } : {}),
+    ...(typeof value.routeFingerprint === "string" && value.routeFingerprint.length <= 64 ? { routeFingerprint: value.routeFingerprint } : {}),
   };
 }
 
@@ -148,6 +200,7 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
         .filter((h): h is Record<string, unknown> => isRecord(h) && typeof h.checkedAt === "number")
         .slice(0, HISTORY_LIMIT)
         .map((h) => ({
+          ...(provenance(h.provenance) ? { provenance: provenance(h.provenance) } : {}),
           checkedAt: h.checkedAt as number,
           label: typeof h.label === "string" ? h.label : null,
           probability: typeof h.probability === "number" && Number.isFinite(h.probability) ? h.probability : null,
@@ -173,6 +226,7 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
 
   return {
     ref,
+    ...(provenance(raw.provenance) ? { provenance: provenance(raw.provenance) } : {}),
     providerID,
     modelID,
     ...(typeof raw.variant === "string" ? { variant: raw.variant } : {}),
@@ -215,12 +269,91 @@ function normalizeStyleTemplate(raw: unknown): StyleTemplate | null {
   };
 }
 
+const ENV_REF_RE = /^\$([A-Za-z_][A-Za-z0-9_]{0,63})$/;
+const ROTATION_MODES = new Set<ProviderKeyRotationMode>(["manual", "failover", "round-robin"]);
+const HEALTH_STATUSES = new Set(["ok", "auth_failed", "billing_required", "rate_limited", "error", "unknown"]);
+
+export function parseEnvRef(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const m = ENV_REF_RE.exec(value.trim());
+  return m ? m[1] : null;
+}
+
+function sanitizeKeyHealth(raw: unknown): ProviderApiKeyHealth | undefined {
+  if (!isRecord(raw) || typeof raw.status !== "string" || !HEALTH_STATUSES.has(raw.status)) return undefined;
+  return {
+    status: raw.status as ProviderApiKeyHealth["status"],
+    checkedAt: typeof raw.checkedAt === "number" && Number.isFinite(raw.checkedAt) ? Math.round(raw.checkedAt) : Date.now(),
+    ...(typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) ? { latencyMs: Math.round(raw.latencyMs) } : {}),
+    ...(typeof raw.rateLimitRemaining === "string" || typeof raw.rateLimitRemaining === "number" ? { rateLimitRemaining: String(raw.rateLimitRemaining).slice(0, 64) } : {}),
+    ...(typeof raw.cooldownUntil === "number" && Number.isFinite(raw.cooldownUntil) ? { cooldownUntil: Math.round(raw.cooldownUntil) } : {}),
+    ...(typeof raw.message === "string" && raw.message.trim() ? { message: raw.message.trim().slice(0, 160) } : {}),
+  };
+}
+
+interface StoredProviderKeySlot {
+  readonly id: string;
+  readonly label: string;
+  readonly key: string;
+  readonly source?: "stored" | "env";
+  readonly envVar?: string;
+  readonly createdAt: number;
+  health?: ProviderApiKeyHealth;
+}
+
+interface StoredProviderKeyBucket {
+  activeId: string | null;
+  rotation?: ProviderKeyRotationMode;
+  keys: StoredProviderKeySlot[];
+}
+
+export function maskApiKey(raw: string): string {
+  const text = String(raw ?? "").trim();
+  if (!text) return "";
+  if (text.length <= 8) return `${text.slice(0, 2)}••••`;
+  const prefix = text.slice(0, Math.min(6, text.length - 4));
+  const suffix = text.slice(-4);
+  return `${prefix}…${suffix}`;
+}
+
+function resolveSlotSecret(slot: StoredProviderKeySlot): string {
+  if (slot.source === "env" && slot.envVar) {
+    return process.env[slot.envVar] ?? "";
+  }
+  return slot.key;
+}
+
+function summarizeKeyBucket(bucket: StoredProviderKeyBucket | undefined): {
+  readonly activeApiKeyId: string | null;
+  readonly keyRotation: ProviderKeyRotationMode;
+  readonly apiKeys: ProviderApiKeySummary[];
+} {
+  const keyRotation: ProviderKeyRotationMode = bucket?.rotation && ROTATION_MODES.has(bucket.rotation) ? bucket.rotation : "manual";
+  if (!bucket || bucket.keys.length === 0) return { activeApiKeyId: null, keyRotation, apiKeys: [] };
+  const activeId = bucket.keys.some((k) => k.id === bucket.activeId) ? bucket.activeId : bucket.keys[0].id;
+  return {
+    activeApiKeyId: activeId,
+    keyRotation,
+    apiKeys: bucket.keys.map((slot) => ({
+      id: slot.id,
+      label: slot.label,
+      maskedKey: slot.source === "env" && slot.envVar ? `$${slot.envVar}` : maskApiKey(slot.key),
+      active: slot.id === activeId,
+      source: slot.source === "env" ? "env" : "stored",
+      ...(slot.source === "env" && slot.envVar ? { envVar: slot.envVar } : {}),
+      createdAt: slot.createdAt,
+      ...(slot.health ? { health: slot.health } : {}),
+    })),
+  };
+}
+
 export class StudioStore {
   private readonly backend: StorageBackendLike | undefined;
   private readonly defaults: StudioSettings;
   private settingsCache: StudioSettings | null = null;
   private verificationCache: Record<string, VerificationRecord> | null = null;
   private styleBankCache: Record<string, StyleTemplate> | null = null;
+  private providerKeysCache: Record<string, StoredProviderKeyBucket> | null = null;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(backend: StorageBackendLike | undefined, options: PluginOptionsSnapshot) {
@@ -252,21 +385,45 @@ export class StudioStore {
     return this.settingsCache;
   }
 
-  async updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+  async updateSettings(patch: SettingsUpdatePatch): Promise<StudioSettings> {
     return this.serialize(async () => {
       const current = await this.getSettings();
+      // aaMatches maps are never accepted from callers; only validated aaMatch / aaMatchBatch entries merge.
+      const { aaMatch, aaMatchBatch, ...rest } = patch ?? {};
+      const aaMatches = { ...(current.aaMatches ?? {}) };
+      const pendingPatches: AAMatchPatch[] = [];
+      if (aaMatch !== undefined) pendingPatches.push(validateAaMatch(aaMatch));
+      if (aaMatchBatch !== undefined) {
+        if (!Array.isArray(aaMatchBatch) || aaMatchBatch.length === 0 || aaMatchBatch.length > 100) {
+          throw Object.assign(new Error("Invalid AA match batch update."), { code: "invalid_input" });
+        }
+        for (const item of aaMatchBatch) pendingPatches.push(validateAaMatch(item));
+      }
+      for (const valid of pendingPatches) {
+        const ref = modelRef({ providerID: valid.providerID, id: valid.modelID });
+        if (valid.id) {
+          if (!(ref in aaMatches) && Object.keys(aaMatches).length >= AA_MATCHES_LIMIT) {
+            throw Object.assign(new Error("AA match limit reached."), { code: "invalid_input" });
+          }
+          aaMatches[ref] = valid.id;
+        } else {
+          delete aaMatches[ref];
+        }
+      }
       const merged = sanitizeSettings(
         {
           ...current,
-          ...patch,
-          providerDiscoverOverrides: patch.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+          ...rest,
+          providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+          aaMatches,
         },
         this.defaults,
       );
-      this.settingsCache = merged;
+      // Persist before caching: a failed write must surface and leave current settings intact.
       if (this.backend) {
-        await this.backend.set(SETTINGS_KEY, merged).catch(() => {});
+        await this.backend.set(SETTINGS_KEY, merged);
       }
+      this.settingsCache = merged;
       return merged;
     });
   }
@@ -349,6 +506,7 @@ export class StudioStore {
 
       const prevHistory = prev?.history ?? [];
       const newHistItem: VerificationHistoryEntry = {
+        ...(normalized.provenance ? { provenance: normalized.provenance } : {}),
         checkedAt: normalized.checkedAt,
         label: normalized.label,
         probability: normalized.probability,
@@ -478,6 +636,308 @@ export class StudioStore {
         if (this.backend) await this.backend.set(STYLE_BANK_KEY, userBank).catch(() => {});
       }
       return this.listStyleBank();
+    });
+  }
+
+  private async loadProviderKeysRaw(): Promise<Record<string, StoredProviderKeyBucket>> {
+    if (this.providerKeysCache) return this.providerKeysCache;
+    const loaded: Record<string, StoredProviderKeyBucket> = {};
+    if (this.backend) {
+      try {
+        const raw = await this.backend.get(PROVIDER_KEYS_KEY);
+        if (isRecord(raw)) {
+          for (const [providerID, bucket] of Object.entries(raw)) {
+            if (!isRecord(bucket) || !Array.isArray(bucket.keys)) continue;
+            const keys: StoredProviderKeySlot[] = [];
+            for (const slot of bucket.keys) {
+              if (!isRecord(slot) || typeof slot.id !== "string") continue;
+              const isEnv = slot.source === "env" && typeof slot.envVar === "string" && slot.envVar.trim();
+              if (!isEnv && (typeof slot.key !== "string" || !slot.key.trim())) continue;
+              const health = sanitizeKeyHealth(slot.health);
+              keys.push({
+                id: slot.id,
+                label: typeof slot.label === "string" && slot.label.trim() ? slot.label.trim().slice(0, 64) : "Key",
+                key: isEnv ? `$${String(slot.envVar).trim()}` : (slot.key as string),
+                ...(isEnv ? { source: "env" as const, envVar: String(slot.envVar).trim() } : { source: "stored" as const }),
+                createdAt: typeof slot.createdAt === "number" && Number.isFinite(slot.createdAt) ? slot.createdAt : Date.now(),
+                ...(health ? { health } : {}),
+              });
+            }
+            if (keys.length > 0 || (typeof bucket.rotation === "string" && ROTATION_MODES.has(bucket.rotation as ProviderKeyRotationMode))) {
+              const activeId = typeof bucket.activeId === "string" && keys.some((k) => k.id === bucket.activeId)
+                ? bucket.activeId
+                : (keys[0]?.id ?? null);
+              loaded[providerID] = {
+                activeId,
+                rotation: typeof bucket.rotation === "string" && ROTATION_MODES.has(bucket.rotation as ProviderKeyRotationMode)
+                  ? (bucket.rotation as ProviderKeyRotationMode)
+                  : "manual",
+                keys,
+              };
+            }
+          }
+        }
+      } catch {
+        // start empty on read failure
+      }
+    }
+    this.providerKeysCache = loaded;
+    return loaded;
+  }
+
+  private async persistProviderKeys(next: Record<string, StoredProviderKeyBucket>): Promise<void> {
+    this.providerKeysCache = next;
+    if (this.backend) {
+      await this.backend.set(PROVIDER_KEYS_KEY, next);
+    }
+  }
+
+  async listProviderKeys(): Promise<Record<string, { readonly activeApiKeyId: string | null; readonly keyRotation: ProviderKeyRotationMode; readonly apiKeys: ProviderApiKeySummary[] }>> {
+    const raw = await this.loadProviderKeysRaw();
+    const out: Record<string, { readonly activeApiKeyId: string | null; readonly keyRotation: ProviderKeyRotationMode; readonly apiKeys: ProviderApiKeySummary[] }> = {};
+    for (const [providerID, bucket] of Object.entries(raw)) {
+      const summary = summarizeKeyBucket(bucket);
+      if (summary.apiKeys.length > 0 || summary.keyRotation !== "manual") out[providerID] = summary;
+    }
+    return out;
+  }
+
+  async resolveProviderKey(providerID: string, keyId: string): Promise<string | null> {
+    const raw = await this.loadProviderKeysRaw();
+    const slot = raw[providerID]?.keys.find((k) => k.id === keyId);
+    if (!slot) return null;
+    const resolved = resolveSlotSecret(slot);
+    return resolved || null;
+  }
+
+  async recordProviderKeyHealth(providerID: string, keyId: string, health: ProviderApiKeyHealth): Promise<void> {
+    const sanitized = sanitizeKeyHealth(health);
+    if (!sanitized) return;
+    await this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket) return;
+      const keys = bucket.keys.map((slot) => (slot.id === keyId ? { ...slot, health: sanitized } : slot));
+      await this.persistProviderKeys({ ...raw, [providerID]: { ...bucket, keys } });
+    });
+  }
+
+  private buildSlot(label: string, rawApiKey: string, createdAt: number): StoredProviderKeySlot {
+    const envVar = parseEnvRef(rawApiKey);
+    if (envVar) {
+      return { id: randomUUID(), label, key: `$${envVar}`, source: "env", envVar, createdAt };
+    }
+    return { id: randomUUID(), label, key: rawApiKey, source: "stored", createdAt };
+  }
+
+  async addProviderKey(
+    providerID: string,
+    input: { readonly label: string; readonly apiKey: string; readonly activate?: boolean },
+    existingActiveKey?: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly activeKeyValue: string | null;
+  }> {
+    return this.serialize(async () => {
+      const label = boundedId(input.label?.trim(), 64);
+      const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+      if (!label) throw new Error("API key label is required (max 64 characters).");
+      if (!apiKey || apiKey.length > 4096 || CONTROL_CHARS.test(apiKey)) {
+        throw new Error("Invalid API key value.");
+      }
+      const raw = await this.loadProviderKeysRaw();
+      const bucket: StoredProviderKeyBucket = raw[providerID]
+        ? { activeId: raw[providerID].activeId, rotation: raw[providerID].rotation ?? "manual", keys: [...raw[providerID].keys] }
+        : { activeId: null, rotation: "manual", keys: [] };
+      if (existingActiveKey && existingActiveKey.trim() && !bucket.keys.some((k) => k.key === existingActiveKey.trim())) {
+        const preservedId = randomUUID();
+        bucket.keys.push({ id: preservedId, label: "Default", key: existingActiveKey.trim(), source: "stored", createdAt: Date.now() - 1 });
+        if (!bucket.activeId) bucket.activeId = preservedId;
+      }
+      if (bucket.keys.length >= PROVIDER_KEYS_PER_PROVIDER_LIMIT) {
+        throw new Error(`Maximum of ${PROVIDER_KEYS_PER_PROVIDER_LIMIT} API keys reached for '${providerID}'.`);
+      }
+      const newSlot = this.buildSlot(label, apiKey, Date.now());
+      bucket.keys.push(newSlot);
+      const shouldActivate = input.activate !== false || !bucket.activeId;
+      if (shouldActivate) bucket.activeId = newSlot.id;
+      const next = { ...raw, [providerID]: bucket };
+      await this.persistProviderKeys(next);
+      const summary = summarizeKeyBucket(bucket);
+      const activeSlot = bucket.keys.find((k) => k.id === summary.activeApiKeyId);
+      return { ...summary, activeKeyValue: activeSlot ? resolveSlotSecret(activeSlot) || null : null };
+    });
+  }
+
+  async importProviderKeys(
+    providerID: string,
+    entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>,
+    activateFirst = false,
+    existingActiveKey?: string,
+  ): Promise<{
+    readonly imported: number;
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly activeKeyValue: string | null;
+  }> {
+    return this.serialize(async () => {
+      if (!Array.isArray(entries) || entries.length === 0 || entries.length > 50) {
+        throw new Error("Provide between 1 and 50 API key entries.");
+      }
+      const now = Date.now();
+      const prepared = entries.map((item, idx) => {
+        const label = boundedId(item.label?.trim(), 64);
+        const apiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
+        if (!label) throw new Error("API key label is required (max 64 characters).");
+        if (!apiKey || apiKey.length > 4096 || CONTROL_CHARS.test(apiKey)) {
+          throw new Error("Invalid API key value.");
+        }
+        return this.buildSlot(label, apiKey, now + idx);
+      });
+      const raw = await this.loadProviderKeysRaw();
+      const bucket: StoredProviderKeyBucket = raw[providerID]
+        ? { activeId: raw[providerID].activeId, rotation: raw[providerID].rotation ?? "manual", keys: [...raw[providerID].keys] }
+        : { activeId: null, rotation: "manual", keys: [] };
+      if (existingActiveKey && existingActiveKey.trim() && !bucket.keys.some((k) => k.key === existingActiveKey.trim())) {
+        const preservedId = randomUUID();
+        bucket.keys.push({ id: preservedId, label: "Default", key: existingActiveKey.trim(), source: "stored", createdAt: now - 1 });
+        if (!bucket.activeId) bucket.activeId = preservedId;
+      }
+      let imported = 0;
+      let firstId: string | null = null;
+      for (const slot of prepared) {
+        if (bucket.keys.some((k) => (slot.envVar ? k.envVar === slot.envVar : k.key === slot.key))) continue;
+        if (bucket.keys.length >= PROVIDER_KEYS_PER_PROVIDER_LIMIT) {
+          throw new Error(`Maximum of ${PROVIDER_KEYS_PER_PROVIDER_LIMIT} API keys reached for '${providerID}'.`);
+        }
+        bucket.keys.push(slot);
+        if (!firstId) firstId = slot.id;
+        imported++;
+      }
+      if (activateFirst && firstId) bucket.activeId = firstId;
+      else if (!bucket.activeId && bucket.keys.length > 0) bucket.activeId = bucket.keys[0].id;
+      await this.persistProviderKeys({ ...raw, [providerID]: bucket });
+      const summary = summarizeKeyBucket(bucket);
+      const activeSlot = bucket.keys.find((k) => k.id === summary.activeApiKeyId);
+      return { imported, ...summary, activeKeyValue: activeSlot ? resolveSlotSecret(activeSlot) || null : null };
+    });
+  }
+
+  async setProviderKeyPolicy(
+    providerID: string,
+    rotation: ProviderKeyRotationMode,
+  ): Promise<{ readonly activeApiKeyId: string | null; readonly keyRotation: ProviderKeyRotationMode; readonly apiKeys: ProviderApiKeySummary[] }> {
+    if (!ROTATION_MODES.has(rotation)) throw new Error("Invalid key rotation mode.");
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket: StoredProviderKeyBucket = raw[providerID]
+        ? { ...raw[providerID], rotation }
+        : { activeId: null, rotation, keys: [] };
+      await this.persistProviderKeys({ ...raw, [providerID]: bucket });
+      return summarizeKeyBucket(bucket);
+    });
+  }
+
+  async rotateProviderKey(
+    providerID: string,
+    options: { readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed"; readonly cooldownSeconds?: number } = {},
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly selectedKeyValue: string;
+    readonly selectedLabel: string;
+  }> {
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket || bucket.keys.length < 2) throw new Error("Add at least two API keys to rotate credentials.");
+      const now = Date.now();
+      const reason = options.reason ?? "manual";
+      const cdSec = options.cooldownSeconds ?? (reason === "rate_limited" ? 60 : reason === "manual" ? 0 : 300);
+      const keys = bucket.keys.map((k) => ({ ...k }));
+      let curIdx = keys.findIndex((k) => k.id === bucket.activeId);
+      if (curIdx < 0) curIdx = 0;
+      if (reason !== "manual") {
+        keys[curIdx].health = {
+          ...(keys[curIdx].health ?? { status: reason }),
+          status: reason,
+          checkedAt: now,
+          ...(cdSec > 0 ? { cooldownUntil: now + cdSec * 1000 } : {}),
+        };
+      }
+      const order = Array.from({ length: keys.length - 1 }, (_, i) => (curIdx + 1 + i) % keys.length);
+      let nextIdx = order.find((idx) => !keys[idx].health?.cooldownUntil || keys[idx].health!.cooldownUntil! <= now);
+      if (nextIdx === undefined) {
+        nextIdx = order.reduce((best, idx) => ((keys[idx].health?.cooldownUntil ?? 0) < (keys[best].health?.cooldownUntil ?? 0) ? idx : best), order[0]);
+      }
+      const target = keys[nextIdx];
+      const updatedBucket: StoredProviderKeyBucket = { activeId: target.id, rotation: bucket.rotation ?? "manual", keys };
+      await this.persistProviderKeys({ ...raw, [providerID]: updatedBucket });
+      return { ...summarizeKeyBucket(updatedBucket), selectedKeyValue: resolveSlotSecret(target), selectedLabel: target.label };
+    });
+  }
+
+  async selectProviderKey(
+    providerID: string,
+    keyId: string,
+    existingActiveKey?: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly selectedKeyValue: string;
+  }> {
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket) throw new Error(`No saved API keys found for '${providerID}'.`);
+      const target = bucket.keys.find((k) => k.id === keyId);
+      if (!target) throw new Error("Selected API key was not found.");
+      const keys = [...bucket.keys];
+      if (existingActiveKey && existingActiveKey.trim() && !keys.some((k) => k.key === existingActiveKey.trim())) {
+        keys.push({ id: randomUUID(), label: "Previous", key: existingActiveKey.trim(), source: "stored", createdAt: Date.now() - 1 });
+      }
+      const updatedBucket: StoredProviderKeyBucket = { activeId: target.id, rotation: bucket.rotation ?? "manual", keys };
+      await this.persistProviderKeys({ ...raw, [providerID]: updatedBucket });
+      return { ...summarizeKeyBucket(updatedBucket), selectedKeyValue: resolveSlotSecret(target) };
+    });
+  }
+
+  async removeProviderKey(
+    providerID: string,
+    keyId: string,
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+    readonly nextActiveKeyValue: string | null;
+    readonly removedWasActive: boolean;
+  }> {
+    return this.serialize(async () => {
+      const raw = await this.loadProviderKeysRaw();
+      const bucket = raw[providerID];
+      if (!bucket || !bucket.keys.some((k) => k.id === keyId)) {
+        throw new Error("API key was not found.");
+      }
+      const removedWasActive = bucket.activeId === keyId;
+      const remaining = bucket.keys.filter((k) => k.id !== keyId);
+      const next = { ...raw };
+      if (remaining.length === 0) {
+        delete next[providerID];
+        await this.persistProviderKeys(next);
+        return { activeApiKeyId: null, keyRotation: bucket.rotation ?? "manual", apiKeys: [], nextActiveKeyValue: null, removedWasActive };
+      }
+      const activeId = removedWasActive ? remaining[0].id : (bucket.activeId ?? remaining[0].id);
+      const updatedBucket: StoredProviderKeyBucket = { activeId, rotation: bucket.rotation ?? "manual", keys: remaining };
+      next[providerID] = updatedBucket;
+      await this.persistProviderKeys(next);
+      const summary = summarizeKeyBucket(updatedBucket);
+      const activeSlot = remaining.find((k) => k.id === summary.activeApiKeyId);
+      return { ...summary, nextActiveKeyValue: activeSlot ? resolveSlotSecret(activeSlot) || null : null, removedWasActive };
     });
   }
 }

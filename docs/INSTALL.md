@@ -1,10 +1,12 @@
-# Install and update Model Studio
+# Unsupported legacy OpenCode installation
+
+This guide describes retained OpenCode mode and published v1.0.0. Use [Hermes installation](INSTALL_HERMES.md) for current setup. Legacy development builds require `npm run build:legacy` rather than the default native build.
 
 The first numbered release is **v1.0.0**. Later compatible fixes use 1.0.1, 1.0.2 and so on; features use the next minor version. A release tag identifies its source, and the downloadable archive contains `release.json` with that revision and file hashes.
 
 ## Downloaded release
 
-Download the release archive and `SHA256SUMS` from [GitHub Releases](https://github.com/mani-moh/opencode-model-studio/releases). Check the archive's SHA-256 against `SHA256SUMS`, then extract it into a permanent folder. Windows includes the `tar` command:
+Download the release archive and `SHA256SUMS` from [GitHub Releases](https://github.com/mani-moh/hermes-model-studio/releases). Check the archive's SHA-256 against `SHA256SUMS`, then extract it into a permanent folder. Windows includes the `tar` command:
 
 ```powershell
 tar -xzf opencode-model-studio-v1.0.0.tar.gz
@@ -31,10 +33,10 @@ For a source checkout already loaded by OpenCode, compile in an unwatched checko
 
 ```powershell
 npm ci --prefix plugins/local-model-info
-npm run build --prefix plugins/local-model-info
+npm run build:legacy --prefix plugins/local-model-info
 npm run typecheck --prefix plugins/local-model-info
 node --test tests/*.test.mjs tests/*.test.cjs
-node scripts/package-release.mjs
+node scripts/package-release.mjs dist/releases --legacy
 ```
 
 Run packaging only from the clean, reviewed release commit after building that source. It creates `dist/releases/opencode-model-studio-v<version>.tar.gz` and `SHA256SUMS`. The archive uses an explicit file list and excludes configuration, credentials, dependencies, backups and captured model responses. Third-party notices are included; public source availability does not grant a blanket license over the project's original code.

@@ -1,4 +1,4 @@
-import { For, Show, createSignal, createUniqueId, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal, createUniqueId, onCleanup, onMount } from "solid-js";
 import type { Context, DialogHandle, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { getStudioStore } from "../services/studioStore.js";
 import { ModelsTab } from "./ModelsTab.js";
@@ -22,11 +22,21 @@ export function StudioDialog(props: {
   let dialogEl: HTMLDialogElement | undefined;
   let closed = false;
 
+  // Defer providers/verifications until first visit to those tabs; re-opening a tab re-loads.
+  const loadedTabs = new Set<StudioTabId>();
+  createEffect(() => {
+    const tab = activeTab();
+    if (loadedTabs.has(tab)) return;
+    loadedTabs.add(tab);
+    if (tab === "providers") void store.loadProviders();
+    if (tab === "verification") void store.loadVerifications();
+  });
+
   onMount(() => {
     void store.loadCatalog(false);
     void store.loadAnalysis(false);
-    void store.loadProviders();
-    void store.loadVerifications();
+    if (activeTab() === "providers") void store.loadProviders();
+    if (activeTab() === "verification") void store.loadVerifications();
 
     if (dialogEl && typeof dialogEl.showModal === "function" && !dialogEl.open) {
       dialogEl.showModal();
@@ -123,6 +133,7 @@ export function StudioDialog(props: {
             <For each={tabs}>
               {(tab) => {
                 const selected = () => activeTab() === tab.id;
+                // Activate on pointerdown too: count-badge layout shifts can move the button between pointerdown and click (click kept for keyboard, idempotent).
                 return (
                   <button
                     type="button"
@@ -131,6 +142,7 @@ export function StudioDialog(props: {
                     class="ms-tab"
                     aria-selected={selected()}
                     tabindex={selected() ? 0 : -1}
+                    onPointerDown={() => setActiveTab(tab.id)}
                     onClick={() => setActiveTab(tab.id)}
                   >
                     <span>{tab.label}</span>
@@ -169,7 +181,7 @@ export function StudioDialog(props: {
           </button>
           <button
             type="button"
-            class="ms-btn ms-btn-sm"
+            class="ms-btn ms-btn-sm ms-dock-toggle"
             onClick={() => {
               closeStudio();
               props.ctx.layout.open(`${props.ctx.id}:studio`, props.session);
@@ -205,7 +217,9 @@ export function StudioDialog(props: {
           aria-labelledby="ms-tab-models"
           hidden={activeTab() !== "models"}
         >
-          <ModelsTab ctx={props.ctx} session={props.session} screen={props.screen} store={store} onUsed={closeStudio} />
+          <Show when={activeTab() === "models"}>
+            <ModelsTab ctx={props.ctx} session={props.session} screen={props.screen} store={store} onUsed={closeStudio} />
+          </Show>
         </div>
         <div
           role="tabpanel"

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { RawRemoteModel } from "./metadata.js";
+import { redactModelRecord, type RawRemoteModel } from "./metadata.js";
 import { detectEndpoint, type EndpointProtocol } from "../shared/endpoints.js";
 export { detectEndpoint } from "../shared/endpoints.js";
 import { CancelledError, SafeError, containsSecret } from "./secure.js";
@@ -64,6 +64,7 @@ function legacyCacheFile(): string {
 
 interface ModelsDevEntry {
   readonly id?: string;
+  readonly canonical_model_id?: string;
   readonly name?: string;
   readonly reasoning?: boolean;
   readonly temperature?: boolean;
@@ -78,9 +79,33 @@ interface ModelsDevEntry {
 }
 
 let lookup: Promise<Map<string, ModelsDevEntry>> | null = null;
+let registryLinks: { file: string; mtime: number; links: Map<string, string> } | undefined;
+
+// Registry links belong to the exact provider and full route ID, unlike the shared pricing lookup.
+export function cachedRegistryLinks(): ReadonlyMap<string, string> | undefined {
+  const file = cacheFile();
+  let stat;
+  try { stat = fs.statSync(file, { throwIfNoEntry: false }); } catch { return; }
+  if (!stat?.isFile()) return;
+  if (registryLinks?.file === file && registryLinks.mtime === stat.mtimeMs) return registryLinks.links;
+  const data = readCacheFile(file)?.data;
+  if (!data) return;
+  const links = new Map<string, string>();
+  for (const provider of ["kilo", "openrouter", "requesty", "google", "nvidia", "zai"]) {
+    for (const [id, model] of Object.entries(data[provider]?.models ?? {})) {
+      const linked = model?.canonical_model_id;
+      if (model?.id === id && typeof linked === "string" && linked !== id && linked.trim() && linked.length <= 256) {
+        links.set(`${provider}/${id}`, linked);
+      }
+    }
+  }
+  registryLinks = { file, mtime: stat.mtimeMs, links };
+  return links;
+}
 
 export function clearModelsDevCache(): void {
   lookup = null;
+  registryLinks = undefined;
   for (const file of [cacheFile(), legacyCacheFile()]) {
     try {
       fs.rmSync(file, { force: true });
@@ -353,6 +378,7 @@ function num(value: unknown): number | undefined {
 export interface NativeModelSpec {
   readonly endpoint?: EndpointProtocol;
   readonly id: string;
+  readonly upstreamID?: string;
   readonly name: string;
   readonly family?: string;
   readonly capabilities: {
@@ -416,7 +442,9 @@ export async function discoverAndEnrich(
   const table = await getLookup(options.signal);
   if (options.signal?.aborted) throw new CancelledError();
 
-  const secrets = [options.apiKey, ...(options.secrets ?? [])].filter((value): value is string => Boolean(value));
+  const secrets = [options.apiKey, ...(options.secrets ?? [])].filter(
+    (value): value is string => typeof value === "string" && value.length >= 4,
+  );
   const nativeModels: NativeModelSpec[] = [];
   const rawById = new Map<string, RawRemoteModel>();
   const seen = new Set<string>();
@@ -428,10 +456,14 @@ export async function discoverAndEnrich(
     if (secrets.length > 0 && (containsSecret(item.id, secrets) || containsSecret(id, secrets))) continue;
     seen.add(id);
 
-    rawById.set(id, item);
-    if (item.id !== id) rawById.set(item.id, item);
+    // rawById is persisted as-is downstream, so bound each record at intake by
+    // redacting secrets and truncating long fields; records stay objects with ids.
+    const stored = redactModelRecord(item, secrets);
+    rawById.set(id, stored);
+    if (item.id !== id) rawById.set(item.id, stored);
 
     const meta = table.get(normalizeModelId(id));
+    const baseLimits = id.endsWith(":free") ? table.get(normalizeModelId(id.slice(0, -5)))?.limit : undefined;
     const caps = remoteCapabilities(item);
     const remoteName =
       typeof item.name === "string" && item.name !== item.id && !containsSecret(item.name, secrets)
@@ -441,12 +473,16 @@ export async function discoverAndEnrich(
     const context =
       positiveInt(item.context_window ?? item.max_model_len ?? item.context_length) ??
       positiveInt(meta?.limit?.context) ??
+      positiveInt(baseLimits?.context) ??
       DEFAULT_CONTEXT;
-    const limitInput = positiveInt(meta?.limit?.input);
+    const exactInput = positiveInt(meta?.limit?.input);
     const output =
       positiveInt(item.top_provider?.max_completion_tokens ?? item.max_completion_tokens ?? item.max_output_tokens) ??
       positiveInt(meta?.limit?.output) ??
-      DEFAULT_OUTPUT;
+      (baseLimits
+        ? Math.min(positiveInt(baseLimits.output) ?? DEFAULT_OUTPUT, context)
+        : DEFAULT_OUTPUT);
+    const limitInput = exactInput ?? positiveInt(Math.min(positiveInt(baseLimits?.input) ?? 0, context));
 
     const cost: Array<{ input: number; output: number; cache: { read: number; write: number } }> = [];
     if (meta?.cost) {
@@ -476,6 +512,8 @@ export async function discoverAndEnrich(
 
     nativeModels.push({
       id,
+      // Keep local refs stable for saved selections, but route with the provider's exact ID.
+      ...(item.id !== id && /^[\p{L}\p{N}/_:.@~\[\]-]{1,1024}$/u.test(item.id) ? { upstreamID: item.id } : {}),
       ...(detectEndpoint(item) ? { endpoint: detectEndpoint(item) } : {}),
       name: options.displayStyle === "name" ? remoteName ?? meta?.name ?? id : id,
       ...(typeof meta?.family === "string" && meta.family.length > 0 ? { family: meta.family } : {}),
@@ -499,7 +537,12 @@ export async function discoverAndEnrich(
 }
 
 export function applyNativeModel(draft: Record<string, unknown>, model: NativeModelSpec): void {
-  draft.modelID = model.id;
+  draft.modelID = model.upstreamID ?? model.id;
+  const { output } = model.capabilities;
+  if (!output.includes("text")) {
+    const media = output.find(type => type === "image" || type === "video" || type === "audio");
+    if (media) draft.type = media === "audio" ? "speech" : media;
+  }
   draft.name = model.name;
   if (model.family === undefined) delete draft.family;
   else draft.family = model.family;

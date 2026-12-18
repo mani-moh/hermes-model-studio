@@ -5,10 +5,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type {
   AuthSource,
+  BridgeHealthResponse,
   CatalogResponse,
   ConfigScope,
   DiscoveryMode,
+  LoopbackBridgeStatus,
   ManagedProviderInfo,
+  ProviderKeyResult,
+  ProviderKeyRotationMode,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
@@ -26,6 +30,7 @@ import {
 import {
   applyNativeModel,
   applyUniversalVariants,
+  cachedRegistryLinks,
   clearModelsDevCache,
   discoverAndEnrich,
   fetchEndpointModelsAndMeta,
@@ -254,6 +259,23 @@ export function createProviderService(
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
       editable: packageProtocol(providerPackage) !== undefined && packageProtocol(model.package ?? providerPackage) !== undefined,
     };
+  }
+
+  // Lazy single-model resolution for the inspector; mirrors the former per-row payload.
+  async function resolveModelEndpoint(input: { providerID: string; modelID: string }): Promise<ModelEndpointInfo> {
+    const fallback: ModelEndpointInfo = { mode: "auto", effective: null, detected: null, source: "provider", editable: false };
+    if (!input || typeof input.providerID !== "string" || typeof input.modelID !== "string" || !input.providerID || !input.modelID) return fallback;
+    try {
+      const [{ data: models }, { data: providers }] = await Promise.all([
+        host.model?.list() ?? { data: [] }, host.provider?.list() ?? { data: [] },
+      ]);
+      const model = models.find((item: RawModelLike) => item.providerID === input.providerID && item.id === input.modelID);
+      const provider = providers.find((item: any) => item.id === input.providerID);
+      if (!model || !provider) return fallback;
+      return endpointInfo(model, provider.package);
+    } catch {
+      return fallback;
+    }
   }
 
   async function setModelEndpoint(input: { providerID: string; modelID: string; mode: ModelEndpointMode }) {
@@ -1011,7 +1033,7 @@ export function createProviderService(
   }
 
   async function testProvider(
-    input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string },
+    input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string },
     callerSignal?: AbortSignal,
   ): Promise<ProviderTestResult> {
     const signal = link(callerSignal);
@@ -1023,12 +1045,18 @@ export function createProviderService(
       const fact = facts.get(input.providerID);
       const approved = originOf(fact?.baseURL);
       if (approved === checked.url.origin) {
-        const cred = await executionCredential({
-          id: input.providerID,
-          integrationID: fact?.integrationID ?? input.providerID,
-          settingsKey: fact?.settingsKey,
-        }).catch(() => ({ identity: "none", key: undefined }));
-        apiKey = cred.key;
+        if (input.keyId) {
+          const resolved = await store.resolveProviderKey(input.providerID, input.keyId);
+          if (!resolved) return { ok: false, message: "Selected API key was not found." };
+          apiKey = resolved;
+        } else {
+          const cred = await executionCredential({
+            id: input.providerID,
+            integrationID: fact?.integrationID ?? input.providerID,
+            settingsKey: fact?.settingsKey,
+          }).catch(() => ({ identity: "none", key: undefined }));
+          apiKey = cred.key;
+        }
       }
     }
     const secrets = [apiKey, ...urlSecrets(baseURL)].filter((v): v is string => Boolean(v));
@@ -1401,12 +1429,268 @@ export function createProviderService(
     );
   }
 
+  async function addProviderKey(input: {
+    readonly providerID: string;
+    readonly label: string;
+    readonly apiKey: string;
+    readonly activate?: boolean;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.addProviderKey(input.providerID, input, existingCred.key);
+      if (input.activate !== false && res.activeKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Added API key '${input.label.trim()}' for '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error, [input.apiKey]) };
+    }
+  }
+
+  async function selectProviderKey(input: { readonly providerID: string; readonly keyId: string }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.selectProviderKey(input.providerID, input.keyId, existingCred.key);
+      await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue });
+      metadataCache.delete(input.providerID);
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Switched active API key for '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function removeProviderKey(input: { readonly providerID: string; readonly keyId: string }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const res = await store.removeProviderKey(input.providerID, input.keyId);
+      if (res.removedWasActive && res.nextActiveKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.nextActiveKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Removed API key from '${input.providerID}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function importProviderKeys(input: {
+    readonly providerID: string;
+    readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>;
+    readonly activateFirst?: boolean;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const existingCred = await executionCredential({
+        id: input.providerID,
+        integrationID,
+        settingsKey: fact?.settingsKey,
+      }).catch(() => ({ identity: "none", key: undefined }));
+      const res = await store.importProviderKeys(input.providerID, input.entries, input.activateFirst === true, existingCred.key);
+      if (input.activateFirst && res.activeKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Imported ${res.imported} API key(s) for '${input.providerID}'.`,
+        imported: res.imported,
+        activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error, input.entries.map((e) => e.apiKey)) };
+    }
+  }
+
+  async function setProviderKeyPolicy(input: {
+    readonly providerID: string;
+    readonly rotation: ProviderKeyRotationMode;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const res = await store.setProviderKeyPolicy(input.providerID, input.rotation);
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return { ok: true, message: `Rotation policy set to '${res.keyRotation}'.`, ...res };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function rotateProviderKey(input: {
+    readonly providerID: string;
+    readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed";
+    readonly cooldownSeconds?: number;
+  }): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    try {
+      const fact = facts.get(input.providerID);
+      const integrationID = fact?.integrationID ?? input.providerID;
+      const res = await store.rotateProviderKey(input.providerID, { reason: input.reason, cooldownSeconds: input.cooldownSeconds });
+      if (res.selectedKeyValue) {
+        await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue }).catch(() => {});
+        metadataCache.delete(input.providerID);
+      }
+      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      return {
+        ok: true,
+        message: `Rotated '${input.providerID}' to API key '${res.selectedLabel}'.`,
+        activeApiKeyId: res.activeApiKeyId,
+        keyRotation: res.keyRotation,
+        apiKeys: res.apiKeys,
+      };
+    } catch (error) {
+      return { ok: false, message: safeMessage(error) };
+    }
+  }
+
+  async function testAllProviderKeys(
+    input: { readonly providerID: string },
+    callerSignal?: AbortSignal,
+  ): Promise<ProviderKeyResult> {
+    const idError = validateProviderId(input.providerID);
+    if (idError) return { ok: false, message: idError };
+    const saved = (await store.listProviderKeys())[input.providerID];
+    const baseURL = facts.get(input.providerID)?.baseURL;
+    if (!baseURL || !saved?.apiKeys.length) {
+      return { ok: false, message: "No saved API keys or endpoint found for this provider." };
+    }
+    const results = await Promise.all(
+      saved.apiKeys.map(async (slot) => {
+        const res = await testProvider({ providerID: input.providerID, baseURL, keyId: slot.id }, callerSignal);
+        const msg = res.message ?? "";
+        const status = res.ok
+          ? "ok" as const
+          : /401|403|unauthoriz|forbidden/i.test(msg)
+            ? "auth_failed" as const
+            : /402|quota|billing|credit/i.test(msg)
+              ? "billing_required" as const
+              : /429|rate.?limit/i.test(msg)
+                ? "rate_limited" as const
+                : "error" as const;
+        await store.recordProviderKeyHealth(input.providerID, slot.id, {
+          status,
+          checkedAt: Date.now(),
+          ...(typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {}),
+          message: msg.slice(0, 160),
+        });
+        return {
+          keyId: slot.id,
+          label: slot.label,
+          ok: res.ok,
+          status,
+          ...(typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {}),
+          message: msg.slice(0, 160),
+        };
+      }),
+    );
+    const updated = (await store.listProviderKeys())[input.providerID];
+    const okCount = results.filter((r) => r.ok).length;
+    emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+    return {
+      ok: true,
+      message: `Tested ${results.length} key(s): ${okCount} healthy.`,
+      activeApiKeyId: updated?.activeApiKeyId ?? null,
+      keyRotation: updated?.keyRotation ?? "manual",
+      apiKeys: updated?.apiKeys ?? [],
+      results,
+    };
+  }
+
+  async function bridgeHealth(callerSignal?: AbortSignal): Promise<BridgeHealthResponse> {
+    const signal = link(callerSignal);
+    const managed = await listManagedProviders();
+    const loopback = managed.providers.filter((p) => {
+      try {
+        const u = new URL(p.baseURL);
+        return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1");
+      } catch {
+        return false;
+      }
+    });
+    const bridges: LoopbackBridgeStatus[] = await Promise.all(
+      loopback.map(async (p) => {
+        const started = Date.now();
+        try {
+          const fact = facts.get(p.id);
+          const cred = await executionCredential({ id: p.id, integrationID: fact?.integrationID ?? p.id, settingsKey: fact?.settingsKey }).catch(() => ({ key: undefined }));
+          const ctrl = new AbortController();
+          const timerId = setTimeout(() => ctrl.abort(), 2000);
+          try {
+            const resp = await fetch(`${p.baseURL.replace(/\/+$/, "")}/models`, {
+              headers: { Accept: "application/json", ...(cred.key ? { Authorization: `Bearer ${cred.key}` } : {}) },
+              signal: AbortSignal.any([signal, ctrl.signal]),
+            });
+            const latencyMs = Date.now() - started;
+            if (resp.ok) {
+              const body = await resp.json().catch(() => null) as any;
+              return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: true, status: "online" as const, latencyMs, ...(Array.isArray(body?.data) ? { modelCount: body.data.length } : {}), checkedAt: Date.now(), message: "Online" };
+            }
+            const status = resp.status === 401 || resp.status === 403 ? "auth_required" as const : resp.status === 402 ? "quota_exhausted" as const : "offline" as const;
+            return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status, latencyMs, checkedAt: Date.now(), message: `HTTP ${resp.status}` };
+          } finally {
+            clearTimeout(timerId);
+          }
+        } catch {
+          return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status: "offline" as const, latencyMs: Date.now() - started, checkedAt: Date.now(), message: "Bridge unreachable" };
+        }
+      }),
+    );
+    return { checkedAt: Date.now(), bridges };
+  }
+
   async function listManagedProviders(): Promise<ProvidersListResponse> {
-    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings] = await Promise.all([
+    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings, savedKeys] = await Promise.all([
       host.provider?.list() ?? Promise.resolve({ data: [] }),
       host.model?.list() ?? Promise.resolve({ data: [] }),
       readAllConfiguredProviders(),
       store.getSettings(),
+      store.listProviderKeys(),
     ]);
     syncSettingsCache(currentSettings);
 
@@ -1494,6 +1778,10 @@ export function createProviderService(
           ...(inv?.refreshedAt ? { refreshedAt: inv.refreshedAt } : {}),
           ...(pending.has(id) ? { pending: true } : {}),
           ...(defaultProviderId === id ? { isDefaultModelProvider: true } : {}),
+          routeFingerprint: createHash("sha256").update(JSON.stringify([baseURL, savedKeys[id]?.activeApiKeyId ?? authSource, pkg])).digest("hex").slice(0, 16),
+          ...(savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
+            ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId, keyRotation: savedKeys[id].keyRotation }
+            : {}),
         };
       }),
     );
@@ -1525,12 +1813,17 @@ export function createProviderService(
         else if (item && typeof item === "object") collect(item);
       }
     };
-    for (const model of models) {
-      collect(model.settings);
-      collect({ headers: model.headers });
-      for (const value of Object.values(model.headers ?? {})) {
+    const collectHeaders = (headers: Record<string, unknown>) => {
+      for (const [name, value] of Object.entries(headers)) {
+        // OpenCode's public client title also names its built-in provider.
+        if (name.toLowerCase() === "x-title" && value === "opencode") continue;
         if (typeof value === "string") secrets.add(value);
       }
+    };
+    for (const model of models) {
+      collect(model.settings);
+      collect(model.headers);
+      collectHeaders(model.headers ?? {});
     }
     for (const provider of providers) collect(provider.settings);
 
@@ -1551,9 +1844,7 @@ export function createProviderService(
             headers: provider.headers ?? {},
             apiKey: model?.settings?.apiKey ?? provider.settings?.apiKey,
           };
-          for (const value of Object.values(target.headers)) {
-            if (typeof value === "string") secrets.add(value);
-          }
+          collectHeaders(target.headers);
           if (typeof target.apiKey === "string") secrets.add(target.apiKey);
           if (!target.baseURL || !METADATA_COMPATIBLE_RE.test(provider.package ?? model?.package ?? "")) {
             target.skip = "No configured compatible /models endpoint";
@@ -1642,17 +1933,17 @@ export function createProviderService(
     }
 
     const providerByID = new Map(providers.map((p: any) => [p.id as string, p]));
+    const registry = cachedRegistryLinks();
+    // Per-row endpoint info is resolved lazily by the inspector (endpointResolve);
+    // shipping it for every row cost ~110B × N on every catalog fetch.
     const rows = models
       .filter((m: RawModelLike) => m.enabled !== false)
-      .map((model: RawModelLike) => ({
-        ...normalizeModel(
-          model,
-          (providerByID.get(model.providerID) ?? {}) as { name?: string },
-          results.get(model.providerID)?.models?.get(model.id),
-          secretList,
-        ),
-        endpoint: endpointInfo(model, providerByID.get(model.providerID)?.package),
-      }));
+      .map((model: RawModelLike) => {
+        const remote = results.get(model.providerID)?.models?.get(model.id);
+        const linked = registry?.get(`${model.providerID}/${model.id}`);
+        const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
+        return normalizeModel(model, (providerByID.get(model.providerID) ?? {}) as { name?: string }, metadata, secretList);
+      });
 
     let usage: unknown = null;
     try {
@@ -1735,10 +2026,19 @@ export function createProviderService(
     addProvider,
     removeProvider,
     testProvider,
+    addProviderKey,
+    selectProviderKey,
+    removeProviderKey,
+    importProviderKeys,
+    testAllProviderKeys,
+    rotateProviderKey,
+    setProviderKeyPolicy,
+    bridgeHealth,
     listManagedProviders,
     getCatalog,
     syncSettingsCache,
     setModelEndpoint,
+    resolveModelEndpoint,
     syncModelEndpoints: (overrides: Record<string, ModelEndpointMode>) => { cachedModelEndpoints = overrides; },
     reloadHost: () => reloadHost(lifetime.signal),
     start() {

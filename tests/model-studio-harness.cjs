@@ -74,6 +74,8 @@ function createDocument() {
     replaceChild(node, previous) { this.insertBefore(node, previous); this.removeChild(previous); return previous; }
     replaceChildren(...nodes) { for (const child of [...this.childNodes]) this.removeChild(child); this.append(...nodes); }
     remove() { this.parentNode?.removeChild(this); }
+    contains(node) { for (let current = node; current; current = current.parentNode) if (current === this) return true; return false; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
     cloneNode(deep) {
       const copy = new Node(this.localName, this.nodeType, this.data);
       for (const [name, value] of Object.entries(this.attributes)) copy.setAttribute(name, value);
@@ -141,7 +143,7 @@ function createStudioHarness(options = {}) {
   const selectionKey = createHash('sha256').update(JSON.stringify(['p', 'x', variants])).digest('hex');
   const row = { selectionKey, id: 'x', name: '<script>model</script>', providerID: 'p', provider: 'Provider', price: { input: 0, output: 2, currency: 'USD', source: 'Provider API' }, limit: { context: 4000, output: null }, variants, metadata: { description: '<script>unsafe</script>' }, endpoint: { mode: 'auto', effective: 'chat-completions', detected: 'chat-completions', source: 'metadata', editable: true } };
   const data = { models: [row], providers: [{ id: 'p', status: 'Provider API loaded', limits: null }], updatedAt: '2026-12-08T00:00:00.000Z', usage: null };
-  const settings = { aaUsePro: false, autoVerifyFree: false, autoVerifyConcurrency: 1, autoVerifyStaleDays: 30, autoVerifyAllowConfigZero: false, universalReasoningEfforts: true, defaultProviderScope: 'global', displayStyle: 'slug', providerDiscoverOverrides: {} };
+  const settings = { aaUsePro: false, universalReasoningEfforts: true, defaultProviderScope: 'global', displayStyle: 'slug', providerDiscoverOverrides: {} };
   const handlers = {
     catalog: async () => plain(pending ? await pending : data),
     analysis: async () => ({ status: 'Loaded', models: plain(options.analysisModels ?? [{ id: 'aa-x', slug: 'x', name: 'X (high)', version: '5', evaluations: { artificial_analysis_intelligence_index: 50, other_benchmark: 17 }, speed: 100, latency: 1, costPerTask: 2 }]) }),
@@ -150,11 +152,16 @@ function createStudioHarness(options = {}) {
     verificationList: async () => ({ records: {} }),
     styleBankList: async () => ({ templates: [] }),
     connectAnalysis: async () => ({ connected: true }),
+    endpointResolve: async ({ providerID, modelID }) => {
+      const model = data.models.find(m => m.providerID === providerID && m.id === modelID);
+      return model?.endpoint ?? null;
+    },
     modelEndpointSet: async ({ providerID, modelID, mode }) => {
       const model = data.models.find(m => m.providerID === providerID && m.id === modelID);
       model.endpoint = { ...model.endpoint, mode, effective: mode === 'auto' ? model.endpoint.detected : mode === 'provider-default' ? 'chat-completions' : mode, source: mode === 'auto' ? 'metadata' : 'manual' };
       return { ok: true };
     },
+    bridgeHealth: async () => ({ checkedAt: Date.now(), bridges: [] }),
     ...options.rpc,
   };
   const rpc = new Proxy({}, { get: (_target, name) => name === 'events' ? undefined : async (input, callOptions) => {
@@ -229,4 +236,4 @@ function createStudioHarness(options = {}) {
   };
 }
 
-module.exports = { createStudioHarness, elements, hasClass, byLabel, button, field, fire, click, input, until };
+module.exports = { createStudioHarness, createDocument, elements, hasClass, byLabel, button, field, fire, click, input, until };

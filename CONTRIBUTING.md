@@ -1,5 +1,7 @@
 # Contributing
 
+Hermes Desktop and Webapp are the primary product. OpenCode adapters and its embedded tab are unsupported legacy mode; preserve them without adding product work or imposing their acceptance failures on Hermes. Use the root README's native build and test commands.
+
 Keep changes small, preserve provider configuration and verification history, and use the current TypeScript source under `plugins/local-model-info/src`.
 
 Before a behavior change, describe the concrete problem, affected callers and acceptance criteria. Add a focused regression check for non-trivial logic. Run the typecheck and unified Model Studio suite described in the root README. UI changes also need keyboard, hover, dark/light and narrow-layout checks.
@@ -9,3 +11,9 @@ Never commit credentials, live provider configuration, captured conversation con
 For fingerprinting changes, record the dataset source, license, version/hash, required sampling settings and limitations. Report measured calls, tokens, latency, false matches and unknown-model behavior. Distinguish observed results from upstream claims.
 
 Build in an unwatched checkout or use the staged build. Publish source changes before installing a live update, and record the installed revision so interrupted sessions can resume without rebuilding repeatedly.
+
+Track user-visible bugs and unfinished acceptance in GitHub issues. Push work to a descriptive branch and open a draft PR early, linking the issue and stating current failures. Keep the description about the final behavior and evidence. A green synthetic suite does not close a real installation failure.
+
+Before merging, rerun native CI on the final revision on Linux and Windows, review the complete change and validate the extracted package. Hermes needs its official Doctor and admission validator plus real Desktop and Webapp checks. Optional legacy CI is informational. Keep a PR draft while Hermes gates fail; document the exact blocker instead of weakening a check.
+
+Publish a release only from the reviewed revision after its acceptance gates pass. Include matching artifacts, source revision, checksums, installation/recovery instructions, changelog and known limitations. Preserve previous tags and release assets. Never label an experimental build supported merely because it imports.

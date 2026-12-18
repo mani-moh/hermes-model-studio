@@ -3,16 +3,19 @@ import { createStore, reconcile } from "solid-js/store";
 import type { Context, MountedSession, ServerRef } from "@opencode/plugin/gui";
 import {
   DEFAULT_BENCHMARK,
+  applyTaskScoring,
   buildAAIndex,
+  computeParetoFrontier,
   filterModels,
   matchAnalysis,
   modelRef,
   rankModels,
 } from "../../shared/explorer.js";
 import { StudioRpc } from "../../shared/rpc.js";
-import type { ModelEndpointMode } from "../../shared/endpoints.js";
+import type { ModelEndpointInfo, ModelEndpointMode } from "../../shared/endpoints.js";
 import type {
   AAResponse,
+  BridgeHealthResponse,
   CatalogModel,
   CatalogResponse,
   CcfpResult,
@@ -21,26 +24,35 @@ import type {
   EnrichedModel,
   ExplorerFilters,
   ManagedProviderInfo,
+  ProviderApiMode,
+  ProviderEndpointResult,
+  ProviderKeyResult,
+  ProviderKeyRotationMode,
   ProviderRefreshResult,
   ProviderRemoveResult,
   ProviderSaveResult,
   ProviderTestResult,
   ProvidersListResponse,
+  SettingsUpdatePatch,
   StudioSettings,
   StyleClassificationResult,
   StyleTemplate,
   VerificationMethod,
+  VerificationProvenance,
   VerificationRecord,
   WorkloadConfig,
 } from "../../shared/types.js";
 import { STYLE_VECTOR_DIM } from "../../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../../shared/style-seed-bank.js";
 import { runCcfpCheck } from "./ccfpDetector.js";
-import { isAutoVerifiableChatModel, isConfirmedFreeModel } from "../../shared/verification.js";
+import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { checkFailureMessage, extractFailureReason, runVerificationCheck } from "./detector.js";
 import { runStyleCheck } from "./styleDetector.js";
 
 const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
+// Passive reopening reuses the last successful catalog/analysis for this long;
+// fixed from that success (never sliding), then the next passive load refetches.
+const CATALOG_FRESH_MS = 300_000;
 
 export function formatCount(value: number | null | undefined): string {
   return value == null ? "—" : Number(value).toLocaleString();
@@ -71,17 +83,17 @@ export interface StudioClientState {
   readonly analysisStatus: () => string;
   readonly providersData: () => ProvidersListResponse | null;
   readonly providersLoading: () => boolean;
+  readonly bridgeHealth: () => BridgeHealthResponse | null;
+  readonly bridgeHealthLoading: () => boolean;
   readonly settings: () => StudioSettings;
   readonly verifications: Readonly<Record<string, VerificationRecord>>;
   readonly styleBank: () => StyleTemplate[];
   readonly activeChecks: Readonly<Record<string, CheckProgress>>;
   readonly favorites: () => string[];
+  readonly recentModels: () => string[];
   readonly compared: () => string[];
   readonly filters: () => ExplorerFilters;
   readonly workload: () => WorkloadConfig;
-  readonly autoQueueRunning: () => boolean;
-  readonly autoQueuePaused: () => boolean;
-  readonly autoQueueRemaining: () => number;
   readonly aaIndex: () => ReturnType<typeof buildAAIndex> | null;
   readonly enrichedModels: () => EnrichedModel[];
   readonly rankedModels: () => EnrichedModel[];
@@ -89,12 +101,16 @@ export interface StudioClientState {
   loadCatalog: (refresh?: boolean) => Promise<void>;
   loadAnalysis: (refresh?: boolean) => Promise<void>;
   loadProviders: () => Promise<void>;
+  loadBridgeHealth: () => Promise<void>;
   loadVerifications: () => Promise<void>;
   loadStyleBank: () => Promise<void>;
   loadSettings: () => Promise<void>;
-  updateSettings: (patch: Partial<StudioSettings>) => Promise<StudioSettings>;
+  updateSettings: (patch: SettingsUpdatePatch) => Promise<StudioSettings>;
   connectAnalysis: (key: string) => Promise<{ readonly connected: boolean; readonly status?: string }>;
   toggleFavorite: (ref: string) => void;
+  recordRecentModel: (ref: string) => void;
+  getModelEffort: (ref: string) => string | undefined;
+  setModelEffort: (ref: string, effort: string | undefined) => void;
   toggleCompare: (ref: string) => { readonly ok: boolean; readonly reason?: string };
   clearCompare: () => void;
   setFilters: (next: ExplorerFilters | ((prev: ExplorerFilters) => ExplorerFilters)) => void;
@@ -102,7 +118,7 @@ export interface StudioClientState {
   setWorkload: (next: WorkloadConfig | ((prev: WorkloadConfig) => WorkloadConfig)) => void;
   verifyModel: (
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
-    source: "auto" | "manual" | "pill",
+     source: "manual" | "pill",
     method?: VerificationMethod,
   ) => Promise<VerificationRecord | null>;
   enrollStyleReference: (
@@ -110,11 +126,15 @@ export interface StudioClientState {
     existingStyle?: StyleClassificationResult,
   ) => Promise<StyleTemplate | null>;
   removeStyleReference: (id: string) => Promise<void>;
-  verifyMissingFreeModels: () => void;
-  pauseAutoQueue: () => void;
-  resumeAutoQueue: () => void;
   clearVerifications: (ref?: string) => Promise<void>;
-  testProvider: (input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string }) => Promise<ProviderTestResult>;
+  testProvider: (input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string }) => Promise<ProviderTestResult>;
+  addProviderKey: (input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) => Promise<ProviderKeyResult>;
+  selectProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
+  removeProviderKey: (input: { readonly providerID: string; readonly keyId: string }) => Promise<ProviderKeyResult>;
+  importProviderKeys: (input: { readonly providerID: string; readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>; readonly activateFirst?: boolean }) => Promise<ProviderKeyResult>;
+  testAllProviderKeys: (input: { readonly providerID: string }) => Promise<ProviderKeyResult>;
+  rotateProviderKey: (input: { readonly providerID: string; readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed"; readonly cooldownSeconds?: number }) => Promise<ProviderKeyResult>;
+  setProviderKeyPolicy: (input: { readonly providerID: string; readonly rotation: ProviderKeyRotationMode }) => Promise<ProviderKeyResult>;
   saveProvider: (input: {
     readonly providerID: string;
     readonly baseURL: string;
@@ -123,23 +143,23 @@ export interface StudioClientState {
     readonly scope?: ConfigScope;
     readonly overwrite?: boolean;
     readonly discover?: boolean;
+    readonly apiMode?: ProviderApiMode;
   }) => Promise<ProviderSaveResult>;
+  setProviderEndpoint: (input: { readonly providerID: string; readonly apiMode: ProviderApiMode; readonly scope?: ConfigScope }) => Promise<ProviderEndpointResult>;
   removeProvider: (input: { readonly providerID: string; readonly scope?: ConfigScope }) => Promise<ProviderRemoveResult>;
   refreshProviders: (providerID?: string) => Promise<ProviderRefreshResult>;
   setModelEndpoint: (model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) => Promise<void>;
+  resolveEndpoint: (model: Pick<CatalogModel, "id" | "providerID">) => Promise<ModelEndpointInfo | null>;
   dispose: () => void;
 }
 
 const DEFAULT_SETTINGS: StudioSettings = {
   aaUsePro: false,
-  autoVerifyFree: false,
-  autoVerifyConcurrency: 1,
-  autoVerifyStaleDays: 30,
-  autoVerifyAllowConfigZero: false,
   universalReasoningEfforts: true,
   defaultProviderScope: "global",
   displayStyle: "slug",
   providerDiscoverOverrides: {},
+  aaMatches: {},
 };
 
 export interface StudioSessionTarget {
@@ -151,7 +171,9 @@ export interface StudioSessionTarget {
 const instances = new Map<string, StudioClientState>();
 
 export function getStudioStore(session: StudioSessionTarget): StudioClientState {
-  const scopeKey = `${session.server.id ?? ""}\0${session.directory}`;
+  const serverId = session.server.id ?? "";
+  // Hermes profiles share one store across chats regardless of transient workspace hydration.
+  const scopeKey = serverId.startsWith("hermes:") ? serverId : `${serverId}\0${session.directory}`;
   const existing = instances.get(scopeKey);
   if (existing) return existing;
 
@@ -164,14 +186,35 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   return createRoot((disposeRoot) => {
   const client = sessionLike.server.client.rpc(StudioRpc) as any;
   const locationOpt = { location: { directory: sessionLike.directory } };
-  const favKey = `local-model-info:favorites:${sessionLike.server.id ?? ""}:${sessionLike.directory}`;
+  const favKey = serverId.startsWith("hermes:")
+    ? `local-model-info:favorites:${serverId}`
+    : `local-model-info:favorites:${serverId}:${sessionLike.directory}`;
+  const recentKey = `local-model-info:recent:${sessionLike.server.id ?? ""}`;
+  const effortKey = `local-model-info:efforts:${sessionLike.server.id ?? ""}`;
+  const hostPreferences = (sessionLike.server.client as unknown as {
+    readonly studioPreferences?: { get(): Promise<{ favorites: string[] }>; set(input: { favorites: string[] }): Promise<unknown> };
+  }).studioPreferences;
 
   let initialFavs: string[] = [];
+  let initialRecent: string[] = [];
+  let savedEfforts: Record<string, string> = {};
   try {
     const parsed = JSON.parse(localStorage.getItem(favKey) ?? "[]");
     if (Array.isArray(parsed)) initialFavs = parsed.filter((r): r is string => typeof r === "string").slice(0, 2000);
   } catch {
     initialFavs = [];
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(recentKey) ?? "[]");
+    if (Array.isArray(parsed)) initialRecent = parsed.filter((r): r is string => typeof r === "string").slice(0, 12);
+  } catch {
+    initialRecent = [];
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(effortKey) ?? "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) savedEfforts = parsed;
+  } catch {
+    savedEfforts = {};
   }
 
   const [catalog, setCatalog] = createSignal<CatalogResponse | null>(null);
@@ -182,11 +225,21 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const [analysisStatus, setAnalysisStatus] = createSignal("AA not loaded");
   const [providersData, setProvidersData] = createSignal<ProvidersListResponse | null>(null);
   const [providersLoading, setProvidersLoading] = createSignal(false);
+  const [bridgeHealth, setBridgeHealth] = createSignal<BridgeHealthResponse | null>(null);
+  const [bridgeHealthLoading, setBridgeHealthLoading] = createSignal(false);
   const [settings, setSettings] = createSignal<StudioSettings>(DEFAULT_SETTINGS);
   const [verifications, setVerifications] = createStore<Record<string, VerificationRecord>>({});
   const [styleBank, setStyleBank] = createSignal<StyleTemplate[]>([...SEED_STYLE_TEMPLATES]);
   const [activeChecks, setActiveChecks] = createStore<Record<string, CheckProgress>>({});
   const [favorites, setFavorites] = createSignal<string[]>(initialFavs);
+  const [recentModels, setRecentModels] = createSignal<string[]>(initialRecent);
+  let favoritesEdited = false;
+  let favoritesQueue: Promise<unknown> = Promise.resolve();
+  if (hostPreferences) {
+    void hostPreferences.get().then(value => {
+      if (!favoritesEdited && Array.isArray(value.favorites)) setFavorites(value.favorites.filter(ref => typeof ref === "string").slice(0, 2000));
+    }).catch(() => {});
+  }
   const [compared, setCompared] = createSignal<string[]>([]);
   const [filters, setFilters] = createSignal<ExplorerFilters>({
     currency: "USD",
@@ -194,17 +247,23 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     sort: "name",
   });
   const [workload, setWorkload] = createSignal<WorkloadConfig>({ input: 1000, output: 500, tasks: 1 });
-  const [autoQueueRunning, setAutoQueueRunning] = createSignal(false);
-  const [autoQueuePaused, setAutoQueuePaused] = createSignal(false);
-  const [autoQueueRemaining, setAutoQueueRemaining] = createSignal(0);
 
   let catalogController: AbortController | undefined;
   let catalogSeq = 0;
+  let catalogLoadedAt = 0;
   let aaController: AbortController | undefined;
   let aaSeq = 0;
+  let analysisLoadedAt = 0;
+  let settingsUpdatesInFlight = 0;
+  let settingsLoadSeq = 0;
+  let settingsMutationSeq = 0;
   let migratedLegacyDb = false;
-  let autoQueueActive = false;
-  let settingsReady: Promise<void> | undefined;
+  const verificationLifetime = new AbortController();
+
+  function verificationSignal(): AbortSignal {
+    const signal = (sessionLike.server.client as unknown as { readonly studioSignal?: AbortSignal }).studioSignal;
+    return signal ? AbortSignal.any([signal, verificationLifetime.signal]) : verificationLifetime.signal;
+  }
 
   const aaIndex = createMemo(() => {
     const records = analysis()?.models;
@@ -215,9 +274,18 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     const models = catalog()?.models ?? [];
     const records = analysis()?.models ?? [];
     const idx = aaIndex();
+    const manual = settings().aaMatches ?? {};
     if (!models.length) return [];
     if (!records.length || !idx) return models;
     return models.map((model) => {
+      const savedId = manual[modelRef(model)];
+      if (savedId) {
+        // Manual corrections resolve only a unique current AA record; stale/ambiguous IDs stay unmatched.
+        const exact = idx.byId.get(savedId) ?? [];
+        return exact.length === 1
+          ? { ...model, analysis: exact[0], matchMethod: "Manual correction", matchConfidence: 1 }
+          : model;
+      }
       const match = matchAnalysis(model, records, idx);
       return match
         ? { ...model, analysis: match.record, matchMethod: match.method, matchConfidence: match.confidence }
@@ -227,7 +295,11 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   const rankedModels = createMemo<EnrichedModel[]>(() => {
     const f = filters();
-    return rankModels(enrichedModels(), f.benchmark || DEFAULT_BENCHMARK, f.scoreOrder || "high");
+    const wl = { ...workload(), currency: f.currency || "USD" };
+    const benchmark = f.benchmark || DEFAULT_BENCHMARK;
+    const ranked = rankModels(enrichedModels(), benchmark, f.scoreOrder || "high");
+    const scored = applyTaskScoring(ranked, f.taskPreset, wl);
+    return computeParetoFrontier(scored, wl, benchmark);
   });
 
   const filteredModels = createMemo<EnrichedModel[]>(() => {
@@ -307,32 +379,61 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadSettings() {
+  async function loadSettings(force = false) {
+    const loadSeq = ++settingsLoadSeq;
+    const mutationAtStart = settingsMutationSeq;
     try {
-      const res = await client.settingsGet({}, locationOpt);
-      if (res && typeof res === "object") setSettings(res as StudioSettings);
+      // A signaled call bypasses the Hermes host's read-only dedupe, which could
+      // otherwise resolve a settingsUpdated event with a pre-change snapshot.
+      const res = await client.settingsGet({}, force ? { ...locationOpt, signal: new AbortController().signal } : locationOpt);
+      if (res && typeof res === "object") {
+        // Discard responses superseded by a newer load or overtaken by a successful
+        // local update while in flight; retained settings stay the newest known.
+        if (loadSeq !== settingsLoadSeq || mutationAtStart !== settingsMutationSeq) return;
+        const loaded = res as StudioSettings;
+        setSettings({ ...DEFAULT_SETTINGS, ...loaded, aaMatches: loaded.aaMatches ?? {} });
+      }
     } catch {
-      // ignore
+      // ignore; current settings (including newer successful updates) are retained
     }
   }
 
-  async function updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+  async function updateSettings(patch: SettingsUpdatePatch): Promise<StudioSettings> {
     const prev = settings();
-    const res = (await client.settingsUpdate(patch, locationOpt)) as StudioSettings;
-    if (res) setSettings(res);
+    settingsUpdatesInFlight++;
+    let res: StudioSettings;
+    try {
+      // Never send an untrusted aaMatches map; single aaMatch entries merge server-side.
+      const { aaMatches: _ignored, ...wirePatch } = patch as SettingsUpdatePatch & { aaMatches?: unknown };
+      res = (await client.settingsUpdate(wirePatch, locationOpt)) as StudioSettings;
+      if ((res as { ok?: unknown } | null)?.ok === false) {
+        throw new Error((res as { message?: string }).message || "Settings update was rejected.");
+      }
+    } finally {
+      settingsUpdatesInFlight--;
+    }
+    if (res) {
+      settingsMutationSeq++;
+      setSettings({ ...res, aaMatches: res.aaMatches ?? prev.aaMatches ?? {} });
+    }
     if (patch.aaUsePro !== undefined && patch.aaUsePro !== prev.aaUsePro) {
-      void loadAnalysis(false);
+      void loadAnalysis(false, true);
     }
     if (
       (patch.universalReasoningEfforts !== undefined && patch.universalReasoningEfforts !== prev.universalReasoningEfforts) ||
-      (patch.displayStyle !== undefined && patch.displayStyle !== prev.displayStyle)
+      (patch.displayStyle !== undefined && patch.displayStyle !== prev.displayStyle) ||
+      (patch.providerDiscoverOverrides !== undefined &&
+        JSON.stringify(patch.providerDiscoverOverrides) !== JSON.stringify(prev.providerDiscoverOverrides))
     ) {
-      void loadCatalog(false);
+      void loadCatalog(false, false, true);
     }
     return res ?? settings();
   }
 
-  async function loadCatalog(refresh = false, catalogOnly = false) {
+  // Force bypasses the passive freshness window; events/mutations call it
+  // directly so a stale cache never survives a known change.
+  async function loadCatalog(refresh = false, catalogOnly = false, force = false) {
+    if (!refresh && !force && catalogLoadedAt && Date.now() - catalogLoadedAt < CATALOG_FRESH_MS && catalog()) return;
     catalogController?.abort();
     catalogController = new AbortController();
     const signal = catalogController.signal;
@@ -340,29 +441,18 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     setCatalogLoading(true);
     setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
     try {
-      if (!catalog() && !catalogOnly) {
-        const initial = (await client.catalog({ catalogOnly: true }, { ...locationOpt, signal })) as CatalogResponse;
-        if (signal.aborted || seq !== catalogSeq) return;
-        setCatalog(initial);
-        const available = new Set(initial.models.map(modelRef));
-        setCompared((prev) => prev.filter((ref) => available.has(ref)));
-      }
       const updated = (await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal })) as CatalogResponse;
       if (signal.aborted || seq !== catalogSeq) return;
+      catalogLoadedAt = catalogOnly ? 0 : Date.now();
       setCatalog(updated);
       const available = new Set(updated.models.map(modelRef));
       setCompared((prev) => prev.filter((ref) => available.has(ref)));
       setCatalogStatus(
         `Updated ${new Date(updated.updatedAt).toLocaleTimeString()} · ${updated.models.length.toLocaleString()} models across ${updated.providers.length} providers`,
       );
-      // Wait for server settings before deciding whether background auto-verification is enabled.
-      if (settingsReady) await settingsReady;
-      if (signal.aborted || seq !== catalogSeq) return;
-      if (!catalogOnly && settings().autoVerifyFree && !autoQueuePaused()) {
-        void scheduleFreeChecks(updated.models);
-      }
     } catch {
       if (!signal.aborted && seq === catalogSeq) {
+        catalogLoadedAt = 0;
         setCatalogStatus("Metadata request failed — catalog models remain selectable.");
       }
     } finally {
@@ -370,7 +460,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadAnalysis(refresh = false) {
+  async function loadAnalysis(refresh = false, force = false) {
+    if (!refresh && !force && analysisLoadedAt && Date.now() - analysisLoadedAt < CATALOG_FRESH_MS && analysis()) return;
     aaController?.abort();
     aaController = new AbortController();
     const signal = aaController.signal;
@@ -383,12 +474,21 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         { ...locationOpt, signal },
       )) as AAResponse;
       if (signal.aborted || seq !== aaSeq) return;
+      if (!res || typeof res.status !== "string" || !Array.isArray(res.models)) {
+        analysisLoadedAt = 0;
+        setAnalysisStatus("Artificial Analysis unavailable.");
+        return;
+      }
+      analysisLoadedAt = res.status === "Loaded" || res.status === "Not connected" || (res.stale === true && res.models.length > 0)
+        ? Date.now()
+        : 0;
       setAnalysis(res);
       setAnalysisStatus(
         `${res.status} · ${res.models?.length ?? 0} AA configs${res.tier ? ` (${res.tier})` : ""}${res.stale ? " · stale cache" : ""}${res.quota?.remaining != null ? ` · ${res.quota.remaining} req left` : ""}`,
       );
     } catch {
       if (!signal.aborted && seq === aaSeq) {
+        analysisLoadedAt = 0;
         setAnalysisStatus("Artificial Analysis unavailable.");
       }
     } finally {
@@ -408,6 +508,44 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
+  async function loadBridgeHealth() {
+    if (typeof client.bridgeHealth !== "function") return;
+    setBridgeHealthLoading(true);
+    try {
+      const res = (await client.bridgeHealth({}, locationOpt)) as BridgeHealthResponse;
+      if (res && Array.isArray(res.bridges)) setBridgeHealth(res);
+    } catch {
+      // ignore
+    } finally {
+      setBridgeHealthLoading(false);
+    }
+  }
+
+  function recordRecentModel(ref: string) {
+    if (!ref) return;
+    setRecentModels((prev) => {
+      const next = [ref, ...prev.filter((item) => item !== ref)].slice(0, 12);
+      try { localStorage.setItem(recentKey, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }
+
+  function getModelEffort(ref: string): string | undefined {
+    const val = savedEfforts[ref];
+    return typeof val === "string" && val ? val : undefined;
+  }
+
+  function setModelEffort(ref: string, effort: string | undefined) {
+    if (!ref) return;
+    if (effort) savedEfforts = { ...savedEfforts, [ref]: effort };
+    else {
+      const next = { ...savedEfforts };
+      delete next[ref];
+      savedEfforts = next;
+    }
+    try { localStorage.setItem(effortKey, JSON.stringify(savedEfforts)); } catch { /* ignore */ }
+  }
+
   async function connectAnalysis(key: string) {
     const res = (await client.connectAnalysis({ key }, locationOpt)) as { connected: boolean; status?: string };
     if (res?.connected) void loadAnalysis(true);
@@ -415,6 +553,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }
 
   function toggleFavorite(ref: string) {
+    favoritesEdited = true;
     setFavorites((prev) => {
       const next = prev.includes(ref) ? prev.filter((item) => item !== ref) : [...prev, ref];
       try {
@@ -422,8 +561,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       } catch {
         // best-effort persistence
       }
+      if (hostPreferences) favoritesQueue = favoritesQueue.catch(() => {}).then(() => hostPreferences.set({ favorites: next }));
       return next;
     });
+    void favoritesQueue.catch(() => {});
   }
 
   function toggleCompare(ref: string): { ok: boolean; reason?: string } {
@@ -453,27 +594,61 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   async function verifyModel(
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
-    source: "auto" | "manual" | "pill",
+    source: "manual" | "pill",
     method: VerificationMethod = "dubias",
+    signal = verificationSignal(),
   ): Promise<VerificationRecord | null> {
     const ref = modelRef(model);
-    const prev = verifications[ref];
-    const free = isConfirmedFreeModel(model, settings().autoVerifyAllowConfigZero);
+    const cancelled = () => {
+      if (!signal.aborted) return false;
+      setActiveChecks(ref, undefined!);
+      return true;
+    };
+    if (cancelled()) return null;
+    const beginVerification = (sessionLike.server.client as unknown as {
+      studioVerification?: (model: { providerID: string; id: string; variant?: string }, signal: AbortSignal) => Promise<{
+        provenance: VerificationProvenance; session: { directory: string; server: { client: any } };
+      }>;
+    }).studioVerification;
+    const verification = await beginVerification?.(model, signal).catch(error => {
+      if (signal.aborted) return undefined;
+      throw error;
+    });
+    if (cancelled()) return null;
+    const checkSession = verification ? { ...sessionLike, ...verification.session } : sessionLike;
+    const checkClient = checkSession.server.client.rpc(StudioRpc) as any;
+    const previous = verifications[ref];
+    const prev = verification && previous?.provenance?.route !== verification.provenance.route ? undefined : previous;
+    const free = isConfirmedFreeModel(model);
+    let combinedRecord: VerificationRecord | undefined;
+    const save = async (record: VerificationRecord) => {
+      const entry = { ...record, ...(verification ? { provenance: verification.provenance } : {}) };
+      const result = await checkClient.verificationSave({ ref, entry }, locationOpt);
+      if (result?.ok === false) {
+        await loadVerifications();
+        throw new Error(result.message || "Verification evidence could not be saved.");
+      }
+      if (cancelled()) return null;
+      setVerifications(ref, entry);
+      return entry;
+    };
 
     if (method === "ccfp" || method === "both") {
       let ccfpResult: CcfpResult;
       try {
         ccfpResult = await runCcfpCheck({
-          session: sessionLike,
+          session: checkSession,
           model,
           ref,
           source,
-          onProgress: (p) => setActiveChecks(ref, { ...p, method }),
+          signal,
+          onProgress: (p) => { if (!signal.aborted) setActiveChecks(ref, { ...p, method }); },
           onClearProgress: () => {
             if (method === "ccfp") setActiveChecks(ref, undefined!);
           },
         });
       } catch (err: any) {
+        if (cancelled()) return null;
         ccfpResult = {
           decision: "failed",
           datasetVersion: "2.7.0",
@@ -493,6 +668,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
           errorMessage: extractFailureReason(err, err?.checkStage ?? "model"),
         };
       }
+      if (cancelled()) return null;
       const baseRecord: VerificationRecord = prev
         ? { ...prev, ccfp: ccfpResult, checkedAt: Date.now() }
         : {
@@ -511,24 +687,27 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
             checkedAt: Date.now(),
             ccfp: ccfpResult,
           };
-      setVerifications(ref, baseRecord);
-      void client.verificationSave({ ref, entry: baseRecord }, locationOpt).catch(() => {});
-      if (method === "ccfp") return baseRecord;
+      if (method === "ccfp") {
+        return save(baseRecord);
+      }
+      combinedRecord = baseRecord;
     }
 
     if (method === "style") {
       let styleResult: StyleClassificationResult | undefined;
       try {
         styleResult = await runStyleCheck({
-          session: sessionLike,
+          session: checkSession,
           model,
           ref,
           bank: styleBank(),
           source,
-          onProgress: (p) => setActiveChecks(ref, { ...p, method }),
+          signal,
+          onProgress: (p) => { if (!signal.aborted) setActiveChecks(ref, { ...p, method }); },
           onClearProgress: () => setActiveChecks(ref, undefined!),
         });
       } catch (err: any) {
+        if (cancelled()) return null;
         styleResult = {
           probeVersion: "style-v1",
           decision: "failed",
@@ -548,6 +727,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
           errorMessage: extractFailureReason(err, err?.checkStage ?? "model"),
         };
       }
+      if (cancelled()) return null;
       const baseRecord: VerificationRecord = prev
         ? { ...prev, style: styleResult, checkedAt: Date.now() }
         : {
@@ -566,33 +746,33 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
             checkedAt: Date.now(),
             style: styleResult,
           };
-      setVerifications(ref, baseRecord);
-      void client.verificationSave({ ref, entry: baseRecord }, locationOpt).catch(() => {});
-      return baseRecord;
+      return save(baseRecord);
     }
 
-    const latest = verifications[ref] ?? prev;
+    if (cancelled()) return null;
+    const latest = combinedRecord ?? (verification ? prev : verifications[ref] ?? prev);
     try {
       const record = await runVerificationCheck({
-        session: sessionLike,
+        session: checkSession,
         model,
         ref,
         free,
         source,
+        signal,
         prevAttempts: latest?.attempts ?? 0,
         prevLabel: latest?.label ?? null,
-        onProgress: (p) => setActiveChecks(ref, { ...p, method }),
+        onProgress: (p) => { if (!signal.aborted) setActiveChecks(ref, { ...p, method }); },
         onClearProgress: () => setActiveChecks(ref, undefined!),
       });
+      if (cancelled()) return null;
       const merged: VerificationRecord = {
         ...record,
         ...(latest?.ccfp ? { ccfp: latest.ccfp } : {}),
         ...(latest?.style ? { style: latest.style } : {}),
       };
-      setVerifications(ref, merged);
-      void client.verificationSave({ ref, entry: merged }, locationOpt).catch(() => {});
-      return merged;
+      return save(merged);
     } catch (error: any) {
+      if (cancelled()) return null;
       if (error?.alreadyRunning) return null;
       const stage = error?.checkStage ?? "model";
       const reason = extractFailureReason(error, stage);
@@ -618,12 +798,11 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
             ...(latest?.ccfp ? { ccfp: latest.ccfp } : {}),
             ...(latest?.style ? { style: latest.style } : {}),
           };
-      setVerifications(ref, failedRecord);
-      void client.verificationSave({ ref, entry: failedRecord }, locationOpt).catch(() => {});
-      if (source !== "auto" && method !== "both") {
+      const saved = await save(failedRecord);
+      if (method !== "both") {
         throw Object.assign(new Error(checkFailureMessage(error, stage)), { cause: error });
       }
-      return failedRecord;
+      return saved;
     }
   }
 
@@ -631,15 +810,18 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
     existingStyle?: StyleClassificationResult,
   ): Promise<StyleTemplate | null> {
-    const ref = modelRef(model);
+    const signal = verificationSignal();
+    if (signal.aborted) return null;
     let style = existingStyle;
     if (!style || style.vector.length !== STYLE_VECTOR_DIM || style.probesAnswered < 4) {
-      const rec = await verifyModel(model, "manual", "style");
-      style = rec?.style;
+      const rec = await verifyModel(model, "manual", "style", signal);
+      if (signal.aborted || !rec) return null;
+      style = rec.style;
     }
     if (!style || style.vector.length !== STYLE_VECTOR_DIM || style.probesAnswered < 4) {
       throw new Error(style?.errorMessage || "Not enough style probe responses to create a reference template.");
     }
+    if (signal.aborted) return null;
     const res = await client.styleBankEnroll(
       {
         id: model.id,
@@ -648,8 +830,9 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         vector: [...style.vector],
         signals: style.signals,
       },
-      locationOpt,
-    );
+      { ...locationOpt, signal },
+    ).catch((error: unknown) => { if (!signal.aborted) throw error; });
+    if (signal.aborted) return null;
     if (Array.isArray(res?.bank)) {
       setStyleBank(res.bank as StyleTemplate[]);
     }
@@ -661,77 +844,6 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     if (Array.isArray(res?.bank)) setStyleBank(res.bank as StyleTemplate[]);
   }
 
-  async function scheduleFreeChecks(models: readonly CatalogModel[]) {
-    if (autoQueueActive || autoQueuePaused()) return;
-    const cfg = settings();
-    const staleMs = cfg.autoVerifyStaleDays * 24 * 60 * 60 * 1000;
-    const due = (model: CatalogModel) => {
-      if (!isConfirmedFreeModel(model, cfg.autoVerifyAllowConfigZero)) return false;
-      if (!isAutoVerifiableChatModel(model)) return false;
-      const entry = verifications[modelRef(model)];
-      if (!entry || entry.free !== true) return true;
-      const age = Date.now() - (entry.checkedAt ?? 0);
-      if (age > staleMs) return true;
-      return entry.decision === "failed" && (entry.attempts ?? 0) < 3 && age > 60 * 60 * 1000;
-    };
-
-    const queue = models
-      .filter(due)
-      .sort((a, b) => Number(b.providerID === "openrouter") - Number(a.providerID === "openrouter"));
-    if (!queue.length) return;
-
-    autoQueueActive = true;
-    setAutoQueueRunning(true);
-    setAutoQueueRemaining(queue.length);
-    const providerFailures = new Map<string, number>();
-    const workers = Math.max(1, Math.min(2, cfg.autoVerifyConcurrency || 1));
-    try {
-      await Promise.all(
-        Array.from({ length: workers }, async () => {
-          while (queue.length && !autoQueuePaused()) {
-            const next = queue.shift()!;
-            if ((providerFailures.get(next.providerID) ?? 0) >= 2) {
-              setAutoQueueRemaining(queue.length);
-              continue;
-            }
-            try {
-              const rec = await verifyModel(next, "auto");
-              if (rec?.decision === "failed" || rec?.errorStage) {
-                providerFailures.set(next.providerID, (providerFailures.get(next.providerID) ?? 0) + 1);
-              } else if (rec) {
-                providerFailures.set(next.providerID, 0);
-              }
-            } catch {
-              providerFailures.set(next.providerID, (providerFailures.get(next.providerID) ?? 0) + 1);
-            } finally {
-              setAutoQueueRemaining(queue.length);
-            }
-          }
-        }),
-      );
-    } finally {
-      autoQueueActive = false;
-      setAutoQueueRunning(false);
-      setAutoQueueRemaining(0);
-    }
-  }
-
-  function verifyMissingFreeModels() {
-    setAutoQueuePaused(false);
-    const models = catalog()?.models;
-    if (models?.length) void scheduleFreeChecks(models);
-  }
-
-  function pauseAutoQueue() {
-    setAutoQueuePaused(true);
-  }
-
-  function resumeAutoQueue() {
-    setAutoQueuePaused(false);
-    const models = catalog()?.models;
-    if (models?.length) void scheduleFreeChecks(models);
-  }
-
   async function clearVerifications(ref?: string) {
     if (ref) setVerifications(ref, undefined!);
     else {
@@ -740,8 +852,64 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     await client.verificationClear(ref ? { ref } : {}, locationOpt).catch(() => {});
   }
 
-  async function testProvider(input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string }) {
+  async function testProvider(input: { readonly providerID?: string; readonly baseURL: string; readonly apiKey?: string; readonly keyId?: string }) {
     return (await client.providerTest(input, locationOpt)) as ProviderTestResult;
+  }
+
+  async function addProviderKey(input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) {
+    const res = (await client.providerKeyAdd(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
+  }
+
+  async function selectProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
+    const res = (await client.providerKeySelect(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
+  }
+
+  async function removeProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
+    const res = (await client.providerKeyRemove(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) {
+      await loadProviders();
+    }
+    return res;
+  }
+
+  async function importProviderKeys(input: {
+    readonly providerID: string;
+    readonly entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>;
+    readonly activateFirst?: boolean;
+  }) {
+    const res = (await client.providerKeysImport(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function testAllProviderKeys(input: { readonly providerID: string }) {
+    const res = (await client.providerKeysTestAll(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function rotateProviderKey(input: {
+    readonly providerID: string;
+    readonly reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed";
+    readonly cooldownSeconds?: number;
+  }) {
+    const res = (await client.providerKeyRotate(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
+  }
+
+  async function setProviderKeyPolicy(input: { readonly providerID: string; readonly rotation: ProviderKeyRotationMode }) {
+    const res = (await client.providerKeyPolicySet(input, locationOpt)) as ProviderKeyResult;
+    if (res?.ok) await loadProviders();
+    return res;
   }
 
   async function saveProvider(input: {
@@ -752,10 +920,19 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     readonly scope?: ConfigScope;
     readonly overwrite?: boolean;
     readonly discover?: boolean;
+    readonly apiMode?: ProviderApiMode;
   }) {
     const res = (await client.providerSave(input, locationOpt)) as ProviderSaveResult;
     if (res?.ok) {
-      await Promise.all([loadProviders(), loadCatalog(true)]);
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
+    }
+    return res;
+  }
+
+  async function setProviderEndpoint(input: { readonly providerID: string; readonly apiMode: ProviderApiMode; readonly scope?: ConfigScope }) {
+    const res = (await client.providerEndpointSet(input, locationOpt)) as ProviderEndpointResult;
+    if (res?.ok) {
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
   }
@@ -763,41 +940,69 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function removeProvider(input: { readonly providerID: string; readonly scope?: ConfigScope }) {
     const res = (await client.providerRemove(input, locationOpt)) as ProviderRemoveResult;
     if (res?.ok) {
-      await Promise.all([loadProviders(), loadCatalog(false)]);
+      await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
   }
 
   async function refreshProviders(providerID?: string) {
     const res = (await client.providerRefresh(providerID ? { providerID, clearCache: true } : { clearCache: true }, locationOpt)) as ProviderRefreshResult;
-    await Promise.all([loadProviders(), loadCatalog(true)]);
+    await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     return res;
   }
 
   async function setModelEndpoint(model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) {
     const result = await client.modelEndpointSet({ providerID: model.providerID, modelID: model.id, mode }, locationOpt);
     if (!result?.ok) throw new Error(result?.message || "Could not update the model endpoint.");
-    await loadCatalog(false, true);
+    endpointCache.delete(JSON.stringify([model.providerID, model.id]));
+    await loadCatalog(false, true, true);
+  }
+
+  // Lazy one-model endpoint resolution (catalog no longer ships it per row).
+  const endpointCache = new Map<string, Promise<ModelEndpointInfo | null>>();
+  async function resolveEndpoint(model: Pick<CatalogModel, "id" | "providerID">): Promise<ModelEndpointInfo | null> {
+    const key = JSON.stringify([model.providerID, model.id]);
+    const hit = endpointCache.get(key);
+    if (hit) return hit;
+    const pending = (async () => {
+      try {
+        const res = await client.endpointResolve?.({ providerID: model.providerID, modelID: model.id }, locationOpt);
+        return (res && typeof res === "object") ? res as ModelEndpointInfo : null;
+      } catch {
+        endpointCache.delete(key);
+        return null;
+      }
+    })();
+    endpointCache.set(key, pending);
+    return pending;
   }
 
   // Subscribe to server RPC push events when supported by client
   const unsubs: Array<() => void> = [];
   try {
     if (client.events?.on) {
-      unsubs.push(client.events.on("catalogUpdated", () => void loadCatalog(false)));
-      unsubs.push(client.events.on("modelEndpointUpdated", () => void loadCatalog(false, true)));
+      unsubs.push(client.events.on("catalogUpdated", () => void loadCatalog(false, false, true)));
+      unsubs.push(client.events.on("modelEndpointUpdated", () => void loadCatalog(false, true, true)));
       unsubs.push(client.events.on("providersUpdated", () => void loadProviders()));
       unsubs.push(client.events.on("verificationUpdated", () => void loadVerifications()));
-      unsubs.push(client.events.on("settingsUpdated", () => void loadSettings()));
+      unsubs.push(client.events.on("settingsUpdated", () => {
+        const previousOverrides = JSON.stringify(settings().providerDiscoverOverrides);
+        const localUpdate = settingsUpdatesInFlight > 0;
+        void loadSettings(true).then(() => {
+          if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
+            void loadCatalog(false, false, true);
+          }
+        });
+      }));
     }
   } catch {
     // ignore in minimal mocks
   }
 
-  // Hydrate initial store state eagerly
-  settingsReady = loadSettings();
-  void loadVerifications();
-  void loadStyleBank();
+  // Settings are tiny widgets read on open. Verifications/style bank load lazily:
+  // ModelsTab badges read them once their surface is shown; VerificationTab and
+  // style-check call sites load on demand (see parts below).
+  void loadSettings();
 
   const state: StudioClientState = {
     catalog,
@@ -808,17 +1013,17 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     analysisStatus,
     providersData,
     providersLoading,
+    bridgeHealth,
+    bridgeHealthLoading,
     settings,
     verifications,
     styleBank,
     activeChecks,
     favorites,
+    recentModels,
     compared,
     filters,
     workload,
-    autoQueueRunning,
-    autoQueuePaused,
-    autoQueueRemaining,
     aaIndex,
     enrichedModels,
     rankedModels,
@@ -826,12 +1031,16 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     loadCatalog,
     loadAnalysis,
     loadProviders,
+    loadBridgeHealth,
     loadVerifications,
     loadStyleBank,
     loadSettings,
     updateSettings,
     connectAnalysis,
     toggleFavorite,
+    recordRecentModel,
+    getModelEffort,
+    setModelEffort,
     toggleCompare,
     clearCompare,
     setFilters,
@@ -840,16 +1049,24 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     verifyModel,
     enrollStyleReference,
     removeStyleReference,
-    verifyMissingFreeModels,
-    pauseAutoQueue,
-    resumeAutoQueue,
     clearVerifications,
     testProvider,
+    addProviderKey,
+    selectProviderKey,
+    removeProviderKey,
+    importProviderKeys,
+    testAllProviderKeys,
+    rotateProviderKey,
+    setProviderKeyPolicy,
     saveProvider,
+    setProviderEndpoint,
     removeProvider,
     refreshProviders,
     setModelEndpoint,
+    resolveEndpoint,
     dispose() {
+      if (verificationLifetime.signal.aborted) return;
+      verificationLifetime.abort();
       catalogController?.abort();
       aaController?.abort();
       for (const unsub of unsubs) unsub();

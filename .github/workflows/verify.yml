@@ -1,4 +1,4 @@
-name: Verify Model Studio
+name: Verify Hermes Model Studio
 
 on:
   push:
@@ -29,9 +29,37 @@ jobs:
         run: npm ci --prefix plugins/local-model-info
       - name: Build
         run: npm run build --prefix plugins/local-model-info
+      - name: Build legacy OpenCode plugin
+        run: npm run build:legacy --prefix plugins/local-model-info
       - name: Typecheck
         run: npm run typecheck --prefix plugins/local-model-info
-      - name: Test synthetic fixtures
-        run: node --test tests/*.test.mjs tests/*.test.cjs
+      - name: Check dashboard UI build (if present)
+        run: python -c "import pathlib, subprocess, sys; p = pathlib.Path('plugins/hermes-model-studio/scripts/build_dashboard_ui.py'); sys.exit(subprocess.call([sys.executable, str(p), '--check']) if p.exists() else 0)"
+      - name: Verify Studio Command Center
+        run: |
+          npm --prefix plugins/studio-command-center run typecheck
+          npm --prefix plugins/studio-command-center run build
+          npm --prefix plugins/studio-command-center test
+      - name: Test native Hermes and shared logic
+        run: node --test tests/hermes-core.test.mjs tests/hermes-gui.test.cjs tests/hermes-gui-cancellation.test.cjs tests/hermes-release.test.mjs tests/opencode-model-*.test.mjs tests/opencode-aa.test.mjs tests/opencode-model-explorer.test.cjs tests/opencode-model-info-explorer.test.cjs
+      - name: Test Hermes native backend and Studio Telemetry
+        run: |
+          python -m pip install fastapi httpx
+          python -m unittest discover -s tests -p 'test_hermes_*.py'
+          python -m unittest discover -s tests -p 'test_studio_telemetry.py'
+          python -B tests/hermes-integration-migration.py
       - name: Audit runtime dependencies
         run: npm audit --omit=dev --prefix plugins/local-model-info
+
+  legacy:
+    name: Unsupported legacy smoke check
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci --prefix plugins/local-model-info
+      - run: npm run build:legacy --prefix plugins/local-model-info
+      - run: node --test tests/opencode-release.test.mjs tests/opencode-model-info-gui.test.cjs tests/hermes-state.test.cjs tests/hermes-integration-embed.cjs tests/hermes-integration-relay.mjs

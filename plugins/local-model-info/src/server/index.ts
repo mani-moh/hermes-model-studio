@@ -1,8 +1,9 @@
-import type { ConfigScope, StudioSettings, VerificationRecord } from "../shared/types.js";
+import type { ConfigScope, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
 import { StudioRpc, rpc } from "../shared/rpc.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
 import { createProviderService } from "./provider-service.js";
+import { limitHttpHistory, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
 
@@ -212,6 +213,8 @@ const plugin = {
 
     await ctx.provider?.transform?.((editor: any) => service.transformProviders(editor));
     await ctx.model?.transform?.((editor: any) => service.transformModels(editor));
+    await ctx.session?.hook?.("http.request", limitHttpHistory);
+    await ctx.session?.hook?.("experimental.ws.send", limitSocketHistory);
 
     await ctx.tool?.transform?.((tools: any) => {
       tools.add({
@@ -360,8 +363,32 @@ const plugin = {
       providersList() {
         return service.listManagedProviders();
       },
-      providerTest(input: { providerID?: string; baseURL: string; apiKey?: string }, context?: { signal?: AbortSignal }) {
+      providerTest(input: { providerID?: string; baseURL: string; apiKey?: string; keyId?: string }, context?: { signal?: AbortSignal }) {
         return service.testProvider(input, context?.signal);
+      },
+      providerKeyAdd(input: { providerID: string; label: string; apiKey: string; activate?: boolean }) {
+        return service.addProviderKey(input);
+      },
+      providerKeySelect(input: { providerID: string; keyId: string }) {
+        return service.selectProviderKey(input);
+      },
+      providerKeyRemove(input: { providerID: string; keyId: string }) {
+        return service.removeProviderKey(input);
+      },
+      providerKeysImport(input: { providerID: string; entries: Array<{ label: string; apiKey: string }>; activateFirst?: boolean }) {
+        return service.importProviderKeys(input);
+      },
+      providerKeysTestAll(input: { providerID: string }, context?: { signal?: AbortSignal }) {
+        return service.testAllProviderKeys(input, context?.signal);
+      },
+      providerKeyRotate(input: { providerID: string; reason?: "manual" | "rate_limited" | "billing_required" | "auth_failed"; cooldownSeconds?: number }) {
+        return service.rotateProviderKey(input);
+      },
+      providerKeyPolicySet(input: { providerID: string; rotation: "manual" | "failover" | "round-robin" }) {
+        return service.setProviderKeyPolicy(input);
+      },
+      bridgeHealth(_input: unknown, context?: { signal?: AbortSignal }) {
+        return service.bridgeHealth(context?.signal);
       },
       providerSave(input: unknown, context?: { signal?: AbortSignal }) {
         const parsed = parseAddProviderInput(input, true);
@@ -373,6 +400,9 @@ const plugin = {
       },
       providerRefresh(input: { providerID?: string; clearCache?: boolean }, context?: { signal?: AbortSignal }) {
         return service.refresh(input, { caller: "user", signal: context?.signal });
+      },
+      async endpointResolve(input: { providerID: string; modelID: string }) {
+        return service.resolveModelEndpoint(input);
       },
       async modelEndpointSet(input: { providerID: string; modelID: string; mode: import("../shared/endpoints.js").ModelEndpointMode }) {
         const result = await service.setModelEndpoint(input);
@@ -435,7 +465,7 @@ const plugin = {
       settingsGet() {
         return store.getSettings();
       },
-      async settingsUpdate(input: Partial<StudioSettings>) {
+      async settingsUpdate(input: SettingsUpdatePatch) {
         const prev = await store.getSettings();
         const next = await store.updateSettings(input);
         service.syncSettingsCache(next);

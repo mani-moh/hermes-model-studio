@@ -7,7 +7,7 @@ import plugin, { rpc, StudioRpc } from "../plugins/local-model-info/index.js";
 import { persistProvider, removeProviderFromConfig, readProviders, scopeTarget } from "../plugins/local-model-info/dist/server/config-store.js";
 import { StudioStore, parseOptions } from "../plugins/local-model-info/dist/server/storage.js";
 import { createProviderService, NATIVE_RESPONSES_PACKAGE } from "../plugins/local-model-info/dist/server/provider-service.js";
-import { classifyVerificationMismatch, isAutoVerifiableChatModel, isConfirmedFreeModel } from "../plugins/local-model-info/dist/shared/verification.js";
+import { classifyVerificationMismatch, isConfirmedFreeModel } from "../plugins/local-model-info/dist/shared/verification.js";
 import {
   BUNDLED_CCFP_DATASET,
   evaluateCcfpCheck,
@@ -87,6 +87,24 @@ test("JSONC config-store preserves comments, updates existing providers, and blo
   }
 });
 
+test('providers in both OpenCode config files stay manageable without shadowing or deleting the default', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-split-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = scopeTarget('project', dir);
+  const main = path.join(dir, 'opencode.jsonc');
+  const extra = path.join(dir, 'opencode.json');
+  const text = '// preserve this file\n{"model":"second/model","providers":{"first":{"name":"First"}}}';
+  fs.writeFileSync(main, text);
+  fs.writeFileSync(extra, JSON.stringify({ providers: { second: { name: 'Second' }, third: { name: 'Third' } } }));
+  assert.deepEqual(Object.keys(await readProviders(target)).sort(), ['first', 'second', 'third']);
+  await persistProvider(target, 'second', { name: 'Updated', baseURL: 'https://second.invalid/v1', package: 'fixture' }, { overwrite: true });
+  await assert.rejects(removeProviderFromConfig(target, 'second'), e => e.code === 'default_model');
+  await removeProviderFromConfig(target, 'third');
+  assert.equal(fs.readFileSync(main, 'utf8'), text);
+  assert.equal(JSON.parse(fs.readFileSync(extra, 'utf8')).providers.second.name, 'Updated');
+  assert.equal((await readProviders(target)).third, undefined);
+});
+
 test("verification classification detects mismatches and isConfirmedFreeModel rejects unverified config defaults", () => {
   assert.equal(
     classifyVerificationMismatch({ id: "claude-sonnet-4-5" }, { label: "Claude Sonnet 4.5", model: "claude-sonnet-4-5", probability: 0.94 }, "match"),
@@ -101,15 +119,14 @@ test("verification classification detects mismatches and isConfirmedFreeModel re
     "low_confidence",
   );
 
-  // Unverified config $0 default is NOT auto-verified unless allowConfigZero is true
+  // A configured $0 default does not prove the model is free.
   const configZeroModel = {
     id: "paid-model-missing-price",
     providerID: "custom",
     price: { input: 0, output: 0, currency: "USD", source: "Config", unit: "per 1M tokens" },
     metadata: null,
   };
-  assert.equal(isConfirmedFreeModel(configZeroModel, false), false);
-  assert.equal(isConfirmedFreeModel(configZeroModel, true), true);
+  assert.equal(isConfirmedFreeModel(configZeroModel), false);
 
   // Provider API $0 or :free suffix IS confirmed free
   assert.equal(
@@ -120,17 +137,9 @@ test("verification classification detects mismatches and isConfirmedFreeModel re
         price: { input: 0, output: 0, currency: "USD", source: "Provider API", unit: "per 1M tokens" },
         metadata: null,
       },
-      false,
     ),
     true,
   );
-
-  // Non-chat models (embeddings, image/video/audio/toolcall/safety) are excluded from auto-verification
-  assert.equal(isAutoVerifiableChatModel({ id: "voyage-code-4:free", name: "voyage-code-4:free" }), false);
-  assert.equal(isAutoVerifiableChatModel({ id: "wai-nsfw-illustrious-sdxl:free", name: "wai-nsfw-illustrious-sdxl:free" }), false);
-  assert.equal(isAutoVerifiableChatModel({ id: "scaledown/toolcall:free", name: "ScaleDown Toolcall" }), false);
-  assert.equal(isAutoVerifiableChatModel({ id: "google/lyria-3-pro-preview", name: "Lyria 3" }), false);
-  assert.equal(isAutoVerifiableChatModel({ id: "deepseek-v4-flash:free", name: "DeepSeek V4 Flash" }), true);
 
   // Direct slug & 2026 family matching avoids false "unknown" on genuine models like meta/muse-ember-1.1:free
   assert.equal(
@@ -211,11 +220,10 @@ test("StudioStore persists settings, verifications, history, and legacy localSto
   const defaults = await store.getSettings();
   assert.equal(defaults.universalReasoningEfforts, true);
   assert.equal(defaults.defaultProviderScope, "global");
-  assert.equal(defaults.autoVerifyFree, false);
-  assert.equal(defaults.autoVerifyConcurrency, 1);
+  assert.equal('autoVerifyFree' in defaults, false);
+  assert.equal('autoVerifyConcurrency' in defaults, false);
 
-  const updated = await store.updateSettings({ autoVerifyConcurrency: 4, aaUsePro: true });
-  assert.equal(updated.autoVerifyConcurrency, 4);
+  const updated = await store.updateSettings({ aaUsePro: true });
   assert.equal(updated.aaUsePro, true);
 
   const ref = JSON.stringify(["tokenharbor", "deepseek-v4.1-flash"]);
@@ -408,6 +416,77 @@ test("Model Studio dialog stylesheet opts back into pointer-events inside OpenCo
   assert.match(css, /\.ms-root,\s*dialog\.ms-studio-dialog\s*\{[^}]*pointer-events:\s*auto;/s);
 });
 
+test("Model Studio stylesheet keeps phone tables scrollable and controls reachable (F1-F6, F9, F10)", () => {
+  const css = fs.readFileSync(
+    path.resolve("plugins/local-model-info/src/gui/styles/studio.css"),
+    "utf8",
+  );
+  // Fullscreen dialog at phone width
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*dialog\.ms-studio-dialog\s*\{[^}]*width:\s*100vw;[^}]*height:\s*100dvh;[^}]*border-radius:\s*0;/);
+  // Header pill is hidden at phone width
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-active-pill\s*\{[^}]*display:\s*none;/);
+  // Dock toggle is meaningless in the fullscreen phone dialog
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-dock-toggle\s*\{[^}]*display:\s*none;/);
+  // Narrow-container columns (Providers Base URL/Status) hide th and td alike
+  assert.match(css, /@container \(width < 700px\)[\s\S]*\.ms-col-hide-sm\s*\{[^}]*display:\s*none;/);
+  // Keep every model/provider column in the horizontally scrolling table viewport
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-models-layout\s+\.ms-table\s*\{[^}]*min-width:\s*660px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-table-providers\s*\{[^}]*min-width:\s*820px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-col-hide-sm\s*\{[^}]*display:\s*table-cell;/);
+  // Filter rail overlay width caps at phone widths (container, serves docked panel too)
+  assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*width:\s*min\(82vw, 320px\);/);
+  // Safe-area insets on the fullscreen dialog
+  assert.match(css, /env\(safe-area-inset-(?:top|bottom|left|right)/);
+  // 16px inputs under coarse pointer prevent focus auto-zoom
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-input,\s*\.ms-select\s*\{[^}]*font-size:\s*16px;/);
+  // Coarse targets reach at least 40px (button-sm/chip) and 44px elsewhere
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-btn-sm\s*\{[^}]*min-block-size:\s*40px;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-chip-btn\s*\{[^}]*min-block-size:\s*40px;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-btn-icon\s*\{[^}]*min-inline-size:\s*44px;/);
+  // Inner scrollers contain overscroll; table wrap remains pannable in both axes under coarse pointer
+  assert.match(css, /\.ms-table-wrap,\s*\.ms-filter-rail,\s*\.ms-drawer-body,\s*\.ms-side-list,\s*\.ms-raw-json\s*\{[^}]*overscroll-behavior:\s*contain;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-table-wrap\s*\{[^}]*touch-action:\s*pan-x\s+pan-y;/);
+  // Rail close button exists and is gated to overlay widths
+  assert.match(css, /\.ms-filter-close\s*\{[^}]*display:\s*none;/);
+  assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-close\s*\{[^}]*display:\s*inline-flex;/);
+  // Virtual-list row height must stay in sync with ModelsTab ROW_HEIGHT (46)
+  assert.match(css, /\.ms-row\s*\{[^}]*height:\s*46px;/);
+  // Phone header: title truncates (never paints over tab centres), tablist owns its row
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-header-left\s*\{[^}]*flex:\s*1 1 100%;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tab-count\s*\{[^}]*font-size:\s*10px;/);
+  // Overlay rail must not cover the toolbar/search row (container + phone blocks)
+  assert.match(css, /@container \(width < 880px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*66px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-filter-rail\s*\{[^}]*inset-block-start:\s*120px;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-toolbar\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*7;/);
+  // Overlay drawer sits above the phone toolbar (7) but below the submodal backdrop (10)
+  assert.match(css, /@container \(width < 1260px\)[\s\S]*\.ms-drawer\s*\{[^}]*z-index:\s*8;/);
+  assert.match(css, /\.ms-submodal-backdrop\s*\{[^}]*z-index:\s*10;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\);/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-results-col\s*>\s*\.ms-toolbar\s+\.ms-search-wrap\s*\{[^}]*min-width:\s*0;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-header-left\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tablist\s*\{[^}]*width:\s*100%;/);
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.ms-tab\s*\{[^}]*padding:\s*10px\s+4px;/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*\.ms-compare-remove\s*\{[^}]*min-inline-size:\s*40px;[^}]*min-block-size:\s*40px;/);
+});
+
+test("ModelsTab inputs carry mobile input modes (F6, F14)", () => {
+  const src = fs.readFileSync(
+    path.resolve("plugins/local-model-info/src/gui/components/ModelsTab.tsx"),
+    "utf8",
+  );
+  const numericInputs = (src.match(/type="number"/g) ?? []).length;
+  const decimalInputs = (src.match(/inputmode="decimal"/g) ?? []).length;
+  assert.equal(decimalInputs, numericInputs, "every numeric filter input must use decimal inputmode");
+  assert.ok(numericInputs >= 8, "expected at least the 8 numeric filters");
+  assert.match(src, /type="search"[^>]*enterkeyhint="search"/);
+  assert.match(src, /const OVERSCAN = 12;/);
+  assert.match(src, /createSignal\(typeof window === "undefined" \|\| !window\.matchMedia\?\.\("\(max-width: 640px\)"\)\.matches\)/);
+  // Rail close affordance wired to the existing toggle
+  assert.match(src, /class="ms-btn ms-btn-ghost ms-btn-icon ms-filter-close"[^>]*aria-label="Close filters"[^>]*onClick=\{\(\) => setRailOpen\(false\)\}/s);
+  assert.match(src, /class="ms-compare-remove"/);
+});
+
 test("generateText classifies AIError reason.body without exposing its text and retries on instructions_required", async () => {
   let registeredHandlers = null;
   let calls = [];
@@ -594,4 +673,70 @@ test("generateText keeps actionable categories and bounds a failed instructions 
     assert.equal(JSON.stringify(result).includes("private-auth-value"), false);
     assert.equal(calls, hint === "instructions_required" ? 2 : 1);
   }
+});
+
+test("StudioStore rejects whitespace-only AA ids and oversized serialized refs without changing settings", async () => {
+  const backend = makeMemoryStorage();
+  const store = new StudioStore(backend, parseOptions({}));
+  await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-good" } });
+  const before = await store.getSettings();
+  assert.equal(before.aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "   " } }),
+    (err) => err?.code === "invalid_input",
+  );
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "\"".repeat(1024), id: "aa-one" } }),
+    (err) => err?.code === "invalid_input",
+  );
+  const after = await store.getSettings();
+  assert.deepEqual(after, before, "rejected AA updates change nothing");
+  const fresh = new StudioStore(backend, parseOptions({}));
+  assert.equal((await fresh.getSettings()).aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+});
+
+test("StudioStore canonicalizes stored AA match keys, dedupes canonically and drops malformed refs", async () => {
+  const backend = makeMemoryStorage();
+  await backend.set("studio:settings:v1", {
+    aaUsePro: false,
+    aaMatches: {
+      '[ "p" , "m" ]': "aa-first",
+      '["p","m"]': "aa-second",
+      "not-a-ref": "aa-x",
+      '["p"]': "aa-x",
+      '["","m"]': "aa-x",
+      '["p","m",3]': "aa-x",
+      '["q","n"]': "bad\nid",
+    },
+  });
+  const store = new StudioStore(backend, parseOptions({}));
+  const settings = await store.getSettings();
+  assert.deepEqual(settings.aaMatches, { '["p","m"]': "aa-second" });
+});
+
+test("StudioStore does not hide backend write failures or lose settings on a failed update", async () => {
+  const map = new Map();
+  let failWrites = false;
+  const backend = {
+    async get(key) { return map.has(key) ? structuredClone(map.get(key)) : undefined; },
+    async set(key, value) {
+      if (failWrites) throw new Error("quota exceeded");
+      map.set(key, structuredClone(value));
+    },
+    async remove(key) { map.delete(key); },
+  };
+  const store = new StudioStore(backend, parseOptions({}));
+  const saved = await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-good" } });
+  assert.equal(saved.aaMatches[JSON.stringify(["p", "m"])], "aa-good");
+  failWrites = true;
+  await assert.rejects(
+    () => store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-other" } }),
+    /quota exceeded/,
+  );
+  const current = await store.getSettings();
+  assert.equal(current.aaMatches[JSON.stringify(["p", "m"])], "aa-good", "failed write preserves previous settings in memory");
+  assert.equal(map.get("studio:settings:v1").aaMatches[JSON.stringify(["p", "m"])], "aa-good", "failed write does not persist");
+  failWrites = false;
+  const recovered = await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-other" } });
+  assert.equal(recovered.aaMatches[JSON.stringify(["p", "m"])], "aa-other");
 });

@@ -620,6 +620,10 @@ async function inspect(h, index = 0) {
 test('native command and Studio pill route to the session, render text safely and select its effort', async t => {
   const h = studio(t);
   assert.equal(h.commands[0]().slash.name, 'models-info');
+  assert.equal(h.commands[0]().bind, 'mod+shift+m');
+  const dock = h.commands.map(command => command()).find(command => command.id === 'dock-side');
+  assert.equal(dock.bind, 'mod+alt+m');
+  assert.equal(dock.slash.name, 'dock-side');
   const pill = h.pills.find(p => p.id === 'model-studio').show();
   assert.equal(pill.label, 'Model Studio');
   pill.run(); await flush();
@@ -640,9 +644,12 @@ test('native command and Studio pill route to the session, render text safely an
 test('search filters model rows and selection refuses a different routed session', async t => {
   const h = studio(t); await h.open();
   await input(field(h.root, 'Search models and providers'), 'missing');
+  // until() polls setImmediate ticks only — too short for the real 150ms debounce; poll the real clock first.
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 0) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 0);
   assert.match(h.root.textContent, /No models match/);
   await input(field(h.root, 'Search models and providers'), 'PROVIDER');
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 1) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 1);
   h.changeSession();
   await click(button(modelRows(h)[0], 'Use'));
@@ -795,9 +802,22 @@ test('filter rail toggles and provider/capability filters update results without
   const h = studio(t);
   h.data.models.push({ ...h.data.models[0], id: 'tools', name: 'Tools model', providerID: 'q', provider: 'Other', metadata: { tool_call: true } });
   await h.open();
+  // Mobile attributes (F6): search enterkeyhint, numeric filters decimal inputmode.
+  // Solid assigns unknown props as JS properties; the fake DOM only mirrors known ones to attributes.
+  const searchField = field(h.root, 'Search models and providers');
+  assert.equal(searchField.getAttribute('enterkeyhint') ?? searchField.enterKeyHint, 'search');
+  assert.equal(field(h.root, 'Max in $/1M').getAttribute('inputmode') ?? field(h.root, 'Max in $/1M').inputMode, 'decimal');
+  assert.equal(field(h.root, 'Input tok').getAttribute('inputmode') ?? field(h.root, 'Input tok').inputMode, 'decimal');
   await click(button(h.root, 'Hide filters'));
   assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
+  await click(button(h.root, 'Show filters'));
+  assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'false');
+  // Rail-local close (F1): dismisses the overlay rail like the toolbar toggle.
+  await click(button(h.root, 'Close filters'));
+  assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
   await input(field(h.root, 'Search models and providers'), 'Tools');
+  // until() polls setImmediate ticks only — too short for the real 150ms debounce; poll the real clock first.
+  for (let i = 0; i < 200; i++) { if (modelRows(h).length === 1) break; await new Promise(r => setTimeout(r, 10)); }
   assert.equal(modelRows(h).length, 1);
   await click(button(h.root, 'Show filters'));
   await click(button(h.root, 'Clear search'));
@@ -863,7 +883,7 @@ test('unmatched models display an intelligence dash and obey the AA coverage fil
   await input(field(h.root, 'AA coverage'), 'no');
   assert.equal(modelRows(h).length, 1);
   const drawer = await inspect(h);
-  assert.match(drawer.textContent, /No unambiguous AA match/);
+  assert.match(drawer.textContent, /No AA match\./);
 });
 
 test('endpoint preference saves only the inspected model and refreshes metadata without detection calls', async t => {
@@ -885,8 +905,9 @@ test('endpoint preference saves only the inspected model and refreshes metadata 
   await until(() => !endpoint.disabled);
   assert.equal(endpoint.value, 'responses');
   assert.match(drawer.textContent, /Current: Responses · Your choice/);
-  assert.deepEqual(h.calls.slice(before).map(c => c.name), ['modelEndpointSet', 'catalog']);
-  assert.deepEqual(h.calls.at(-1).input, { refresh: false, catalogOnly: true });
+  // Lazy endpoint resolution re-reads the saved preference after the catalog refresh.
+  assert.deepEqual(h.calls.slice(before).map(c => c.name), ['modelEndpointSet', 'catalog', 'endpointResolve']);
+  assert.deepEqual(h.calls.at(-2).input, { refresh: false, catalogOnly: true });
   assert.equal(h.toasts.at(-1).title, 'Model endpoint saved');
   assert.equal(h.selections.length, 0, 'endpoint save must not select or generate with the model');
 });
@@ -945,14 +966,17 @@ test('Check model pill hydrates saved verification into its popover and opens th
 
 const VERIFY_DB_KEY = 'local-model-info:verification-db:v1';
 
-test('free models auto-verify into the database and paid models only on manual Check', async () => {
+test('free models stay idle until a manual Check and preserve the resulting evidence', async () => {
   harness.saved = new Map();
   const f = checkFixture();
   const h = harness({ ...f });
   h.data.models[0].price = { input: 0, output: 0, currency: 'USD', source: 'Provider API' };
   h.commands[0]().run(); await flush(); await flush();
+  assert.equal(h.generations.length, 0);
+  assert.equal(harness.saved.has(VERIFY_DB_KEY), false);
+  nodes(h.root).find(node => node.props?.children === 'Check').onClick();
   const saved = await waitForSaved(VERIFY_DB_KEY);
-  assert.ok(saved, 'free model should be auto-verified into the database');
+  assert.ok(saved, 'manually checked free model should be recorded');
   const entry = JSON.parse(saved)[JSON.stringify(['p', 'x'])];
   assert.equal(entry?.label, 'Reference');
   assert.equal(entry?.probability, 0.75);
@@ -1001,6 +1025,8 @@ test('verification database prunes oldest entries beyond the cap', async () => {
   const h = harness({ ...f });
   h.data.models[0].price = { input: 0, output: 0, currency: 'USD', source: 'Provider API' };
   h.commands[0]().run();
+  await flush();
+  nodes(h.root).find(node => node.props?.children === 'Check').onClick();
   let db;
   for (let i = 0; i < 100; i++) { await flush(); db = JSON.parse(harness.saved.get(VERIFY_DB_KEY) ?? '{}'); if (db[JSON.stringify(['p', 'x'])]) break; }
   assert.ok(db[JSON.stringify(['p', 'x'])], 'free model should be recorded');
@@ -1015,6 +1041,8 @@ test('failed checks are recorded with attempts and are not retried immediately',
   const h = harness({ ...f, generate: boom });
   h.data.models[0].price = { input: 0, output: 0, currency: 'USD', source: 'Provider API' };
   h.commands[0]().run();
+  await flush();
+  nodes(h.root).find(node => node.props?.children === 'Check').onClick();
   let db;
   for (let i = 0; i < 100; i++) { await flush(); db = JSON.parse(harness.saved.get(VERIFY_DB_KEY) ?? '{}'); if (db[JSON.stringify(['p', 'x'])]) break; }
   const entry = db[JSON.stringify(['p', 'x'])];
@@ -1028,22 +1056,14 @@ test('failed checks are recorded with attempts and are not retried immediately',
   assert.equal(h2.generations.length, 0, 'failed free model must not re-check immediately on reopen');
 });
 
-test('free OpenRouter models are verified before other free models', async () => {
+test('free OpenRouter and other free models never start background verification', async () => {
   harness.saved = new Map();
   const f = checkFixture();
   const h = harness({ ...f });
   h.data.models[0].price = { input: 0, output: 0, currency: 'USD', source: 'Provider API' };
   h.data.models.push({ ...h.data.models[0], providerID: 'openrouter', id: 'free-one', name: 'Free One', provider: 'OpenRouter', selectionKey: 'openrouter-free-key' });
   h.commands[0]().run();
-  let db;
-  for (let i = 0; i < 100; i++) {
-    await flush();
-    db = JSON.parse(harness.saved.get(VERIFY_DB_KEY) ?? '{}');
-    if (db[JSON.stringify(['p', 'x'])] && db[JSON.stringify(['openrouter', 'free-one'])]) break;
-  }
-  assert.ok(db[JSON.stringify(['openrouter', 'free-one'])], 'OpenRouter free model should be recorded');
-  assert.ok(db[JSON.stringify(['p', 'x'])], 'other free model should be recorded');
-  const firstOpenRouter = h.generations.findIndex(g => g.input.model.providerID === 'openrouter');
-  const firstOther = h.generations.findIndex(g => g.input.model.providerID === 'p');
-  assert.ok(firstOpenRouter >= 0 && (firstOther === -1 || firstOpenRouter < firstOther), 'OpenRouter free models must be sampled first');
+  await flush(); await flush();
+  assert.equal(h.generations.length, 0);
+  assert.equal(harness.saved.has(VERIFY_DB_KEY), false);
 });

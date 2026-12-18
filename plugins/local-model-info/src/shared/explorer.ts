@@ -5,10 +5,12 @@ import type {
   EnrichedModel,
   ExplorerFilters,
   ModelMetrics,
+  TaskPreset,
   VerificationRecord,
   WorkloadConfig,
 } from "./types.js";
 import { isConfirmedFreeModel } from "./verification.js";
+import aliasTable from "./aa-aliases.json" with { type: "json" };
 
 export const DEFAULT_BENCHMARK = "artificial_analysis_intelligence_index";
 
@@ -22,15 +24,15 @@ const normalizeName = (value: unknown): string =>
     .replace(/(?<=\d)\.(?=\d)/g, "-")
     .replace(/[ _]+/g, "-")
     .replace(/[/,:]+/g, "-")
-    .replace(/[()]/g, "")
-    .replace(/-+/g, "-");
+    .replace(/[()]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
 
 export const modelRef = (model: { readonly providerID: string; readonly id: string }): string =>
   JSON.stringify([model.providerID, model.id]);
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-const ignoredIdentityTokens = new Set(["api", "current", "default", "free", "latest", "online"]);
 const variantIdentityTokens = new Set([
   "base",
   "chat",
@@ -40,13 +42,18 @@ const variantIdentityTokens = new Set([
   "flash",
   "high",
   "instruct",
+  "lite",
   "low",
   "max",
   "medium",
+  "mini",
   "minimal",
+  "nano",
   "preview",
+  "pro",
   "reasoning",
   "thinking",
+  "ultra",
   "vision",
   "vl",
   "xhigh",
@@ -55,56 +62,102 @@ const variantIdentityTokens = new Set([
 interface IdentityProfile {
   readonly tokens: Set<string>;
   readonly numbers: Set<string>;
-  readonly numberCounts: Map<string, number>;
   readonly numberSig: string;
+  readonly dates: Set<string>;
   readonly variants: Set<string>;
   readonly family: string | null;
 }
 
+const validDate = (year: string, month: string, day: string): boolean => {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+};
+
+// AA releaseDate ("2026-08-13") in the same compact form used for id dates.
+const compactReleaseDate = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  return match && validDate(match[1], match[2], match[3]) ? `${match[1]}${match[2]}${match[3]}` : null;
+};
+
+// Only evidenced routing wrappers are erased, each in its verified form and
+// only at the very end (stackable). Colon flags and @regions are distinct
+// lists; unverified cross-forms (@free, :eu, …) and inner tokens stay.
+const trailingWrapper =
+  /(?:\:(?:batch|tee|e2ee|free)|@(?:eu|us|apac)|\[(?:1m|aistudio|aistuidio)\]|_(?:1m|aistudio|aistuidio)_|-(?:free|api))$/i;
+
+const stripTrailingWrappers = (value: string): string => {
+  let result = value;
+  while (trailingWrapper.test(result)) result = result.replace(trailingWrapper, "");
+  return result;
+};
+
+const suffixOf = (value: string): string => stripTrailingWrappers(value.slice(value.lastIndexOf("/") + 1));
+
+// Verified provider spellings whose date-like segment is not a version
+// (public source metadata); stored in aa-aliases.json for data-driven auditing.
+export const verifiedIdentityAliases: ReadonlyMap<string, string> = new Map(Object.entries(aliasTable));
+
 function identityTokens(value: unknown): IdentityProfile {
   const str = String(value ?? "");
-  const suffix = str.slice(str.lastIndexOf("/") + 1);
-  const tokens = normalizeName(suffix)
-    .split("-")
-    .filter(Boolean)
-    .filter((token) => !ignoredIdentityTokens.has(token) && !/^\d{8}$/.test(token));
-  const familyToken = tokens.find((token) => /[a-z]/.test(token));
-  const numberCounts = new Map<string, number>();
-  const numbers = new Set<string>();
-  for (const token of tokens) {
-    if (/\d/.test(token)) {
-      numbers.add(token);
-      numberCounts.set(token, (numberCounts.get(token) ?? 0) + 1);
+  const suffix = suffixOf(str);
+  const rawTokens = normalizeName(suffix).split("-").filter(Boolean);
+  const dates = new Set<string>();
+  // A trailing ISO date arrives as three tokens (2024-11-20); treat it exactly
+  // like the compact eight-digit form so both spellings compare equal.
+  if (rawTokens.length >= 3) {
+    const [year, month, day] = rawTokens.slice(-3);
+    if (/^\d{4}$/.test(year) && /^\d{2}$/.test(month) && /^\d{2}$/.test(day) && validDate(year, month, day)) {
+      dates.add(`${year}${month}${day}`);
+      rawTokens.length -= 3;
     }
   }
-  const numberSig = [...numberCounts.entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("|");
+  const tokens = rawTokens
+    .filter((token) => {
+      if (/^\d{8}$/.test(token) && validDate(token.slice(0, 4), token.slice(4, 6), token.slice(6))) {
+        dates.add(token);
+        return false;
+      }
+      return true;
+    })
+    // Split attached spellings (gpt5, 4o, 32b) into letter/digit chunks so they
+    // compare equal to hyphenated forms without merging distinct numbers.
+    .flatMap((token) => token.replace(/^v(?=\d)/, "").match(/[a-z]+|\d+/g) ?? [token]);
+  const familyToken = tokens.find((token) => /[a-z]/.test(token));
+  const numbers = new Set<string>();
+  const numberSeq: string[] = [];
+  for (const token of tokens) {
+    if (/^\d+$/.test(token)) {
+      numbers.add(token);
+      numberSeq.push(token);
+    }
+  }
+  // Ordered sequence, not sorted counts: 5.2 and 2.5 must stay distinct.
+  const numberSig = numberSeq.join(",");
   return {
     tokens: new Set(tokens),
     numbers,
-    numberCounts,
     numberSig,
+    dates,
     variants: new Set(tokens.filter((token) => variantIdentityTokens.has(token))),
-    family: familyToken?.replace(/\d+$/, "") || familyToken || null,
+    family: familyToken ?? null,
   };
 }
 
 function identitiesForModel(model: Pick<CatalogModel, "id" | "metadata">): string[] {
   const values = [model.id].filter((value) => typeof value === "string" && value.trim());
+  const verified = verifiedIdentityAliases.get(normalizeName(suffixOf(model.id)));
+  if (verified) values.push(verified);
   const canonical = model.metadata?.canonical_slug;
-  if (typeof canonical === "string" && canonical.trim()) {
-    const modelIdentity = identityTokens(model.id);
-    const canonicalIdentity = identityTokens(canonical);
-    const sameNumbers =
-      modelIdentity.numberCounts.size === canonicalIdentity.numberCounts.size &&
-      [...modelIdentity.numberCounts].every(([token, count]) => canonicalIdentity.numberCounts.get(token) === count);
-    const sameVariants =
-      modelIdentity.variants.size === canonicalIdentity.variants.size &&
-      [...modelIdentity.variants].every((token) => canonicalIdentity.variants.has(token));
-    if (modelIdentity.family === canonicalIdentity.family && sameNumbers && sameVariants) values.push(canonical);
-  }
+  if (
+    typeof canonical === "string" &&
+    canonical.trim() &&
+    equivalentIdentity(identityTokens(model.id), identityTokens(canonical))
+  )
+    values.push(canonical);
   return values;
 }
 
@@ -116,44 +169,68 @@ const aliasesForRecord = (record: AAModelRecord): string[] => [
   ),
 ];
 
-function scoreIdentity(left: IdentityProfile, right: IdentityProfile): number | null {
-  if (left.family && right.family && left.family !== right.family) return null;
-  if (left.numberCounts.size !== right.numberCounts.size) return null;
-  for (const [value, count] of left.numberCounts) {
-    if (right.numberCounts.get(value) !== count) return null;
-  }
-  if (left.variants.size !== right.variants.size) return null;
-  if (left.variants.size > 0 && ![...left.variants].some((value) => right.variants.has(value))) return null;
-
-  let sharedCount = 0;
+// No partial scores: identities must be equivalent after normalization.
+// Family and variant tokens are part of the token set, so equality covers them.
+function equivalentIdentity(left: IdentityProfile, right: IdentityProfile): boolean {
+  if (left.tokens.size !== right.tokens.size || left.numberSig !== right.numberSig) return false;
   for (const token of left.tokens) {
-    if (right.tokens.has(token)) sharedCount++;
+    if (!right.tokens.has(token)) return false;
   }
-  if (!sharedCount) return null;
-
-  const unionSize = left.tokens.size + right.tokens.size - sharedCount;
-  const jaccard = sharedCount / unionSize;
-  const coverage = sharedCount / Math.max(left.tokens.size, right.tokens.size);
-  let numeric = 1;
-  if (left.numbers.size > 0 || right.numbers.size > 0) {
-    let sharedNum = 0;
-    for (const value of left.numbers) {
-      if (right.numbers.has(value)) sharedNum++;
-    }
-    numeric = sharedNum / Math.max(left.numbers.size, right.numbers.size);
-  }
-  return 0.55 * jaccard + 0.3 * coverage + 0.15 * numeric;
+  if (
+    left.dates.size > 0 &&
+    right.dates.size > 0 &&
+    (left.dates.size !== right.dates.size || ![...left.dates].every((date) => right.dates.has(date)))
+  )
+    return false;
+  return true;
 }
 
 interface CandidateEntry {
   readonly record: AAModelRecord;
   readonly profiles: IdentityProfile[];
+  readonly slugProfile: IdentityProfile;
+  // MMDD token corroborated by the record releaseDate (dated snapshot), if any.
+  readonly recordMMDD: string | null;
+  readonly releaseCompact: string | null;
+}
+
+// Release-identity guards shared by the exact and fuzzy paths. A display-name
+// alias cannot erase slug tokens (e.g. preview), absorb a dated snapshot into
+// a bare release, or override a conflicting slug/release date.
+function recordEligible(entry: CandidateEntry, left: IdentityProfile, modelDates: ReadonlySet<string>): boolean {
+  for (const token of entry.slugProfile.tokens) {
+    if (!left.tokens.has(token)) return false;
+  }
+  if (entry.recordMMDD && !left.tokens.has(entry.recordMMDD)) return false;
+  if (entry.slugProfile.dates.size > 0) {
+    if (
+      modelDates.size !== entry.slugProfile.dates.size ||
+      ![...entry.slugProfile.dates].every((date) => modelDates.has(date))
+    )
+      return false;
+  } else if (entry.releaseCompact && modelDates.size > 0) {
+    if (modelDates.size !== 1 || !modelDates.has(entry.releaseCompact)) return false;
+  }
+  return true;
+}
+
+// Specific dated-pair rescue (e.g. deepseek-v4-pro-0813): the model is exactly
+// the slug identity plus the corroborated MMDD release token, in order.
+function datedPairRescue(entry: CandidateEntry, left: IdentityProfile): boolean {
+  return (
+    entry.recordMMDD !== null &&
+    entry.slugProfile.numberSig !== "" &&
+    left.numberSig === `${entry.slugProfile.numberSig},${entry.recordMMDD}` &&
+    left.tokens.size === entry.slugProfile.tokens.size + 1 &&
+    [...entry.slugProfile.tokens].every((token) => left.tokens.has(token))
+  );
 }
 
 export interface AAIndex {
   readonly exact: Map<string, Set<AAModelRecord>>;
   readonly byId: Map<string, AAModelRecord[]>;
   readonly byNumbers: Map<string, CandidateEntry[]>;
+  readonly entries: Map<AAModelRecord, CandidateEntry>;
 }
 
 const indexCache = new WeakMap<readonly AAModelRecord[], AAIndex>();
@@ -165,6 +242,7 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
   const exact = new Map<string, Set<AAModelRecord>>();
   const byId = new Map<string, AAModelRecord[]>();
   const byNumbers = new Map<string, CandidateEntry[]>();
+  const entries = new Map<AAModelRecord, CandidateEntry>();
 
   for (const record of records) {
     let idList = byId.get(record.id);
@@ -176,7 +254,14 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
 
     const aliases = aliasesForRecord(record);
     const profiles = aliases.map(identityTokens);
-    const entry: CandidateEntry = { record, profiles };
+    const slugProfile = identityTokens(record.slug);
+    const releaseCompact = compactReleaseDate(record.releaseDate);
+    const mmdd = releaseCompact ? releaseCompact.slice(4) : null;
+    const nameProfile = identityTokens(record.name);
+    const recordMMDD =
+      mmdd && (slugProfile.tokens.has(mmdd) || nameProfile.tokens.has(mmdd)) ? mmdd : null;
+    const entry: CandidateEntry = { record, profiles, slugProfile, recordMMDD, releaseCompact };
+    entries.set(record, entry);
     const seenSigs = new Set<string>();
 
     for (const alias of aliases) {
@@ -200,7 +285,7 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
     }
   }
 
-  const index: AAIndex = { exact, byId, byNumbers };
+  const index: AAIndex = { exact, byId, byNumbers, entries };
   indexCache.set(records, index);
   return index;
 }
@@ -214,7 +299,7 @@ export function matchAnalysis(
   const index = precomputed ?? buildAAIndex(records);
 
   const explicit = model.metadata?.artificial_analysis_id;
-  if (typeof explicit === "string") {
+  if (typeof explicit === "string" && explicit.trim()) {
     const exact = index.byId.get(explicit) ?? [];
     return exact.length === 1 ? { record: exact[0], method: "Provider AA ID", confidence: 1 } : null;
   }
@@ -225,57 +310,86 @@ export function matchAnalysis(
   const identities = [model.id];
   if (typeof canonical === "string" && suffix(canonical) === suffix(model.id)) identities.push(canonical);
 
-  const exactMatches = new Set<AAModelRecord>();
-  for (const value of identities) {
-    for (const candidate of [value, value.slice(value.lastIndexOf("/") + 1)]) {
-      const set = index.exact.get(normalizeName(candidate));
-      if (set) for (const record of set) exactMatches.add(record);
-    }
-  }
-  if (exactMatches.size === 1) {
-    const [only] = exactMatches;
-    return { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 };
-  }
-  if (exactMatches.size > 1) return null;
+  const identityProfiles = identities.map((value) => identityTokens(value));
+  const exactDates = new Set<string>();
+  for (const profile of identityProfiles) for (const date of profile.dates) exactDates.add(date);
+  // One exact-lookup path for the raw and wrapper-stripped spellings. A shared
+  // key is ambiguous at either stage and must never be narrowed by eligibility
+  // filtering or later evidence; a real exact hit keeps priority over stripping.
+  const exactLookup = (transform: (value: string) => string) => {
+    const found = new Map<AAModelRecord, IdentityProfile[]>();
+    identities.forEach((value, i) => {
+      const transformed = transform(value);
+      for (const candidate of [transformed, transformed.slice(transformed.lastIndexOf("/") + 1)]) {
+        const set = index.exact.get(normalizeName(candidate));
+        if (!set) continue;
+        for (const record of set) {
+          const list = found.get(record) ?? [];
+          list.push(identityProfiles[i]);
+          found.set(record, list);
+        }
+      }
+    });
+    return found;
+  };
+  const resolveExact = (found: Map<AAModelRecord, IdentityProfile[]>): AAMatchResult | null | undefined => {
+    if (found.size > 1) return null;
+    if (found.size !== 1) return undefined;
+    const [only, profiles] = [...found.entries()][0];
+    const entry = index.entries.get(only);
+    return entry && profiles.some((profile) => recordEligible(entry, profile, exactDates))
+      ? { record: only, method: "Exact model alias; inspect AA configuration", confidence: 1 }
+      : undefined;
+  };
+  const exactHit = resolveExact(exactLookup((value) => value));
+  if (exactHit !== undefined) return exactHit;
+  const strippedHit = resolveExact(exactLookup(stripTrailingWrappers));
+  if (strippedHit !== undefined) return strippedHit;
 
   const modelProfiles = identitiesForModel(model).map(identityTokens);
-  const candidateScores = new Map<AAModelRecord, number>();
+  const modelDates = new Set<string>();
+  for (const profile of modelProfiles) for (const date of profile.dates) modelDates.add(date);
+  const matched = new Set<AAModelRecord>();
   for (const left of modelProfiles) {
     const bucket = index.byNumbers.get(left.numberSig);
     if (!bucket) continue;
     for (const candidate of bucket) {
-      let bestForEntry = candidateScores.get(candidate.record) ?? -1;
-      for (const right of candidate.profiles) {
-        const score = scoreIdentity(left, right);
-        if (score !== null && score > bestForEntry) {
-          bestForEntry = score;
-        }
-      }
-      if (bestForEntry >= 0) {
-        candidateScores.set(candidate.record, bestForEntry);
+      if (matched.has(candidate.record)) continue;
+      if (!recordEligible(candidate, left, modelDates)) continue;
+      if (datedPairRescue(candidate, left) || candidate.profiles.some((right) => equivalentIdentity(left, right))) {
+        matched.add(candidate.record);
       }
     }
   }
 
-  let bestRecord: AAModelRecord | null = null;
-  let bestScore = -1;
-  let secondScore = -1;
-  for (const [record, score] of candidateScores) {
-    if (score > bestScore) {
-      secondScore = bestScore;
-      bestScore = score;
-      bestRecord = record;
-    } else if (score > secondScore) {
-      secondScore = score;
-    }
+  if (matched.size > 1) return null;
+  if (matched.size === 1) {
+    const [only] = matched;
+    return {
+      record: only,
+      method: "Scored fuzzy model identity (1.00 confidence)",
+      confidence: 1,
+    };
   }
 
-  if (!bestRecord || bestScore < 0.86 || (secondScore >= 0 && bestScore - secondScore < 0.08)) return null;
-  return {
-    record: bestRecord,
-    method: `Scored fuzzy model identity (${bestScore.toFixed(2)} confidence)`,
-    confidence: bestScore,
-  };
+  // Guarded registry fallback: only after every primary path missed above
+  // (explicit AA id, exact/stripped ambiguity included), and only for an
+  // explicitly linked -fast tier. The tier must be a literal trailing "-fast"
+  // on the requested suffix after known outer wrappers (suffixOf); only then
+  // is its core compared, separator-normalized, to the plain linked suffix.
+  // The linked id is re-resolved through this same matcher, so ambiguity and
+  // release guards apply unchanged; the link never breaks a primary collision.
+  const linked = model.metadata?.canonical_model_id;
+  if (typeof linked !== "string" || !linked.trim()) return null;
+  const requestedSuffix = suffixOf(model.id);
+  if (!requestedSuffix.toLowerCase().endsWith("-fast")) return null;
+  const linkedSuffix = normalizeName(suffixOf(linked));
+  if (linkedSuffix.endsWith("-fast")) return null;
+  if (normalizeName(requestedSuffix.slice(0, -5)) !== linkedSuffix) return null;
+  const resolved = matchAnalysis({ id: linked, metadata: null }, records, index);
+  return resolved
+    ? { record: resolved.record, method: "Registry-linked -fast tier (canonical_model_id); inspect AA configuration", confidence: 1 }
+    : null;
 }
 
 export function metrics(
@@ -308,55 +422,133 @@ export function metrics(
   };
 }
 
+export type RatingTier = "S" | "A" | "B" | "C" | "D";
+
+export function ratingTierFromPercentile(percentile: number): RatingTier {
+  if (percentile >= 90) return "S";
+  if (percentile >= 75) return "A";
+  if (percentile >= 50) return "B";
+  if (percentile >= 25) return "C";
+  return "D";
+}
+
+const PRIORITY_BENCHMARKS = [
+  "artificial_analysis_intelligence_index",
+  "artificial_analysis_coding_index",
+  "artificial_analysis_engineering_index",
+  "artificial_analysis_math_index",
+];
+
+export function formatBenchmarkLabel(key: string): string {
+  return key
+    .replace(/^artificial_analysis_|^aa_/, "")
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function benchmarkRatings(model: {
+  readonly analysis?: AAModelRecord;
+}): Array<{ readonly key: string; readonly label: string; readonly score: number }> {
+  const evals = model.analysis?.evaluations;
+  if (!evals) return [];
+  const entries: Array<{ key: string; label: string; score: number }> = [];
+  for (const [key, value] of Object.entries(evals)) {
+    if (finite(value)) {
+      entries.push({ key, label: formatBenchmarkLabel(key), score: value });
+    }
+  }
+  entries.sort((a, b) => {
+    const ai = PRIORITY_BENCHMARKS.indexOf(a.key);
+    const bi = PRIORITY_BENCHMARKS.indexOf(b.key);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+    return a.label.localeCompare(b.label);
+  });
+  return entries;
+}
+
 export function rankModels<T extends EnrichedModel>(
   models: readonly T[],
   benchmark = DEFAULT_BENCHMARK,
   scoreOrder: "high" | "low" = "high",
-): Array<T & { readonly rank: number | null; readonly rankTotal: number }> {
-  const groups = new Map<string, Map<string, number>>();
-  const groupKey = (aa?: AAModelRecord) => JSON.stringify([aa?.version, aa?.trustedAccess === true]);
+): Array<
+  T & {
+    readonly rank: number | null;
+    readonly rankTotal: number;
+    readonly percentile: number | null;
+    readonly ratingTier: RatingTier | null;
+  }
+> {
+  // Group by (version, trustedAccess) without JSON keys; sort each group once and binary-search the rank.
+  const groups = new Map<string | null | undefined, Map<boolean, Map<string, number>>>();
   for (const model of models) {
     const aa = model.analysis;
     const score = aa?.evaluations?.[benchmark];
     if (!aa?.version || !finite(score)) continue;
-    const key = groupKey(aa);
-    let group = groups.get(key);
-    if (!group) {
-      group = new Map();
-      groups.set(key, group);
-    }
+    let byTrusted = groups.get(aa.version);
+    if (!byTrusted) groups.set(aa.version, (byTrusted = new Map()));
+    const trustedKey = aa.trustedAccess === true;
+    let group = byTrusted.get(trustedKey);
+    if (!group) byTrusted.set(trustedKey, (group = new Map()));
     group.set(aa.id, score);
   }
+  const sortedGroups = new Map<string | null | undefined, Map<boolean, number[]>>();
+  for (const [version, byTrusted] of groups) {
+    const sortedByTrusted = new Map<boolean, number[]>();
+    for (const [trusted, group] of byTrusted) {
+      sortedByTrusted.set(trusted, [...group.values()].sort(scoreOrder === "low" ? (a, b) => a - b : (a, b) => b - a));
+    }
+    sortedGroups.set(version, sortedByTrusted);
+  }
+  const groupFor = (aa?: AAModelRecord) => sortedGroups.get(aa?.version)?.get(aa?.trustedAccess === true);
   return models.map((model) => {
     const aa = model.analysis;
-    const group = groups.get(groupKey(aa));
+    const sorted = groupFor(aa);
     const score = aa?.evaluations?.[benchmark];
     let rank: number | null = null;
-    if (group && finite(score)) {
-      let better = 0;
-      for (const other of group.values()) {
-        if (scoreOrder === "low" ? other < score : other > score) better++;
+    if (sorted && finite(score)) {
+      // Prefix length of strictly-better scores: rank with ties (competition ranking, as before).
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (scoreOrder === "low" ? sorted[mid] < score : sorted[mid] > score) lo = mid + 1;
+        else hi = mid;
       }
-      rank = 1 + better;
+      rank = 1 + lo;
     }
-    return { ...model, rank, rankTotal: group?.size ?? 0 };
+    const rankTotal = groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0;
+    const percentile =
+      rank != null && rankTotal > 0
+        ? rankTotal <= 1
+          ? 100
+          : Math.round(((rankTotal - rank) / (rankTotal - 1)) * 100)
+        : null;
+    const ratingTier = percentile != null ? ratingTierFromPercentile(percentile) : null;
+    return { ...model, rank, rankTotal, percentile, ratingTier };
   });
 }
 
 export function capabilities(model: {
   readonly metadata?: Record<string, unknown> | null;
   readonly analysis?: AAModelRecord;
-  readonly capabilities?: Record<string, unknown>;
+  readonly capabilities?: {
+    readonly tools?: boolean;
+    readonly reasoning?: boolean;
+    readonly image?: boolean;
+    // Legacy raw shape (fixtures/tests constructing rows by hand): still honored.
+    readonly input?: Record<string, unknown> | unknown[];
+  };
 }) {
   const raw = (model.metadata ?? {}) as Record<string, unknown>;
   const aa = model.analysis;
-  const caps = (model.capabilities ?? {}) as Record<string, unknown>;
+  const caps = (model.capabilities ?? {}) as NonNullable<typeof model.capabilities>;
   const has = (value: unknown, item: string) => Array.isArray(value) && value.includes(item);
   const inputCaps = caps.input as Record<string, unknown> | unknown[] | undefined;
   const arch = raw.architecture as Record<string, unknown> | undefined;
   return {
     tools: caps.tools === true || raw.tool_call === true || has(raw.supported_parameters, "tools"),
     image:
+      caps.image === true ||
       (!Array.isArray(inputCaps) && inputCaps?.image === true) ||
       has(inputCaps, "image") ||
       has(arch?.input_modalities, "image"),
@@ -387,22 +579,74 @@ export function filterModels<T extends EnrichedModel>(
     return finite(value) && finite(numBound) && (min ? value >= numBound : value <= numBound);
   };
 
-  const rows = models.filter((model) => {
+  const sortForDecorate = filters.sort || "name";
+  const decoratedSortValue = (model: T, value: ModelMetrics): string | number | null | undefined => {
+    switch (sortForDecorate) {
+      case "provider":
+        return model.provider ?? model.providerID;
+      case "input":
+      case "output":
+        return model.price?.currency === currency ? model.price[sortForDecorate] : null;
+      case "context":
+        return model.limit?.context;
+      case "score":
+        return value.score;
+      case "speed":
+        return model.analysis?.speed;
+      case "latency":
+        return model.analysis?.latency;
+      case "release":
+        return model.analysis?.releaseDate;
+      case "aaCost":
+        return model.analysis?.costPerTask;
+      case "taskCost":
+      case "costPerPoint":
+        return value[sortForDecorate];
+      case "smartScore":
+        return model.smartScore;
+      default:
+        return model.name ?? model.id;
+    }
+  };
+  // Decorate once: filter + sort reuse these instead of recomputing per comparison.
+  const rows = models
+    .map((model) => {
+      const cap = capabilities(model);
+      const value = metrics(model, { ...workload, currency }, benchmark);
+      const sortValue = decoratedSortValue(model, value);
+      return {
+        model,
+        cap,
+        value,
+        ref: modelRef(model),
+        sortValue,
+        missing: sortValue == null || (typeof sortValue === "number" && !finite(sortValue)),
+        nameKey: String(model.name ?? model.id),
+        versionKey: String(model.analysis?.version ?? ""),
+        trusted: Boolean(model.analysis?.trustedAccess),
+      };
+    })
+    .filter((row) => {
+    const model = row.model;
     const aa = model.analysis;
-    const cap = capabilities(model);
-    const value = metrics(model, { ...workload, currency }, benchmark);
-    const ref = modelRef(model);
+    const cap = row.cap;
+    const value = row.value;
+    const ref = row.ref;
 
     if (terms.length > 0) {
-      const text = `${model.name} ${model.id} ${model.providerID} ${model.provider} ${aa?.creator ?? ""}`.toLowerCase();
+      const text = `${model.name} ${model.id} ${model.providerID}/${model.id} ${model.provider} ${aa?.creator ?? ""}`.toLowerCase();
       if (!terms.every((term) => text.includes(term))) return false;
     }
     if (filters.provider && model.providerID !== filters.provider) return false;
     if (filters.version && aa?.version !== filters.version) return false;
     if (filters.favorites && !favSet?.has(ref)) return false;
     if (filters.compareOnly && !compareSet?.has(ref)) return false;
-    if (filters.matched && (filters.matched === "yes" ? !aa : Boolean(aa))) return false;
-    if (filters.freeOnly && !isConfirmedFreeModel(model, false)) return false;
+    if (filters.matched === "yes" && !aa) return false;
+    if (filters.matched === "no" && Boolean(aa)) return false;
+    if (filters.matched === "scored" && (!aa || !finite(value.score))) return false;
+    if (filters.matched === "unscored" && (!aa || finite(value.score))) return false;
+    if (filters.freeOnly && !isConfirmedFreeModel(model)) return false;
+    if (filters.paretoOnly && model.isParetoOptimal !== true) return false;
     if (filters.verification && verifications) {
       const rec = verifications[ref];
       if (filters.verification === "verified" && !(rec?.label && Number.isFinite(rec.probability))) return false;
@@ -439,63 +683,33 @@ export function filterModels<T extends EnrichedModel>(
 
   const sort = filters.sort || "name";
   const defaultDesc =
-    ["speed", "context", "release"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
+    ["speed", "context", "release", "smartScore"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
   const descending = filters.sortDirection ? filters.sortDirection === "desc" : defaultDesc;
 
-  const sortValue = (model: T): string | number | null | undefined => {
-    const value = metrics(model, { ...workload, currency }, benchmark);
-    switch (sort) {
-      case "provider":
-        return model.provider ?? model.providerID;
-      case "input":
-      case "output":
-        return model.price?.currency === currency ? model.price[sort] : null;
-      case "context":
-        return model.limit?.context;
-      case "score":
-        return value.score;
-      case "speed":
-        return model.analysis?.speed;
-      case "latency":
-        return model.analysis?.latency;
-      case "release":
-        return model.analysis?.releaseDate;
-      case "aaCost":
-        return model.analysis?.costPerTask;
-      case "taskCost":
-      case "costPerPoint":
-        return value[sort];
-      default:
-        return model.name ?? model.id;
-    }
-  };
-
-  return rows.sort((a, b) => {
-    const av = sortValue(a);
-    const bv = sortValue(b);
-    const missing = (v: unknown) => v == null || (typeof v === "number" && !finite(v));
-    if (missing(av) !== missing(bv)) return missing(av) ? 1 : -1;
+  const isScoreGroupSort = sort === "score" || sort === "costPerPoint";
+  rows.sort((a, b) => {
+    if (a.missing !== b.missing) return a.missing ? 1 : -1;
     // Different score versions are separate groups, never a shared leaderboard.
-    if (["score", "costPerPoint"].includes(sort) && a.analysis?.version !== b.analysis?.version) {
-      return collator.compare(String(b.analysis?.version ?? ""), String(a.analysis?.version ?? ""));
+    if (isScoreGroupSort && a.model.analysis?.version !== b.model.analysis?.version) {
+      return collator.compare(b.versionKey, a.versionKey);
     }
-    if (
-      ["score", "costPerPoint"].includes(sort) &&
-      Boolean(a.analysis?.trustedAccess) !== Boolean(b.analysis?.trustedAccess)
-    ) {
-      return a.analysis?.trustedAccess ? 1 : -1;
+    if (isScoreGroupSort && a.trusted !== b.trusted) {
+      return a.trusted ? 1 : -1;
     }
-    const result = missing(av)
+    const av = a.sortValue;
+    const bv = b.sortValue;
+    const result = a.missing
       ? 0
       : typeof av === "number" && typeof bv === "number"
         ? av - bv
         : collator.compare(String(av), String(bv));
     return (
       (descending ? -result : result) ||
-      collator.compare(String(a.name ?? a.id), String(b.name ?? b.id)) ||
-      collator.compare(a.providerID, b.providerID)
+      collator.compare(a.nameKey, b.nameKey) ||
+      collator.compare(a.model.providerID, b.model.providerID)
     );
   });
+  return rows.map((row) => row.model);
 }
 
 export function toCSV(
@@ -577,4 +791,227 @@ export function toCSV(
         .join(","),
     )
     .join("\r\n");
+}
+
+function clamp01(value: number): number {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function weightedAverage(parts: ReadonlyArray<readonly [number | null | undefined, number]>): number | null {
+  let num = 0;
+  let den = 0;
+  for (const [val, weight] of parts) {
+    if (finite(val) && weight > 0) {
+      num += val * weight;
+      den += weight;
+    }
+  }
+  return den > 0 ? Math.round((num / den) * 10) / 10 : null;
+}
+
+/**
+ * Composite task-aware score (0-100) computed strictly from measured AA/price metrics.
+ * Returns null when the preset's primary measured metric is absent (never fabricates defaults).
+ */
+export function applyTaskScoring<T extends EnrichedModel>(
+  models: readonly T[],
+  preset: TaskPreset | null | undefined,
+  workload: WorkloadConfig = {},
+): Array<T & { readonly smartScore: number | null }> {
+  if (!preset) return models.map((m) => ({ ...m, smartScore: null }));
+  const speeds = models.map((m) => m.analysis?.speed).filter(finite);
+  const maxSpeed = speeds.length ? Math.max(...speeds, 1) : 1;
+  const maxLogSpeed = Math.log1p(maxSpeed);
+  const costs = models
+    .map((m) => metrics(m, workload).taskCost)
+    .filter((c): c is number => c !== null && finite(c) && c > 0);
+  const maxCost = costs.length ? Math.max(...costs, 1e-6) : 1e-3;
+  const logMaxCost = Math.log10(maxCost * 1_000_000 + 1);
+
+  return models.map((model) => {
+    const evals = model.analysis?.evaluations;
+    const intel = evals?.artificial_analysis_intelligence_index;
+    const coding = finite(evals?.artificial_analysis_coding_index)
+      ? evals.artificial_analysis_coding_index
+      : evals?.artificial_analysis_engineering_index;
+    const math = evals?.artificial_analysis_math_index;
+    const speed = model.analysis?.speed;
+    const latency = model.analysis?.latency;
+    const speedScore = finite(speed) && speed > 0 ? clamp01(Math.log1p(speed) / maxLogSpeed) * 100 : null;
+    const latencyScore = finite(latency) && latency >= 0 ? clamp01(1 / (1 + latency / 2)) * 100 : null;
+    const taskCost = metrics(model, workload).taskCost;
+    const costScore =
+      taskCost === null
+        ? null
+        : taskCost === 0
+          ? 100
+          : clamp01(1 - Math.log10(taskCost * 1_000_000 + 1) / Math.max(logMaxCost, 1)) * 100;
+
+    let smartScore: number | null = null;
+    if (preset === "coding") {
+      if (finite(coding)) {
+        smartScore = weightedAverage([
+          [coding, 0.7],
+          [intel, 0.2],
+          [speedScore, 0.1],
+        ]);
+      }
+    } else if (preset === "reasoning") {
+      if (finite(intel)) {
+        smartScore = weightedAverage([
+          [intel, 0.65],
+          [math, 0.25],
+          [coding, 0.1],
+        ]);
+      }
+    } else if (preset === "fast") {
+      if (speedScore !== null) {
+        smartScore = weightedAverage([
+          [speedScore, 0.6],
+          [latencyScore, 0.2],
+          [intel, 0.2],
+        ]);
+      }
+    } else if (preset === "budget") {
+      if (finite(intel) && costScore !== null) {
+        smartScore = weightedAverage([
+          [intel, 0.62],
+          [costScore, 0.38],
+        ]);
+      }
+    }
+    return { ...model, smartScore };
+  });
+}
+
+/**
+ * Flags models on the non-dominated (taskCost asc, score desc) Pareto frontier.
+ * Models missing either a measured score or a measured cost in the active currency are not flagged.
+ */
+export function computeParetoFrontier<T extends EnrichedModel>(
+  models: readonly T[],
+  workload: WorkloadConfig = {},
+  benchmark = DEFAULT_BENCHMARK,
+): Array<T & { readonly isParetoOptimal: boolean }> {
+  const candidates: Array<{ readonly index: number; readonly cost: number; readonly score: number }> = [];
+  for (let i = 0; i < models.length; i++) {
+    const m = metrics(models[i], workload, benchmark);
+    if (m.taskCost !== null && finite(m.taskCost) && m.score !== null && finite(m.score)) {
+      candidates.push({ index: i, cost: m.taskCost, score: m.score });
+    }
+  }
+  candidates.sort((a, b) => a.cost - b.cost || b.score - a.score);
+  const frontier = new Set<number>();
+  let bestScore = -Infinity;
+  let bestCostAtBestScore = Infinity;
+  for (const item of candidates) {
+    if (item.score > bestScore) {
+      frontier.add(item.index);
+      bestScore = item.score;
+      bestCostAtBestScore = item.cost;
+    } else if (item.score === bestScore && item.cost === bestCostAtBestScore) {
+      // Exact ties at the same (cost, score) point stay on the frontier together.
+      frontier.add(item.index);
+    }
+  }
+  return models.map((model, index) => ({ ...model, isParetoOptimal: frontier.has(index) }));
+}
+
+export interface CanonicalModelGroup<T extends EnrichedModel = EnrichedModel> {
+  readonly key: string;
+  readonly representative: T;
+  readonly routes: readonly T[];
+  readonly providerCount: number;
+  readonly minTaskCost: number | null;
+}
+
+export function canonicalModelGroupKey(model: Pick<EnrichedModel, "id" | "analysis">): string {
+  if (model.analysis?.id) return `aa:${model.analysis.id}`;
+  return `id:${normalizeName(suffixOf(model.id)) || normalizeName(model.id)}`;
+}
+
+/**
+ * Groups filtered models sharing the same canonical identity across providers,
+ * selecting the best route (verified match > lowest taskCost > highest speed > provider order).
+ */
+export function groupModelsByCanonical<T extends EnrichedModel>(
+  models: readonly T[],
+  workload: WorkloadConfig = {},
+  benchmark = DEFAULT_BENCHMARK,
+  verifications?: Readonly<Record<string, VerificationRecord>>,
+): Array<CanonicalModelGroup<T>> {
+  const groups = new Map<string, T[]>();
+  const order: string[] = [];
+  for (const model of models) {
+    const key = canonicalModelGroupKey(model);
+    let list = groups.get(key);
+    if (!list) {
+      list = [];
+      groups.set(key, list);
+      order.push(key);
+    }
+    list.push(model);
+  }
+  return order.map((key) => {
+    const routes = [...(groups.get(key) ?? [])];
+    const metricMap = new Map<T, ModelMetrics>();
+    for (const r of routes) metricMap.set(r, metrics(r, workload, benchmark));
+    routes.sort((a, b) => {
+      const av = verifications?.[modelRef(a)]?.mismatch === "match" ? 1 : 0;
+      const bv = verifications?.[modelRef(b)]?.mismatch === "match" ? 1 : 0;
+      if (av !== bv) return bv - av;
+      const ac = metricMap.get(a)?.taskCost;
+      const bc = metricMap.get(b)?.taskCost;
+      if (ac !== null && ac !== undefined && (bc === null || bc === undefined)) return -1;
+      if (bc !== null && bc !== undefined && (ac === null || ac === undefined)) return 1;
+      if (ac != null && bc != null && ac !== bc) return ac - bc;
+      const as = a.analysis?.speed ?? -1;
+      const bs = b.analysis?.speed ?? -1;
+      if (as !== bs) return bs - as;
+      return collator.compare(a.providerID, b.providerID);
+    });
+    const costs = routes.map((r) => metricMap.get(r)?.taskCost).filter((c): c is number => c !== null && c !== undefined);
+    return {
+      key,
+      representative: routes[0],
+      routes,
+      providerCount: new Set(routes.map((r) => r.providerID)).size,
+      minTaskCost: costs.length ? Math.min(...costs) : null,
+    };
+  });
+}
+
+export interface UnmatchedModelGroup {
+  readonly key: string;
+  readonly displayId: string;
+  readonly providerCount: number;
+  readonly models: ReadonlyArray<{ readonly providerID: string; readonly id: string; readonly name: string }>;
+}
+
+/**
+ * Collects all AA-unmatched catalog models grouped by normalized bare ID,
+ * ordered by number of affected providers descending for bulk AA pinning.
+ */
+export function collectUnmatchedGroups(models: readonly EnrichedModel[]): UnmatchedModelGroup[] {
+  const buckets = new Map<string, { displayId: string; models: Array<{ providerID: string; id: string; name: string }> }>();
+  for (const model of models) {
+    if (model.analysis) continue;
+    const bare = suffixOf(model.id) || model.id;
+    const key = normalizeName(bare) || normalizeName(model.id);
+    if (!key) continue;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { displayId: bare, models: [] };
+      buckets.set(key, bucket);
+    }
+    bucket.models.push({ providerID: model.providerID, id: model.id, name: model.name });
+  }
+  return [...buckets.entries()]
+    .map(([key, bucket]) => ({
+      key,
+      displayId: bucket.displayId,
+      providerCount: new Set(bucket.models.map((m) => m.providerID)).size,
+      models: bucket.models,
+    }))
+    .sort((a, b) => b.providerCount - a.providerCount || b.models.length - a.models.length || collator.compare(a.displayId, b.displayId));
 }

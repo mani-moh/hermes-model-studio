@@ -1,5 +1,7 @@
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui";
+import { modelRef } from "../../shared/explorer.js";
 import type { CatalogModel } from "../../shared/types.js";
+import type { StudioClientState } from "./studioStore.js";
 
 async function computeSelectionKey(model: {
   readonly providerID: string;
@@ -19,9 +21,10 @@ export async function selectModelInComposer(options: {
   readonly model: CatalogModel;
   readonly variantIndex?: number | "";
   readonly signal?: AbortSignal;
+  readonly store?: Pick<StudioClientState, "recordRecentModel" | "setModelEffort">;
   readonly onSelected?: () => void;
 }): Promise<boolean> {
-  const { ctx, session, screen, model, variantIndex = "", signal, onSelected } = options;
+  const { ctx, session, screen, model, variantIndex = "", signal, store, onSelected } = options;
   const currentSession = ctx.sessions.current();
   if (currentSession && (currentSession.key !== session.key || currentSession.visit !== session.visit)) {
     ctx.toast.show({
@@ -48,19 +51,23 @@ export async function selectModelInComposer(options: {
       const list = Array.isArray(native)
         ? (native as Array<{ id: string; providerID: string; variants?: Array<{ id: string }> }>)
         : [];
-      const refs = await Promise.all(
-        list.map(async (item) => ({
+      // Hash only exact (providerID, id) candidates — never every model when the cheap match hits.
+      // Display IDs can be redacted (providerID '[redacted]') while selectionKey was hashed from the
+      // true IDs, so hash the full list as a fallback only when no exact candidate exists.
+      // Duplicates with the same ids but different variants stay disambiguated by the selection key.
+      const exactCandidates = list.filter((item) => item.providerID === model.providerID && item.id === model.id);
+      const candidates = exactCandidates.length ? exactCandidates : list;
+      const hashed = await Promise.all(
+        candidates.map(async (item) => ({
           key: await computeSelectionKey(item),
           id: item.id,
           providerID: item.providerID,
           variants: item.variants ?? [],
         })),
       );
-      // Prefer exact selectionKey match, then fall back to exact (providerID, id) match
-      // so background variant/metadata refreshes never break switching.
       trusted =
-        refs.find((item) => item.key === model.selectionKey) ??
-        refs.find((item) => item.providerID === model.providerID && item.id === model.id);
+        hashed.find((item) => item.key === model.selectionKey) ??
+        (exactCandidates.length ? hashed[0] : undefined);
     } catch {
       // Transient model.list() failure: try direct composer selection below.
       trusted = {
@@ -79,13 +86,13 @@ export async function selectModelInComposer(options: {
         ? requestedVariantId
         : undefined;
 
-    const selected = screen.composer.setModel({
+    const selected = await screen.composer.setModel({
       providerID: trusted.providerID,
       modelID: trusted.id,
       ...(variant === undefined ? {} : { variant }),
     });
     if (!selected) {
-      throw new Error(`Composer rejected ${trusted.providerID}/${trusted.id}.`);
+      throw new Error(`Model switch to ${trusted.providerID}/${trusted.id} was rejected or cancelled by the host session. If a run is active, wait for it to finish or confirm the switch prompt.`);
     }
     if (variant === undefined) {
       try {
@@ -94,6 +101,9 @@ export async function selectModelInComposer(options: {
         // best-effort when model has no variants
       }
     }
+    const ref = modelRef(model);
+    store?.recordRecentModel(ref);
+    store?.setModelEffort(ref, variant);
     onSelected?.();
     return true;
   } catch (err: any) {

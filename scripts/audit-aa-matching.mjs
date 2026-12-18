@@ -1,5 +1,20 @@
 import assert from 'node:assert/strict';
-import { DEFAULT_BENCHMARK, matchAnalysis } from '../plugins/local-model-info/explorer.cjs';
+import fs from 'node:fs';
+import pkg from '../plugins/local-model-info/explorer.cjs';
+const { DEFAULT_BENCHMARK, matchAnalysis } = pkg;
+
+const aliasTable = JSON.parse(
+  fs.readFileSync(new URL('../plugins/local-model-info/src/shared/aa-aliases.json', import.meta.url), 'utf8'),
+);
+const aliasKeys = Object.keys(aliasTable);
+assert.ok(aliasKeys.length >= 25, 'aa-aliases.json should contain verified aliases');
+for (const [k, v] of Object.entries(aliasTable)) {
+  assert.equal(typeof k, 'string');
+  assert.equal(typeof v, 'string');
+  assert.ok(k.trim().length > 0 && v.trim().length > 0, `empty alias entry: ${k}`);
+  assert.notEqual(k, v, `self-alias: ${k}`);
+  assert.ok(!(v in aliasTable), `chained alias not allowed: ${k} -> ${v}`);
+}
 
 const record = (id, overrides = {}) => ({
   id,
@@ -29,9 +44,12 @@ const records = [
 const cases = [
   ['exact provider alias', { id: 'openai/gpt-5.2' }, 'gpt-5-2'],
   ['decimal punctuation variant', { id: 'deepseek-v3-1' }, 'deepseek-v3-1'],
-  ['provider prefix and latest suffix', { id: 'gateway/gpt-5.2-latest', metadata: { canonical_slug: 'openai/gpt-5.2-latest' } }, 'gpt-5-2'],
+  ['provider prefix and routing suffix', { id: 'gateway/gpt-5.2:batch', metadata: { canonical_slug: 'openai/gpt-5.2:batch' } }, 'gpt-5-2'],
   ['reordered family/version name', { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5' }, 'claude-sonnet-4-5'],
-  ['latest suffix without changing model', { id: 'mistral-large-latest' }, 'mistral-large'],
+  ['routing suffix without changing model', { id: 'mistral-large:batch' }, 'mistral-large'],
+  ['floating latest is not the plain edition', { id: 'mistral-large-latest' }, null],
+  ['bare release does not absorb dated snapshot', { id: 'deepseek-v4-pro' }, null, [record('deepseek-v4-pro', { name: 'DeepSeek V4 Pro 0813 (Max)', releaseDate: '2026-08-13' })]],
+  ['dated snapshot spelling matches its release', { id: 'deepseek-v4-pro-0813' }, 'deepseek-v4-pro', [record('deepseek-v4-pro', { name: 'DeepSeek V4 Pro 0813 (Max)', releaseDate: '2026-08-13' })]],
   ['provider free suffix', { id: 'qwen/qwen4-35b-a3b:free' }, 'qwen4-35b-a3b'],
   ['record OpenRouter alias', { id: 'gateway/qwen4-35b-a3b' }, 'qwen4-35b-a3b'],
   ['explicit provider AA ID', { id: 'unrelated-name', metadata: { artificial_analysis_id: 'gpt-5-5-pro' } }, 'gpt-5-5-pro'],
