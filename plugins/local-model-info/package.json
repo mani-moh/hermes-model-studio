@@ -8,7 +8,7 @@
   "exports": {
     ".": "./index.js",
     "./rpc": "./dist/shared/rpc.js",
-    "./gui-experimental": "./gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
     "build:jsonc": "esbuild node_modules/jsonc-parser/lib/esm/main.js --bundle --format=esm --platform=node --outfile=dist/server/jsonc.js",

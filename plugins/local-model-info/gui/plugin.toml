@@ -1,0 +1,7 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "local-model-info"
+name = "Model Studio"
+version = "1.1.0"
+contract = "1.22"
+entry = "init.js"
+description = "Browse the OpenCode model catalog and inspect the routed session model."
