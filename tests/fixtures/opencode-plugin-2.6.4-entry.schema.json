@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OpenCode plugin manifest (contract 1.22)",
+  "source": "@opencode/plugin@2.6.4/gui-experimental/plugin.schema.json",
+  "required": ["id", "name", "version", "contract"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+    "name": { "type": "string" },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+([-+][0-9A-Za-z.-]+)?$" },
+    "contract": { "type": "string", "pattern": "^\\d+\\.\\d+$" },
+    "description": { "type": "string" },
+    "entry": { "type": "string", "pattern": "^[A-Za-z0-9_./-]+\\.(js|jsx|ts|tsx)$", "default": "init.js" }
+  }
+}
