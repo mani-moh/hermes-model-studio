@@ -85,10 +85,17 @@ def _owner_secret_scope(home):
 
 def _classify_key_error(message):
     text = str(message or "").lower()
+    # Providers commonly return 403 for exhausted credit or usage quota. Prefer
+    # an explicit billing/usage diagnosis over the generic HTTP authorization code.
+    if "402" in text or any(re.search(pattern, text) for pattern in (
+        r"insufficient.*(?:balance|credits?|funds?|quota|usage)",
+        r"(?:balance|credits?|funds?)\s+(?:is\s+)?(?:exhausted|insufficient|depleted)",
+        r"(?:quota|usage)[\s_-]*(?:limit|exhausted|exceeded|reached|depleted)",
+        r"billing|payment required",
+    )):
+        return "billing_required"
     if any(tok in text for tok in ("401", "403", "unauthoriz", "invalid api key", "invalid_api_key", "forbidden", "authentication")):
         return "auth_failed"
-    if any(tok in text for tok in ("402", "insufficient", "quota", "credit", "billing", "payment required")):
-        return "billing_required"
     if any(tok in text for tok in ("429", "rate limit", "rate-limit", "too many requests")):
         return "rate_limited"
     return "error"
@@ -1026,7 +1033,8 @@ class StudioService:
             if name in os.environ:
                 env[name] = os.environ[name]
         job = {**input, "home": str(self.host.home()), "workspace": workspace, "config": config, "secretScope": secret_scope, "hermesRoot": str(Path(_hermes_config.__file__).resolve().parent.parent), "pythonPath": [p for p in sys.path if isinstance(p, str) and p]}
-        result = run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=60, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
+        # Allow startup/teardown beyond the SDK's 240s request deadline.
+        result = run_json_process([sys.executable, str(Path(__file__).resolve().parents[1] / "generate_worker.py")], job, timeout=255, cancel=cancel, env=env, cwd=workspace or str(self.host.home()))
         source = entries.get(model["providerID"])
         if source is not None and isinstance(result, dict):
             api_keys, _, rotation = self.host._keys_summary_for(model["providerID"], source["entry"], workspace=source.get("workspace"))

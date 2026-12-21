@@ -349,6 +349,37 @@ test('declining Hermes expensive-model confirmation keeps the picker open withou
   assert.equal(h.calls.filter(item => item.method === 'config.set').length, 1);
 });
 
+test('generation RPC leaves startup and transport headroom around the request deadline', async t => {
+  const h = await createHermesHarness({ rpc: { generateText: async () => ({ ok: true, text: 'OK' }) } });
+  t.after(() => h.dispose());
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  await bridge.current().call('generateText', { prompt: 'Say OK', maxOutputTokens: 12, model: { providerID: 'p', id: 'x' } });
+  const call = h.calls.find(item => item.params?.method === 'generateText');
+  assert.equal(call.timeoutMs, 270_000, 'Let the 255s worker report its result before the bridge deadline');
+});
+
+test('declining an inspector selection restores the same Studio dialog and inspector', async t => {
+  const h = await createHermesHarness({ switchModel: async () => ({ confirm_required: true, confirm_message: 'Expensive' }) });
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  await click(elements(dialog).find(node => hasClass(node, 'ms-row')));
+  await click(button(dialog, 'Use model'));
+  await until(() => h.confirms.length === 1);
+  await flush();
+  assert.ok(elements(h.document).includes(dialog), 'Cancellation must restore the original dialog, not dispose it');
+  assert.ok(dialog.open, 'The Studio dialog must be modal again after cancellation');
+  assert.ok(button(dialog, 'Use model'), 'Keep the inspector and its pending selection');
+  assert.equal(h.notices.filter(item => item.kind === 'error').length, 0);
+  assert.equal(h.calls.filter(item => item.method === 'config.set').length, 1);
+});
+
 test('deferred selection survives old metadata and unqualified events until its own route confirms the selected model', async t => {
   const h = await createHermesHarness({ switchModel: async () => ({ deferred: true }) });
   t.after(() => h.dispose());

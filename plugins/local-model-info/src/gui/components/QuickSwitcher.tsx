@@ -23,6 +23,7 @@ export function QuickSwitcher(props: {
   const [cursor, setCursor] = createSignal(0);
   const [effort, setEffort] = createSignal<string>("");
   const [applyingRef, setApplyingRef] = createSignal<string | null>(null);
+  const [suspendedForHostConfirm, setSuspendedForHostConfirm] = createSignal(false);
   const applying = () => applyingRef() !== null;
   let inputEl: HTMLInputElement | undefined;
 
@@ -90,6 +91,8 @@ export function QuickSwitcher(props: {
         model: item.model,
         variantIndex: idx >= 0 ? idx : "",
         store: props.store,
+        beforeSelect: () => setSuspendedForHostConfirm(true),
+        onSelectFailed: () => setSuspendedForHostConfirm(false),
         onSelected: props.onClose,
       });
       if (ok) props.onClose();
@@ -127,7 +130,7 @@ export function QuickSwitcher(props: {
   return (
     <div
       class="ms-root ms-submodal-backdrop"
-      style={{ position: "fixed", inset: "0", "z-index": 200 }}
+      style={{ position: "fixed", inset: "0", "z-index": 200, display: suspendedForHostConfirm() ? "none" : undefined }}
       onClick={(e) => e.target === e.currentTarget && props.onClose()}
       onKeyDown={onKeyDown}
     >

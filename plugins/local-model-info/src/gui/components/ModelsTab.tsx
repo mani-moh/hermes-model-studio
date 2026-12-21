@@ -14,7 +14,9 @@ const ROW_HEIGHT = 46;
 const OVERSCAN = 12;
 const QUICK_TEST_PROMPT = "Reply with exactly OK.";
 const QUICK_TEST_MAX_OUTPUT_TOKENS = 12;
-const QUICK_TEST_TIMEOUT_MS = 15_000;
+// Provider cold starts and reasoning models can exceed the old 15s client deadline.
+// Match the bridge: 240s request + worker startup/teardown + transport headroom.
+const QUICK_TEST_TIMEOUT_MS = 270_000;
 
 type QuickTestResult =
   | { readonly status: "running"; readonly text?: never }
@@ -39,6 +41,9 @@ export function ModelsTab(props: {
   readonly screen: SessionScreen;
   readonly store: StudioClientState;
   readonly onUsed: () => void;
+  /** Temporarily hide this surface while Hermes renders a host confirmation. */
+  readonly onBeforeSelect?: () => void;
+  readonly onSelectFailed?: () => void;
 }) {
   const [railOpen, setRailOpen] = createSignal(typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches);
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
@@ -280,6 +285,8 @@ export function ModelsTab(props: {
         screen: props.screen,
         model: target,
         store: props.store,
+        beforeSelect: props.onBeforeSelect ?? props.onUsed,
+        onSelectFailed: props.onSelectFailed,
         onSelected: props.onUsed,
       });
     } finally {
@@ -400,6 +407,8 @@ export function ModelsTab(props: {
         session: props.session,
         screen: props.screen,
         model: activeRow,
+        beforeSelect: props.onBeforeSelect ?? props.onUsed,
+        onSelectFailed: props.onSelectFailed,
         onSelected: props.onUsed,
       });
     } else if (e.key === "Enter") {
@@ -1392,6 +1401,8 @@ export function ModelsTab(props: {
             model={model()}
             onClose={() => setSelectedRef(null)}
             onUsed={props.onUsed}
+            onBeforeSelect={props.onBeforeSelect}
+            onSelectFailed={props.onSelectFailed}
           />
         )}
       </Show>

@@ -35,6 +35,25 @@ class PinnedHermesTests(unittest.TestCase):
         self.config = {"providers": {"mixed": {"name": "Mixed", "api": "https://example.test/v1", "api_key": "isolated-private-key", "transport": "chat_completions", "extra_headers": {"X-Private": "isolated-header"}, "extra_body": {"routing": "preserved"}, "models": {"responses-model": {"transport": "responses", "extra_headers": {"X-Model": "private-model"}, "extra_body": {"model_flag": True}}, "chat-model": {"transport": "chat_completions"}}}}}
         (self.home / "config.yaml").write_text(json.dumps(self.config), encoding="utf-8")
 
+    def test_quick_test_uses_hermes_bounded_chat_builder_without_inference(self):
+        from agent import auxiliary_client as aux
+        from studio.generation import generate_once
+        calls = []
+
+        def capture(**kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="OK"))])
+
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=capture)))
+        job = {"model": {"providerID": "custom:mixed", "id": "chat-model"}, "prompt": "Say OK",
+               "maxOutputTokens": 12, "runtime": {"api_mode": "chat_completions", "base_url": "https://example.test/v1"}}
+        result = generate_once(job, resolver=lambda *a, **kw: (client, "chat-model"), builder=aux._build_call_kwargs)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["model"], "chat-model")
+        self.assertEqual(calls[0]["max_tokens"], 12)
+        self.assertNotIn("task", calls[0])
+
     def test_real_named_resolvers_and_llm_request_middleware_zero_core_override(self):
         from hermes_cli import runtime_provider as rp, runtime_provider_custom as rc
         from agent import auxiliary_client as aux

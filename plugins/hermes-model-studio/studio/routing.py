@@ -7,7 +7,7 @@ from pathlib import Path
 from contextvars import ContextVar
 
 from .errors import StudioError
-from .host import HermesHost, canonical_id, entry_url, models_dict, route_url
+from .host import HermesHost, canonical_id, entry_url, models_dict, provider_api_mode, route_url
 
 _WORKSPACE = ContextVar("model_studio_workspace", default=None)
 _PROTECTED_REQUEST_KEYS = frozenset({"model", "messages", "input", "tools"})
@@ -15,7 +15,7 @@ _MODES = {
     "responses": "responses", "codex_responses": "responses", "openai_responses": "responses",
     "chat-completions": "chat-completions", "chat_completions": "chat-completions", "openai": "chat-completions",
 }
-_WIRE = {"responses": "codex_responses", "chat-completions": "chat_completions"}
+_WIRE = {"responses": "codex_responses", "chat-completions": "chat_completions", "anthropic-messages": "anthropic_messages"}
 
 
 def protocol(value):
@@ -63,6 +63,10 @@ def configured_protocol(entry, model, provider=None, *, model_config=None):
 
 
 def endpoint_info(host, identity, entry, model, *, workspace=None, state=None):
+    # Messages is not a variant of the OpenAI transport. An old per-model
+    # chat preference must not override the provider's native wire.
+    if provider_api_mode(entry) == "anthropic-messages":
+        return {"mode": "provider-default", "effective": "anthropic-messages", "detected": None, "source": "provider", "editable": False}
     state = host.store().read() if state is None else state
     ref = json.dumps([identity, model], ensure_ascii=False, separators=(",", ":"))
     mode = state.get("studio:model-endpoints:v1", {}).get(ref, "auto")

@@ -337,6 +337,21 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(result["ok"], result)
         self.assertEqual(generated, [])
 
+    def test_generation_worker_allows_request_budget_plus_startup_and_keeps_cancellation(self):
+        config = types.ModuleType("hermes_cli.config")
+        config.__file__ = str(self.directory / "hermes_cli" / "config.py")
+        config.get_config_backend = lambda: types.SimpleNamespace(
+            deployment_env_names=lambda: set(), protected_env_names=lambda: set())
+        cancel = threading.Event()
+        with patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.config": config}), \
+                patch("studio.service._owner_secret_scope", return_value={}), \
+                patch("studio.service.run_json_process", return_value={"ok": True, "text": "OK"}) as run:
+            result = self.service._generate({"prompt": "Say OK", "model": {"providerID": "custom:mixed", "id": "one"}},
+                                            session_id=None, workspace=None, cancel=cancel)
+        self.assertTrue(result["ok"])
+        self.assertGreater(run.call_args.kwargs["timeout"], 240, "Allow startup overhead beyond the SDK request deadline")
+        self.assertIs(run.call_args.kwargs["cancel"], cancel)
+
     def test_cancel_is_limited_to_request_profile_and_authorized_session(self):
         entered = threading.Event()
         def generate(input, *, cancel, **kwargs):
@@ -1005,6 +1020,14 @@ class ServiceTests(unittest.TestCase):
         mixed_keys = {k["label"]: k for k in next(p for p in listed["providers"] if p["id"] == "custom:mixed")["apiKeys"]}
         self.assertEqual(mixed_keys["BadKey"]["health"]["status"], "auth_failed")
         self.assertEqual(mixed_keys["Default"]["health"]["status"], "ok")
+
+    def test_provider_key_403_credit_or_usage_limits_are_not_misclassified_as_auth(self):
+        from studio.service import _classify_key_error
+        self.assertEqual(_classify_key_error("HTTP 403 Forbidden: insufficient account balance"), "billing_required")
+        self.assertEqual(_classify_key_error("HTTP 403 Forbidden: usage limit reached"), "billing_required")
+        self.assertEqual(_classify_key_error("HTTP 403 Forbidden: insufficient permissions"), "auth_failed")
+        self.assertEqual(_classify_key_error("HTTP 403 Forbidden: insufficient scopes"), "auth_failed")
+        self.assertEqual(_classify_key_error("HTTP 403 Forbidden: invalid API key"), "auth_failed")
 
 
 if __name__ == "__main__":

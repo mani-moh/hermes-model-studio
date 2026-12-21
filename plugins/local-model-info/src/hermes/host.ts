@@ -138,7 +138,8 @@ export function createHermesHost(ctx: PluginContext) {
       };
       const invoke = async (method: StudioMethod, input: unknown = {}, options?: CallOptions): Promise<any> => {
         const requestID = crypto.randomUUID();
-        const timeoutMs = method === "generateText" ? 240_000 : 120_000;
+        // Let the 255s generation worker report its terminal result before RPC expires.
+        const timeoutMs = method === "generateText" ? 270_000 : 120_000;
         const body = { method, input, session_id: captured.sessionID, request_id: requestID,
           ...(captured.workspace ? { workspace: captured.workspace } : {}), ...(options?.verification ? { verification: options.verification } : {}) };
         let abort!: () => void;
