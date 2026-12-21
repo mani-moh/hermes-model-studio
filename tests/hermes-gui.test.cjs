@@ -3,6 +3,15 @@ const { test } = require('node:test');
 const { createHermesHarness, plain, flush } = require('./hermes-gui-harness.cjs');
 const { elements, button, field, click, input, until, hasClass, fire } = require('./model-studio-harness.cjs');
 
+async function untilAsync(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(predicate(), `Condition did not settle within ${timeoutMs}ms`);
+}
+
 test('composer verification fits nonzero viewport-edge anchors and closes when its anchor moves', async t => {
   const h = await createHermesHarness();
   t.after(() => h.dispose());
@@ -371,7 +380,7 @@ test('declining an inspector selection restores the same Studio dialog and inspe
   const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
   await click(elements(dialog).find(node => hasClass(node, 'ms-row')));
   await click(button(dialog, 'Use model'));
-  await until(() => h.confirms.length === 1);
+  await untilAsync(() => h.confirms.length === 1);
   await flush();
   assert.ok(elements(h.document).includes(dialog), 'Cancellation must restore the original dialog, not dispose it');
   assert.ok(dialog.open, 'The Studio dialog must be modal again after cancellation');
