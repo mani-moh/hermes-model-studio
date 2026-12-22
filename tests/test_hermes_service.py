@@ -36,6 +36,31 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.service.call("preferencesGet", {}), {"favorites": []})
         self.assertEqual(self.service.call("settingsGet", {})["displayStyle"], "slug")
 
+    def test_catalog_reports_refresh_failure_without_dropping_existing_models(self):
+        from studio.host import StudioError
+        self.backend.doc["providers"]["mixed"]["discover_models"] = True
+        with patch.object(self.service, "_discover", side_effect=StudioError("discovery_failed", "Synthetic failure")):
+            result = self.service.call("catalog", {"refresh": True})
+        self.assertEqual([row["id"] for row in result["models"]], ["one"])
+        self.assertEqual(result.get("providerRefresh", {}).get("failures"), 1)
+        self.assertNotIn("providerRefresh", self.service.call("catalog", {}))
+
+    def test_automatic_catalog_refresh_checks_only_due_enabled_providers(self):
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["discover_models"] = True
+        self.backend.doc["providers"]["disabled"] = {"api": "https://disabled.test/v1", "discover_models": False}
+        with patch.object(self.service, "_discover", return_value={
+            "nativeModels": [{"id": "new"}], "fetchedAt": int(time.time() * 1000),
+        }) as discover:
+            passive = self.service.call("catalog", {})
+            discover.assert_not_called()
+            self.assertTrue(passive.get("providerRefreshDue"))
+            refreshed = self.service.call("catalog", {"autoRefresh": True})
+            self.assertIn("new", [row["id"] for row in refreshed["models"]])
+            self.assertFalse(refreshed["providerRefreshDue"])
+            self.service.call("catalog", {"autoRefresh": True})
+            discover.assert_called_once()
+
     def test_aa_match_is_profile_scoped_through_real_core(self):
         ref = '["custom:mixed","one"]'
         result = self.service.call("settingsUpdate", {"aaMatch": {"providerID": "custom:mixed", "modelID": "one", "id": "aa-one"}})
