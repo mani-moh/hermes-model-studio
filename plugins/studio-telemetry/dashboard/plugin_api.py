@@ -170,7 +170,12 @@ async def approvals(
 ) -> dict[str, Any]:
     if status not in ("pending", "all"):
         raise HTTPException(status_code=400, detail=f"Invalid status {status!r}; expected 'pending' or 'all'")
-    return await asyncio.to_thread(lambda: get_service().approvals(board=board, status=status))
+    result = await asyncio.to_thread(lambda: get_service().approvals(board=board, status=status))
+    return {
+        **result,
+        "decision_writes_supported": False,
+        "decision_guidance": "Use the Kanban CLI; this endpoint is read-only.",
+    }
 
 
 @router.get("/budgets")

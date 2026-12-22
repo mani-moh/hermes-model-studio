@@ -10,7 +10,6 @@ import { formatRelativeTime } from "../lib/format.ts";
 import { buildEmptyCost, computeBudgetState, computeTokenBreakdown } from "../lib/telemetry-math.ts";
 import {
   CORE_STUDIO_PROFILES,
-  type ApprovalGateItem,
   type CommandCenterSnapshot,
   type CommandCenterTab,
   type KanbanTaskItem,
@@ -363,25 +362,6 @@ export function CommandCenterApp(props?: {
     await refresh(false);
   };
 
-  const handleDecideApproval = async (item: ApprovalGateItem, decision: "approve" | "reject", note: string) => {
-    setBusyAction(`approval:${item.id}`);
-    try {
-      const remoteOk = await client.decideApproval(item.id, decision, note);
-      setSnapshot((prev) => ({
-        ...prev,
-        approvals: prev.approvals.map((a) =>
-          a.id === item.id ? { ...a, status: decision === "approve" ? "approved" : "rejected" } : a,
-        ),
-      }));
-      showToast(
-        `${decision === "approve" ? "Approved" : "Rejected"} ${item.target}${remoteOk ? "" : " (local state updated)"}`,
-        "success",
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleSafeAction = async (action: "dispatch" | "rescan" | "probeBridge" | "refreshCatalog" | "exportSnapshot") => {
     if (action === "exportSnapshot") {
       if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
@@ -680,7 +660,6 @@ export function CommandCenterApp(props?: {
                 busyAction,
                 onSelectLogTask: (taskId: string | null) => setSelectedLogTaskId(taskId),
                 onRefreshLogs: loadLogs,
-                onDecideApproval: handleDecideApproval,
                 onCopyCommand: (_command: string, label: string) => showToast(`Copied ${label}`, "success"),
                 onSafeAction: handleSafeAction,
                 onTerminateRun: handleTerminateRun,

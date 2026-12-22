@@ -1081,8 +1081,19 @@ class StateReaderVaultBridgeAndApiTests(unittest.TestCase):
         with patch.object(api, "get_service", return_value=self.service), TestClient(app) as client:
             resp = client.get("/api/plugins/studio-telemetry/approvals")
             self.assertEqual(resp.status_code, 200)
+            # Approval rows are read-only Kanban projections; there is no plugin-side
+            # decision endpoint that can safely transition review/blocked tasks.
+            self.assertEqual(
+                client.post(
+                    "/api/plugins/studio-telemetry/approvals/kanban:t_rev1/approve",
+                    json={"note": "looks good"},
+                ).status_code,
+                404,
+            )
             payload = resp.json()
             self.assertTrue(payload["available"])
+            self.assertFalse(payload["decision_writes_supported"])
+            self.assertEqual(payload["decision_guidance"], "Use the Kanban CLI; this endpoint is read-only.")
             self.assertEqual(payload["board"], "hermes-model-studio")
             self.assertEqual(payload["pending_count"], 2)
             self.assertEqual(payload["total_count"], 2)

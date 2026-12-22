@@ -683,24 +683,20 @@ export function normalizeApprovals(
 }
 
 export function buildApprovalCliCommands(
-  item: Pick<ApprovalGateItem, "taskId" | "kind" | "boardSlug">,
+  item: Pick<ApprovalGateItem, "taskId" | "boardSlug">,
   fallbackBoardSlug?: string,
-): { readonly inspect: string; readonly unblock: string | null } {
+): { readonly inspect: string | null; readonly unblock: null } {
   const board = item.boardSlug || fallbackBoardSlug || null;
+  const safeTaskId = typeof item.taskId === "string" && /^t_[A-Za-z0-9_-]{1,62}$/.test(item.taskId);
+  const safeBoard = board === null || (board.length <= 64 && /^[a-z0-9][a-z0-9-]*$/.test(board));
+  if (!safeTaskId || !safeBoard) {
+    return { inspect: null, unblock: null };
+  }
   const boardFlag = board && board !== "default" ? `--board ${board} ` : "";
   if (item.taskId) {
-    return {
-      inspect: `hermes kanban ${boardFlag}show ${item.taskId}`,
-      unblock:
-        item.kind === "blocked"
-          ? `hermes kanban ${boardFlag}unblock ${item.taskId} --reason "Approved by operator"`
-          : null,
-    };
+    return { inspect: `hermes kanban ${boardFlag}show ${item.taskId}`, unblock: null };
   }
-  return {
-    inspect: `hermes kanban ${boardFlag}list`,
-    unblock: null,
-  };
+  return { inspect: `hermes kanban ${boardFlag}list`, unblock: null };
 }
 
 export interface ReconnectDelayOptions {
@@ -1239,12 +1235,4 @@ export class CommandCenterClient {
     return res.ok;
   }
 
-  async decideApproval(id: string, decision: "approve" | "reject", note?: string): Promise<boolean> {
-    const res = await safeGet(this.fetchJSON, `${TELEMETRY_BASE}/approvals/${encodeURIComponent(id)}/${decision}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note: note ?? "" }),
-    });
-    return res.ok;
-  }
 }

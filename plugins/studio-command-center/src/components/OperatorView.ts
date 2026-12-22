@@ -28,7 +28,6 @@ export function OperatorView(props: {
   busyAction: string | null;
   onSelectLogTask: (taskId: string | null) => void;
   onRefreshLogs: () => Promise<void>;
-  onDecideApproval: (item: ApprovalGateItem, decision: "approve" | "reject", note: string) => Promise<void>;
   onCopyCommand?: (command: string, label: string) => void;
   onSafeAction: (action: "dispatch" | "rescan" | "probeBridge" | "refreshCatalog" | "exportSnapshot") => Promise<void>;
   onTerminateRun: (task: KanbanTaskItem) => Promise<void>;
@@ -36,11 +35,10 @@ export function OperatorView(props: {
   const [levelFilter, setLevelFilter] = useState<"ALL" | WorkerLogLine["level"]>("ALL");
   const [logQuery, setLogQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
-  const [approvalNote, setApprovalNote] = useState("");
   const [approvalKindFilter, setApprovalKindFilter] = useState<"all" | ApprovalGateKind>("all");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
-    type: "approve" | "reject" | "terminate";
+    type: "terminate";
     id: string;
     label: string;
     run: () => Promise<void>;
@@ -163,7 +161,7 @@ export function OperatorView(props: {
     pendingConfirm
       ? h(
           "div",
-          { className: "scc-banner", "data-tone": pendingConfirm.type === "approve" ? "info" : "danger" },
+          { className: "scc-banner", "data-tone": "danger" },
           h(
             "div",
             { className: "scc-row" },
@@ -186,7 +184,7 @@ export function OperatorView(props: {
               "button",
               {
                 type: "button",
-                className: pendingConfirm.type === "approve" ? "scc-btn scc-btn-sm scc-btn-ok" : "scc-btn scc-btn-sm scc-btn-danger",
+                className: "scc-btn scc-btn-sm scc-btn-danger",
                 disabled: props.busyAction !== null,
                 onClick: async () => {
                   const fn = pendingConfirm.run;
@@ -232,14 +230,7 @@ export function OperatorView(props: {
                 ),
               )
             : null,
-          h("input", {
-            className: "scc-input",
-            style: { minWidth: "220px" },
-            placeholder: "Optional operator audit note…",
-            value: approvalNote,
-            onInput: (e: any) => setApprovalNote(e.target.value),
-            onChange: (e: any) => setApprovalNote(e.target.value),
-          }),
+          h("span", { className: "scc-muted" }, "Read-only Kanban gate view. Use the Kanban CLI to inspect; decisions are not written here."),
         ),
       },
       filteredApprovals.length === 0
@@ -278,7 +269,6 @@ export function OperatorView(props: {
                 ...filteredApprovals.map((item) => {
                   const cli = buildApprovalCliCommands(item, props.boardSlug);
                   const inspectKey = `${item.id}:inspect`;
-                  const unblockKey = `${item.id}:unblock`;
                   return h(
                     "tr",
                     { key: item.id, "data-approval-kind": item.kind },
@@ -327,40 +317,24 @@ export function OperatorView(props: {
                       h(
                         "div",
                         { className: "scc-cli-stack" },
-                        h(
-                          "div",
-                          { className: "scc-cli-row" },
-                          h("code", { className: "scc-cli-cmd", title: cli.inspect }, cli.inspect),
-                          h(
-                            "button",
-                            {
-                              type: "button",
-                              className: "scc-btn scc-btn-sm",
-                              "aria-label": `Copy inspect command for ${item.taskId ?? item.id}`,
-                              onClick: () => copyCliCommand(inspectKey, cli.inspect, "Inspect CLI command"),
-                            },
-                            h(Icon, { name: copiedKey === inspectKey ? "check" : "copy", size: 12 }),
-                            copiedKey === inspectKey ? "Copied" : "Copy Inspect",
-                          ),
-                        ),
-                        cli.unblock
+                        cli.inspect
                           ? h(
                               "div",
                               { className: "scc-cli-row" },
-                              h("code", { className: "scc-cli-cmd", title: cli.unblock }, cli.unblock),
+                              h("code", { className: "scc-cli-cmd", title: cli.inspect }, cli.inspect),
                               h(
                                 "button",
                                 {
                                   type: "button",
-                                  className: "scc-btn scc-btn-sm scc-btn-ok",
-                                  "aria-label": `Copy unblock command for ${item.taskId ?? item.id}`,
-                                  onClick: () => copyCliCommand(unblockKey, cli.unblock!, "Unblock CLI command"),
+                                  className: "scc-btn scc-btn-sm",
+                                  "aria-label": `Copy inspect command for ${item.taskId ?? item.id}`,
+                                  onClick: () => copyCliCommand(inspectKey, cli.inspect!, "Inspect CLI command"),
                                 },
-                                h(Icon, { name: copiedKey === unblockKey ? "check" : "copy", size: 12 }),
-                                copiedKey === unblockKey ? "Copied" : "Copy Unblock",
+                                h(Icon, { name: copiedKey === inspectKey ? "check" : "copy", size: 12 }),
+                                copiedKey === inspectKey ? "Copied" : "Copy Inspect",
                               ),
                             )
-                          : null,
+                          : h("span", { className: "scc-muted" }, "Unsupported task or board identifier; inspect via Kanban CLI."),
                       ),
                     ),
                     h(
@@ -383,44 +357,7 @@ export function OperatorView(props: {
                     h(
                       "td",
                       null,
-                      item.status === "pending"
-                        ? h(
-                            "div",
-                            { className: "scc-row" },
-                            h(
-                              "button",
-                              {
-                                type: "button",
-                                className: "scc-btn scc-btn-sm scc-btn-ok",
-                                disabled: props.busyAction !== null,
-                                onClick: () =>
-                                  setPendingConfirm({
-                                    type: "approve",
-                                    id: item.id,
-                                    label: `Approve ${item.scope} ${item.target}`,
-                                    run: () => props.onDecideApproval(item, "approve", approvalNote),
-                                  }),
-                              },
-                              "Approve",
-                            ),
-                            h(
-                              "button",
-                              {
-                                type: "button",
-                                className: "scc-btn scc-btn-sm scc-btn-danger",
-                                disabled: props.busyAction !== null,
-                                onClick: () =>
-                                  setPendingConfirm({
-                                    type: "reject",
-                                    id: item.id,
-                                    label: `Reject ${item.scope} ${item.target}`,
-                                    run: () => props.onDecideApproval(item, "reject", approvalNote),
-                                  }),
-                              },
-                              "Reject",
-                            ),
-                          )
-                        : h("span", { className: "scc-faint" }, "Decided"),
+                      h("span", { className: "scc-faint" }, item.status === "pending" ? "Use Kanban CLI" : "Read-only status"),
                     ),
                   );
                 }),
