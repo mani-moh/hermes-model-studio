@@ -351,7 +351,7 @@ async function bundleVirtualCjs(contents) {
   return mod.exports;
 }
 
-test("live approvals normalize review/blocked kinds, build CLI commands, and render OperatorView badges & copy controls", async () => {
+test("live approvals render read-only operator guidance without decision controls", async () => {
   const bundle = await bundleVirtualCjs(`
     export { normalizeApprovals, buildApprovalCliCommands } from "./src/api/client.ts";
     export { setRuntimeBridge } from "./src/sdk-bridge.ts";
@@ -406,11 +406,11 @@ test("live approvals normalize review/blocked kinds, build CLI commands, and ren
 
   const blockedCli = bundle.buildApprovalCliCommands(approvals[1], "model-studio");
   assert.equal(blockedCli.inspect, "hermes kanban --board model-studio show t_blk1");
-  assert.equal(blockedCli.unblock, 'hermes kanban --board model-studio unblock t_blk1 --reason "Approved by operator"');
+  assert.equal(blockedCli.unblock, null);
 
   const defaultCli = bundle.buildApprovalCliCommands({ taskId: "t_def1", kind: "blocked", boardSlug: "default" });
   assert.equal(defaultCli.inspect, "hermes kanban show t_def1");
-  assert.equal(defaultCli.unblock, 'hermes kanban unblock t_def1 --reason "Approved by operator"');
+  assert.equal(defaultCli.unblock, null);
 
   const react = createMockReact();
   bundle.setRuntimeBridge({
@@ -441,9 +441,26 @@ test("live approvals normalize review/blocked kinds, build CLI commands, and ren
   assert.match(text, /BLOCKED/);
   assert.match(text, /NEEDS INPUT/);
   assert.match(text, /hermes kanban --board model-studio show t_rev1/);
-  assert.match(text, /hermes kanban --board model-studio unblock t_blk1 --reason/);
+  assert.match(text, /hermes kanban --board model-studio show t_blk1/);
+  assert.match(text, /Use Kanban CLI/);
+  const buttons = (node) => !node || typeof node !== "object" ? [] : [
+    ...(node.type === "button" ? [renderTreeText(node).trim()] : []),
+    ...(node.children ?? []).flatMap(buttons),
+  ];
+  assert.equal(buttons(tree).some((label) => /^(Approve|Reject|Copy Unblock)$/.test(label)), false);
   assert.match(text, /Copy Inspect/);
-  assert.match(text, /Copy Unblock/);
+});
+
+test("approval inspect commands fail closed for unsafe task IDs and board slugs", async () => {
+  const { buildApprovalCliCommands } = await bundleToCjs("src/api/client.ts");
+  for (const taskId of [null, "", "--help", "t_x; touch bad", "t_x\nwhoami", "$(whoami)", "t_" + "x".repeat(100)]) {
+    assert.equal(buildApprovalCliCommands({ taskId, boardSlug: "model-studio" }).inspect, null);
+  }
+  for (const boardSlug of ["--help", "x;whoami", "$(whoami)", "x y", "x\nwhoami", "x".repeat(100)]) {
+    assert.equal(buildApprovalCliCommands({ taskId: "t_12345678", boardSlug }).inspect, null);
+  }
+  assert.equal(buildApprovalCliCommands({ taskId: "t_12345678", boardSlug: "default" }).inspect,
+    "hermes kanban show t_12345678");
 });
 
 test("SSE stream applies exponential backoff reconnect, resets on open, and reflects status in CommandCenterApp", async () => {

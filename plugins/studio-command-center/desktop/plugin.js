@@ -869,17 +869,16 @@ function normalizeApprovals(approvalsRaw, studioStateRaw, tasks = [], fallbackBo
 }
 function buildApprovalCliCommands(item, fallbackBoardSlug) {
   const board = item.boardSlug || fallbackBoardSlug || null;
+  const safeTaskId = typeof item.taskId === "string" && /^t_[A-Za-z0-9_-]{1,62}$/.test(item.taskId);
+  const safeBoard = board === null || board.length <= 64 && /^[a-z0-9][a-z0-9-]*$/.test(board);
+  if (!safeTaskId || !safeBoard) {
+    return { inspect: null, unblock: null };
+  }
   const boardFlag = board && board !== "default" ? `--board ${board} ` : "";
   if (item.taskId) {
-    return {
-      inspect: `hermes kanban ${boardFlag}show ${item.taskId}`,
-      unblock: item.kind === "blocked" ? `hermes kanban ${boardFlag}unblock ${item.taskId} --reason "Approved by operator"` : null
-    };
+    return { inspect: `hermes kanban ${boardFlag}show ${item.taskId}`, unblock: null };
   }
-  return {
-    inspect: `hermes kanban ${boardFlag}list`,
-    unblock: null
-  };
+  return { inspect: `hermes kanban ${boardFlag}list`, unblock: null };
 }
 function computeReconnectDelayMs(attempt, options = {}) {
   const baseMs = Math.max(100, options.baseMs ?? 1e3);
@@ -1298,14 +1297,6 @@ var CommandCenterClient = class {
         soft_monthly_usd: softLimitUsd * 30,
         hard_monthly_usd: hardLimitUsd * 30
       })
-    });
-    return res.ok;
-  }
-  async decideApproval(id, decision, note) {
-    const res = await safeGet(this.fetchJSON, `${TELEMETRY_BASE}/approvals/${encodeURIComponent(id)}/${decision}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note: note ?? "" })
     });
     return res.ok;
   }
@@ -2685,7 +2676,6 @@ function OperatorView(props) {
   const [levelFilter, setLevelFilter] = useState("ALL");
   const [logQuery, setLogQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
-  const [approvalNote, setApprovalNote] = useState("");
   const [approvalKindFilter, setApprovalKindFilter] = useState("all");
   const [copiedKey, setCopiedKey] = useState(null);
   const [pendingConfirm, setPendingConfirm] = useState(null);
@@ -2790,7 +2780,7 @@ function OperatorView(props) {
     /* Confirmation bar for gated operator actions */
     pendingConfirm ? h(
       "div",
-      { className: "scc-banner", "data-tone": pendingConfirm.type === "approve" ? "info" : "danger" },
+      { className: "scc-banner", "data-tone": "danger" },
       h(
         "div",
         { className: "scc-row" },
@@ -2813,7 +2803,7 @@ function OperatorView(props) {
           "button",
           {
             type: "button",
-            className: pendingConfirm.type === "approve" ? "scc-btn scc-btn-sm scc-btn-ok" : "scc-btn scc-btn-sm scc-btn-danger",
+            className: "scc-btn scc-btn-sm scc-btn-danger",
             disabled: props.busyAction !== null,
             onClick: async () => {
               const fn = pendingConfirm.run;
@@ -2855,14 +2845,7 @@ function OperatorView(props) {
               )
             )
           ) : null,
-          h("input", {
-            className: "scc-input",
-            style: { minWidth: "220px" },
-            placeholder: "Optional operator audit note\u2026",
-            value: approvalNote,
-            onInput: (e) => setApprovalNote(e.target.value),
-            onChange: (e) => setApprovalNote(e.target.value)
-          })
+          h("span", { className: "scc-muted" }, "Read-only Kanban gate view. Use the Kanban CLI to inspect; decisions are not written here.")
         )
       },
       filteredApprovals.length === 0 ? h(EmptyState, {
@@ -2896,7 +2879,6 @@ function OperatorView(props) {
             ...filteredApprovals.map((item) => {
               const cli = buildApprovalCliCommands(item, props.boardSlug);
               const inspectKey = `${item.id}:inspect`;
-              const unblockKey = `${item.id}:unblock`;
               return h(
                 "tr",
                 { key: item.id, "data-approval-kind": item.kind },
@@ -2937,7 +2919,7 @@ function OperatorView(props) {
                   h(
                     "div",
                     { className: "scc-cli-stack" },
-                    h(
+                    cli.inspect ? h(
                       "div",
                       { className: "scc-cli-row" },
                       h("code", { className: "scc-cli-cmd", title: cli.inspect }, cli.inspect),
@@ -2952,23 +2934,7 @@ function OperatorView(props) {
                         h(Icon, { name: copiedKey === inspectKey ? "check" : "copy", size: 12 }),
                         copiedKey === inspectKey ? "Copied" : "Copy Inspect"
                       )
-                    ),
-                    cli.unblock ? h(
-                      "div",
-                      { className: "scc-cli-row" },
-                      h("code", { className: "scc-cli-cmd", title: cli.unblock }, cli.unblock),
-                      h(
-                        "button",
-                        {
-                          type: "button",
-                          className: "scc-btn scc-btn-sm scc-btn-ok",
-                          "aria-label": `Copy unblock command for ${item.taskId ?? item.id}`,
-                          onClick: () => copyCliCommand(unblockKey, cli.unblock, "Unblock CLI command")
-                        },
-                        h(Icon, { name: copiedKey === unblockKey ? "check" : "copy", size: 12 }),
-                        copiedKey === unblockKey ? "Copied" : "Copy Unblock"
-                      )
-                    ) : null
+                    ) : h("span", { className: "scc-muted" }, "Unsupported task or board identifier; inspect via Kanban CLI.")
                   )
                 ),
                 h(
@@ -2991,40 +2957,7 @@ function OperatorView(props) {
                 h(
                   "td",
                   null,
-                  item.status === "pending" ? h(
-                    "div",
-                    { className: "scc-row" },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "scc-btn scc-btn-sm scc-btn-ok",
-                        disabled: props.busyAction !== null,
-                        onClick: () => setPendingConfirm({
-                          type: "approve",
-                          id: item.id,
-                          label: `Approve ${item.scope} ${item.target}`,
-                          run: () => props.onDecideApproval(item, "approve", approvalNote)
-                        })
-                      },
-                      "Approve"
-                    ),
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "scc-btn scc-btn-sm scc-btn-danger",
-                        disabled: props.busyAction !== null,
-                        onClick: () => setPendingConfirm({
-                          type: "reject",
-                          id: item.id,
-                          label: `Reject ${item.scope} ${item.target}`,
-                          run: () => props.onDecideApproval(item, "reject", approvalNote)
-                        })
-                      },
-                      "Reject"
-                    )
-                  ) : h("span", { className: "scc-faint" }, "Decided")
+                  h("span", { className: "scc-faint" }, item.status === "pending" ? "Use Kanban CLI" : "Read-only status")
                 )
               );
             })
@@ -3509,24 +3442,6 @@ function CommandCenterApp(props) {
     );
     await refresh(false);
   };
-  const handleDecideApproval = async (item, decision, note) => {
-    setBusyAction(`approval:${item.id}`);
-    try {
-      const remoteOk = await client.decideApproval(item.id, decision, note);
-      setSnapshot((prev) => ({
-        ...prev,
-        approvals: prev.approvals.map(
-          (a) => a.id === item.id ? { ...a, status: decision === "approve" ? "approved" : "rejected" } : a
-        )
-      }));
-      showToast(
-        `${decision === "approve" ? "Approved" : "Rejected"} ${item.target}${remoteOk ? "" : " (local state updated)"}`,
-        "success"
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
   const handleSafeAction = async (action) => {
     if (action === "exportSnapshot") {
       if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
@@ -3784,7 +3699,6 @@ function CommandCenterApp(props) {
       busyAction,
       onSelectLogTask: (taskId) => setSelectedLogTaskId(taskId),
       onRefreshLogs: loadLogs,
-      onDecideApproval: handleDecideApproval,
       onCopyCommand: (_command, label) => showToast(`Copied ${label}`, "success"),
       onSafeAction: handleSafeAction,
       onTerminateRun: handleTerminateRun
