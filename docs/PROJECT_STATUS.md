@@ -1,7 +1,7 @@
 # Model Studio — current project status
 
 Snapshot: 2026-12-22
-Source: `main` at `dd08f5132fa1d8a3d3f0efbbc95772599986fb5d` (PR #3 merged)
+Source: `main` at `f9c9f2b3a312f6a61b43f016662beff3e5cac679` (PR #4 merged)
 Release: `v1.1.0` experimental and unpublished; `v1.0.0` remains the latest published release.
 
 ## Status at a glance
@@ -57,17 +57,20 @@ Additional regression coverage reproduces the inspector confirmation path and us
 
 1. **Installed acceptance — OPEN.** Issue #1 tracks Webapp dialog interaction, endpoint editability, light-theme checks, and native Desktop verification. No current deployed-byte parity is claimed.
 2. **Admission warnings — REVIEW.** The current validator returns `ok: true` and passes no-core-overrides/Desktop-surface checks. It still flags two generated-bundle text matches and seven private-core-import compatibility warnings. These are not counted as clean warnings-free admission.
-3. **Approval decision API — NEXT.** Studio Command Center posts approve/reject decisions to a Studio Telemetry route, but the current telemetry router only exposes GET `/approvals`. Do not present a local optimistic UI change as a durable decision. Define and test the safe transition contract before wiring writes.
+3. **Approval decision contract — IN PROGRESS.** Kanban task `t_be4296c2` (run 166, isolated `studio-systems` worktree) is investigating the mismatch: Command Center calls an approve/reject endpoint, but the telemetry router only exposes GET `/approvals`. The card explicitly forbids direct SQLite mutation and shell-string execution from HTTP; it requires a supported, read-back-verified transition or honest operator guidance plus non-optimistic UI behavior. No durable write or completion is claimed yet; independent QA and exact-head CI remain future gates.
 4. **v1.1.0 release — BLOCKED ON ACCEPTANCE.** Keep it unpublished until installed checks and release gates are complete.
 
 ## Publication state
 
 ```text
-PR #3     MERGED ── CI green
-main      dd08f5132fa1d8a3d3f0efbbc95772599986fb5d
-PRs open  none
-Issue #1  open (installed acceptance)
-Release   v1.0.0 latest; v1.1.0 unreleased
+PR #3     MERGED ── CI green (runtime/test fixes)
+PR #4     MERGED ── CI green (status/docs refresh)
+main      f9c9f2b3a312f6a61b43f016662beff3e5cac679
+PRs open  none (at snapshot)
+Issue #1  open (installed acceptance; body retains older evidence)
+Release   v1.0.0 latest; v1.1.0 experimental/unreleased
 ```
 
-Untracked worktrees and draft research notes are intentionally not included in this snapshot or the source commit. Update this report after each substantive implementation or acceptance milestone, with exact test counts and remote state re-read before reporting.
+PR #4 refreshed the README, changelog, installation guide and verification record, and added this report (5 files; 91 insertions, 9 deletions). Its exact-head Ubuntu, Windows and legacy smoke checks passed. The current main branch has no open PRs at this snapshot. The open Issue #1 body still contains older statements that validator and test outcomes are unknown; later repository/CI evidence in this report supersedes those claims, but installed acceptance remains unresolved.
+
+The companion [offline visual status dashboard](PROJECT_STATUS.html) shows the same evidence and dependency path. Untracked worktrees and draft research notes are intentionally not included in source commits. Update both status views after each substantive implementation or acceptance milestone, and re-read exact remote state before reporting.

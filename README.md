@@ -2,7 +2,7 @@
 
 Browse models, manage providers, compare metadata, choose API endpoints, and run manual behavioral model checks in **Hermes Desktop and Webapp**.
 
-**v1.1.0 remains unpublished and experimental.** PRs [#2](https://github.com/mani-moh/hermes-model-studio/pull/2) and [#3](https://github.com/mani-moh/hermes-model-studio/pull/3) are merged. The current Model Studio plugin validator passes the no-core-overrides and Desktop-surface checks, but reports a security-scan caution and private-core-import compatibility warnings. Real installed Desktop/Webapp acceptance remains open in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1). See [installation](docs/INSTALL_HERMES.md), the [current verification record](docs/HERMES_VERIFICATION.md), and the [visual project status](docs/PROJECT_STATUS.md).
+**v1.1.0 remains unpublished and experimental.** PRs [#2](https://github.com/mani-moh/hermes-model-studio/pull/2), [#3](https://github.com/mani-moh/hermes-model-studio/pull/3), and [#4](https://github.com/mani-moh/hermes-model-studio/pull/4) are merged. The current Model Studio plugin validator passes the no-core-overrides and Desktop-surface checks, but reports a security-scan caution and private-core-import compatibility warnings. Real installed Desktop/Webapp acceptance remains open in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1). See [installation](docs/INSTALL_HERMES.md), the [current verification record](docs/HERMES_VERIFICATION.md), the [project status](docs/PROJECT_STATUS.md), and its [offline visual dashboard](docs/PROJECT_STATUS.html).
 
 ## Features
 
