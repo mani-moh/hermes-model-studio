@@ -740,3 +740,26 @@ test("StudioStore does not hide backend write failures or lose settings on a fai
   const recovered = await store.updateSettings({ aaMatch: { providerID: "p", modelID: "m", id: "aa-other" } });
   assert.equal(recovered.aaMatches[JSON.stringify(["p", "m"])], "aa-other");
 });
+
+test("Hermes model switches close plugin overlays before host context confirmations and allow cold starts", () => {
+  const selection = fs.readFileSync(
+    path.join(process.cwd(), "plugins/local-model-info/src/gui/services/selection.ts"),
+    "utf8",
+  );
+  const modelsTab = fs.readFileSync(
+    path.join(process.cwd(), "plugins/local-model-info/src/gui/components/ModelsTab.tsx"),
+    "utf8",
+  );
+  const quickSwitcher = fs.readFileSync(
+    path.join(process.cwd(), "plugins/local-model-info/src/gui/components/QuickSwitcher.tsx"),
+    "utf8",
+  );
+  assert.match(selection, /beforeSelect\?: \(\) => void/);
+  const beforeSelect = selection.indexOf("beforeSelect();");
+  assert.ok(beforeSelect >= 0 && beforeSelect < selection.indexOf("screen.composer.setModel"));
+  assert.match(modelsTab, /QUICK_TEST_TIMEOUT_MS = 270_000/);
+  assert.match(modelsTab, /beforeSelect: props\.onBeforeSelect \?\? props\.onUsed/);
+  assert.match(modelsTab, /onSelectFailed: props\.onSelectFailed/);
+  assert.match(quickSwitcher, /beforeSelect: \(\) => setSuspendedForHostConfirm\(true\)/);
+  assert.match(quickSwitcher, /onSelectFailed: \(\) => setSuspendedForHostConfirm\(false\)/);
+});

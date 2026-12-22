@@ -22,9 +22,13 @@ export async function selectModelInComposer(options: {
   readonly variantIndex?: number | "";
   readonly signal?: AbortSignal;
   readonly store?: Pick<StudioClientState, "recordRecentModel" | "setModelEffort">;
+  /** Close plugin overlays before Hermes opens its own model/context confirmation UI. */
+  readonly beforeSelect?: () => void;
+  /** Restore a temporarily hidden overlay when the host rejects/cancels the switch. */
+  readonly onSelectFailed?: () => void;
   readonly onSelected?: () => void;
 }): Promise<boolean> {
-  const { ctx, session, screen, model, variantIndex = "", signal, store, onSelected } = options;
+  const { ctx, session, screen, model, variantIndex = "", signal, store, beforeSelect, onSelectFailed, onSelected } = options;
   const currentSession = ctx.sessions.current();
   if (currentSession && (currentSession.key !== session.key || currentSession.visit !== session.visit)) {
     ctx.toast.show({
@@ -38,6 +42,7 @@ export async function selectModelInComposer(options: {
   const requestedVariantId =
     variantIndex === "" ? undefined : model.variants?.[Number(variantIndex)];
 
+  let overlaySuspended = false;
   try {
     let trusted: { readonly id: string; readonly providerID: string; readonly variants: ReadonlyArray<{ readonly id: string }> } | undefined;
     try {
@@ -86,6 +91,13 @@ export async function selectModelInComposer(options: {
         ? requestedVariantId
         : undefined;
 
+    // Hermes may open its own context/guard confirmation during setModel(). Plugin
+    // dialogs are native top-layer surfaces, so close them first or the host prompt
+    // is rendered underneath Model Studio / Quick Switcher.
+    if (beforeSelect) {
+      overlaySuspended = true;
+      beforeSelect();
+    }
     const selected = await screen.composer.setModel({
       providerID: trusted.providerID,
       modelID: trusted.id,
@@ -107,6 +119,7 @@ export async function selectModelInComposer(options: {
     onSelected?.();
     return true;
   } catch (err: any) {
+    if (overlaySuspended) onSelectFailed?.();
     ctx.toast.show({
       variant: "error",
       title: "Could not select model",

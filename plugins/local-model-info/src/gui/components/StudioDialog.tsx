@@ -21,6 +21,7 @@ export function StudioDialog(props: {
 
   let dialogEl: HTMLDialogElement | undefined;
   let closed = false;
+  let suspendedForHostConfirm = false;
 
   // Defer providers/verifications until first visit to those tabs; re-opening a tab re-loads.
   const loadedTabs = new Set<StudioTabId>();
@@ -73,6 +74,7 @@ export function StudioDialog(props: {
 
   function closeStudio() {
     if (closed) return;
+    suspendedForHostConfirm = false;
     closed = true;
     if (dialogEl?.open && typeof dialogEl.close === "function") {
       dialogEl.close();
@@ -80,7 +82,20 @@ export function StudioDialog(props: {
     props.hostDialog.close();
   }
 
+  function suspendForHostConfirm() {
+    if (closed || suspendedForHostConfirm) return;
+    suspendedForHostConfirm = true;
+    if (dialogEl?.open && typeof dialogEl.close === "function") dialogEl.close();
+  }
+
+  function resumeAfterHostFailure() {
+    if (closed || !suspendedForHostConfirm) return;
+    suspendedForHostConfirm = false;
+    if (dialogEl && typeof dialogEl.showModal === "function" && !dialogEl.open) dialogEl.showModal();
+  }
+
   function handleNativeClose() {
+    if (suspendedForHostConfirm) return;
     if (dialogEl) dialogEl.returnValue = "";
     if (!closed) {
       closed = true;
@@ -218,7 +233,15 @@ export function StudioDialog(props: {
           hidden={activeTab() !== "models"}
         >
           <Show when={activeTab() === "models"}>
-            <ModelsTab ctx={props.ctx} session={props.session} screen={props.screen} store={store} onUsed={closeStudio} />
+            <ModelsTab
+              ctx={props.ctx}
+              session={props.session}
+              screen={props.screen}
+              store={store}
+              onUsed={closeStudio}
+              onBeforeSelect={suspendForHostConfirm}
+              onSelectFailed={resumeAfterHostFailure}
+            />
           </Show>
         </div>
         <div

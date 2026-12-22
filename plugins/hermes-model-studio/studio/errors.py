@@ -20,6 +20,7 @@ ERROR_DETAILS = {
     "auth_failed": "Provider authentication failed. Check its local credentials.",
     "not_found": "Model not found on the provider. Refresh models and check the selection.",
     "output_limit_unsupported": "This route cannot enforce the quick-test output cap, so no request was sent.",
+    "empty_output": "The model returned no visible text within the quick-test budget.",
     "server_error": "Upstream provider server error. Retry later.",
     "unsupported_parameter": "Unsupported parameter in the generation request. Check the provider's supported settings.",
 }
@@ -29,12 +30,13 @@ _HINTS = (
     ("instructions_required", r"instructions.*(required|missing|empty)|missing.*instructions"),
     ("stream_required", r"stream.*must be.*true|streaming.*(required|only)|only.*stream"),
     ("tools_required", r"requires.*tools|non-empty 'tools'|tool choice"),
-    ("billing_required", r"insufficient.*(balance|credit|fund|quota)|payment required|billing|余额不足"),
+    ("billing_required", r"insufficient.*(balance|credit|fund|quota)|payment required|billing|usage[\s_-]*limit|quota[\s_-]*(exceeded|exhausted|reached|limit)|余额不足"),
     ("rate_limited", r"rate[- ]?limit|too many requests|quota"),
     ("timeout", r"timeout|timed out|abort|cancel"),
     ("auth_failed", r"unauthoriz|invalid.*key|authentication|forbidden"),
     ("not_found", r"not found|does not exist|unknown model"),
     ("output_limit_unsupported", r"selected route cannot enforce an output limit"),
+    ("empty_output", r"quick probe returned no visible text"),
     ("unsupported_parameter", r"unsupported.*parameter|unknown.*parameter|unrecognized.*parameter|parameter.*not supported"),
     ("server_error", r"bad gateway|service unavailable|overloaded"),
 )

@@ -65,6 +65,17 @@ class RoutingTests(unittest.TestCase):
             lambda state: state.update({"studio:model-endpoints:v1": {'["custom:mixed","configured"]': mode}})
         )
 
+    def test_anthropic_provider_is_not_silently_changed_to_chat(self):
+        from studio.routing import apply_runtime_overrides
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["api_mode"] = "anthropic_messages"
+        runtime = self._make_runtime(model="messages-model")
+        runtime["api_mode"] = "anthropic_messages"
+        result = apply_runtime_overrides(self.host, runtime, provider="custom:mixed", model="messages-model")
+        self.assertEqual(result["api_mode"], "anthropic_messages")
+        self.assertEqual(result["base_url"], runtime["base_url"])
+        self.assertEqual(result["extra_headers"], runtime["extra_headers"])
+
     def test_runtime_overrides_and_endpoint_info_honor_manual_choice_and_preserve_route(self):
         from studio.routing import apply_runtime_overrides, endpoint_info
         self.preference("chat-completions")

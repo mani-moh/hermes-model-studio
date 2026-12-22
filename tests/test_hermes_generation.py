@@ -29,9 +29,100 @@ class GenerationTests(unittest.TestCase):
         }, resolver=lambda *args, **kwargs: (client, "one"), builder=build)
         self.assertTrue(result["ok"])
         self.assertEqual(builder_calls[0]["max_tokens"], 12)
+        self.assertEqual(builder_calls[0]["timeout"], 240)
         self.assertEqual(calls[0]["max_tokens"], 12)
         self.assertEqual(result["metrics"]["completionTokens"], 2)
         self.assertGreater(result["metrics"]["tokensPerSecond"], 0)
+
+    def test_quick_probe_prevents_nested_overrides_from_defeating_the_budget(self):
+        from studio.generation import generate_once
+        calls = []
+        def create(**kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="OK"))])
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        body = {"max_tokens": 99, "max_output_tokens": 8, "n": 5, "other": "kept"}
+        result = generate_once({
+            "model": {"providerID": "custom:mixed", "id": "one"}, "prompt": "Say OK", "maxOutputTokens": 12,
+            "runtime": {"api_mode": "chat_completions", "request_overrides": {"n": 3, "extra_body": body}},
+        }, resolver=lambda *a, **kw: (client, "one"), builder=lambda *a, **kw: {"max_completion_tokens": 12})
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls[0]["max_completion_tokens"], 8)
+        self.assertEqual(calls[0]["extra_body"], {"other": "kept"})
+        self.assertEqual(calls[0].get("n", 1), 1)
+        self.assertEqual(body["max_tokens"], 99)
+
+    def test_bounded_responses_uses_exact_raw_endpoint_and_completed_text(self):
+        from studio.generation import generate_once
+        ns = types.SimpleNamespace
+        requests = []
+        def create(**kwargs):
+            requests.append(kwargs)
+            final = ns(output_text="OK", usage=ns(output_tokens=3))
+            return iter([ns(type="response.completed", response=final)])
+        def resolve(provider, **kwargs):
+            self.assertTrue(kwargs["raw_codex"])
+            self.assertEqual(provider, "custom:mixed")
+            return ns(base_url="https://example.test/v1", responses=ns(create=create)), "one"
+        def build(provider, model, messages, **kwargs):
+            return {"messages": messages, "max_completion_tokens": kwargs["max_tokens"], "timeout": 30}
+        result = generate_once({
+            "model": {"providerID": "custom:mixed", "id": "one"}, "maxOutputTokens": 16, "prompt": "Say OK",
+            "runtime": {"api_mode": "codex_responses", "base_url": "https://example.test/v1",
+                        "extra_headers": {"X-Route": "chosen"}},
+        }, resolver=resolve, builder=build)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["text"], "OK")
+        self.assertEqual(result["metrics"]["completionTokens"], 3)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["model"], "one")
+        self.assertEqual(requests[0]["input"], [{"role": "user", "content": "Say OK"}])
+        self.assertEqual(requests[0]["extra_headers"], {"X-Route": "chosen"})
+        self.assertEqual(requests[0]["max_output_tokens"], 16)
+        self.assertTrue(requests[0]["stream"])
+        self.assertFalse(requests[0]["store"])
+        self.assertNotIn("max_completion_tokens", requests[0])
+
+    def test_bounded_responses_keeps_text_when_output_budget_is_reached(self):
+        from studio.generation import generate_once
+        ns = types.SimpleNamespace
+
+        def run_probe(text):
+            events = []
+            if text:
+                events.append(ns(type="response.output_text.delta", delta=text))
+            final = ns(output_text="", usage=ns(output_tokens=12),
+                       incomplete_details=ns(reason="max_output_tokens"))
+            events.append(ns(type="response.incomplete", response=final))
+            client = ns(base_url="https://example.test/v1",
+                        responses=ns(create=lambda **kwargs: iter(events)))
+            return generate_once({
+                "model": {"providerID": "custom:mixed", "id": "one"},
+                "maxOutputTokens": 12,
+                "prompt": "Say OK",
+                "runtime": {"api_mode": "codex_responses", "base_url": "https://example.test/v1"},
+            }, resolver=lambda *args, **kwargs: (client, "one"),
+               builder=lambda provider, model, messages, **kwargs: {"messages": messages, "max_completion_tokens": 12})
+
+        partial = run_probe("OK")
+        self.assertTrue(partial["ok"], partial)
+        self.assertEqual(partial["text"], "OK")
+        self.assertEqual(partial["metrics"]["completionTokens"], 12)
+        empty = run_probe("")
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["error"]["hint"], "empty_output")
+
+    def test_quick_probe_must_not_pass_empty_output(self):
+        from studio.generation import generate_once
+        ns = types.SimpleNamespace
+        for text in (None, "", "   "):
+            with self.subTest(text=text):
+                client = ns(chat=ns(completions=ns(create=lambda **kw: ns(choices=[ns(message=ns(content=text))]))))
+                result = generate_once({"model": {"providerID": "custom:mixed", "id": "one"},
+                                        "prompt": "Say OK", "maxOutputTokens": 12},
+                                       resolver=lambda *a, **kw: (client, "one"), builder=lambda *a, **kw: {"max_tokens": 12})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["hint"], "empty_output")
 
     def test_quick_probe_refuses_routes_that_cannot_enforce_its_output_cap(self):
         from studio.generation import generate_once
@@ -128,6 +219,14 @@ class GenerationTests(unittest.TestCase):
         err.status_code = 402
         result = generation_failure(err)
         self.assertEqual(result["error"]["status"], 402)
+        self.assertEqual(result["error"]["hint"], "billing_required")
+
+    def test_http_403_usage_limit_classifies_as_billing_required(self):
+        from studio.errors import generation_failure
+        err = RuntimeError("HTTP 403 Forbidden: usage limit reached")
+        err.status_code = 403
+        result = generation_failure(err)
+        self.assertEqual(result["error"]["status"], 403)
         self.assertEqual(result["error"]["hint"], "billing_required")
 
     def test_generate_worker_inherits_job_python_path(self):

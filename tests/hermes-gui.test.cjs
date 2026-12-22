@@ -3,6 +3,15 @@ const { test } = require('node:test');
 const { createHermesHarness, plain, flush } = require('./hermes-gui-harness.cjs');
 const { elements, button, field, click, input, until, hasClass, fire } = require('./model-studio-harness.cjs');
 
+async function untilAsync(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(predicate(), `Condition did not settle within ${timeoutMs}ms`);
+}
+
 test('composer verification fits nonzero viewport-edge anchors and closes when its anchor moves', async t => {
   const h = await createHermesHarness();
   t.after(() => h.dispose());
@@ -345,6 +354,37 @@ test('declining Hermes expensive-model confirmation keeps the picker open withou
   await until(() => h.confirms.length === 1);
   await flush();
   assert.ok(h.document.body.textContent.includes('Fixture X'));
+  assert.equal(h.notices.filter(item => item.kind === 'error').length, 0);
+  assert.equal(h.calls.filter(item => item.method === 'config.set').length, 1);
+});
+
+test('generation RPC leaves startup and transport headroom around the request deadline', async t => {
+  const h = await createHermesHarness({ rpc: { generateText: async () => ({ ok: true, text: 'OK' }) } });
+  t.after(() => h.dispose());
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  await bridge.current().call('generateText', { prompt: 'Say OK', maxOutputTokens: 12, model: { providerID: 'p', id: 'x' } });
+  const call = h.calls.find(item => item.params?.method === 'generateText');
+  assert.equal(call.timeoutMs, 270_000, 'Let the 255s worker report its result before the bridge deadline');
+});
+
+test('declining an inspector selection restores the same Studio dialog and inspector', async t => {
+  const h = await createHermesHarness({ switchModel: async () => ({ confirm_required: true, confirm_message: 'Expensive' }) });
+  t.after(() => h.dispose());
+  h.exports.default.register(h.ctx);
+  h.mount('titleBar.right', 'studio');
+  await until(() => h.calls.some(call => call.method === 'model.options'));
+  await flush();
+  h.registrations.get('palette:models-info').data.run();
+  await until(() => h.document.body.textContent.includes('Fixture X'));
+  const dialog = elements(h.document).find(node => hasClass(node, 'ms-studio-dialog'));
+  await click(elements(dialog).find(node => hasClass(node, 'ms-row')));
+  await click(button(dialog, 'Use model'));
+  await untilAsync(() => h.confirms.length === 1);
+  await flush();
+  assert.ok(elements(h.document).includes(dialog), 'Cancellation must restore the original dialog, not dispose it');
+  assert.ok(dialog.open, 'The Studio dialog must be modal again after cancellation');
+  assert.ok(button(dialog, 'Use model'), 'Keep the inspector and its pending selection');
   assert.equal(h.notices.filter(item => item.kind === 'error').length, 0);
   assert.equal(h.calls.filter(item => item.method === 'config.set').length, 1);
 });

@@ -16,6 +16,37 @@ def _merge_kwargs(base, patch):
     return result
 
 
+def _bounded_responses(client, kwargs, token_key):
+    # The Hermes chat shim drops chat budgets during Responses conversion.
+    # Use the same resolved client and route, translating the builder's cap once.
+    if not hasattr(client, "responses"):
+        raise ValueError("selected route cannot enforce an output limit")
+    kwargs["max_output_tokens"] = kwargs.pop(token_key)
+    kwargs["input"] = [msg for msg in kwargs.pop("messages") if msg["role"] != "system"]
+    kwargs.update(instructions="Follow the user's request directly.", store=False, stream=True)
+    if "reasoning_effort" in kwargs:
+        kwargs["reasoning"] = {"effort": kwargs.pop("reasoning_effort")}
+    stream = client.responses.create(**kwargs)
+    parts = []
+    try:
+        for event in stream:
+            if event.type == "response.output_text.delta":
+                parts.append(event.delta)
+            elif event.type == "response.completed" or (
+                event.type == "response.incomplete"
+                and getattr(getattr(event.response, "incomplete_details", None), "reason", None) == "max_output_tokens"
+            ):
+                final = event.response
+                text = getattr(final, "output_text", None) or "".join(parts)
+                return text, getattr(getattr(final, "usage", None), "output_tokens", None)
+            elif event.type in ("error", "response.failed", "response.incomplete"):
+                raise ValueError(getattr(getattr(event, "response", event), "error", None) or event.type)
+        raise ValueError("Provider response did not complete")
+    finally:
+        if callable(getattr(stream, "close", None)):
+            stream.close()
+
+
 def generate_once(job, *, resolver=None, builder=None):
     client = None
     try:
@@ -43,7 +74,13 @@ def generate_once(job, *, resolver=None, builder=None):
             from agent.auxiliary_client import resolve_provider_client, _build_call_kwargs
             resolver = resolver or resolve_provider_client
             builder = builder or _build_call_kwargs
-        client, resolved_model = resolver(provider, model=model_id, api_mode=runtime.get("api_mode"), explicit_base_url=runtime.get("base_url"), explicit_api_key=runtime.get("api_key"), main_runtime=runtime)
+        mode = runtime.get("api_mode")
+        bounded_responses = max_output_tokens is not None and mode == "codex_responses"
+        # Named custom routes otherwise wrap even raw_codex clients. Request
+        # the unwrapped SDK client, never send a chat call on a Responses route.
+        client_mode = "chat_completions" if bounded_responses and provider.startswith("custom:") else mode
+        client, resolved_model = resolver(provider, model=model_id, api_mode=client_mode, raw_codex=bounded_responses,
+                                          explicit_base_url=runtime.get("base_url"), explicit_api_key=runtime.get("api_key"), main_runtime=runtime)
         if client is None or resolved_model != model_id:
             raise LookupError("Model not found on the selected provider")
         if runtime.get("base_url") and getattr(client, "base_url", None) and route_url(str(client.base_url)) != route_url(runtime["base_url"]):
@@ -52,8 +89,12 @@ def generate_once(job, *, resolver=None, builder=None):
 
         def generate(with_system=False):
             messages = ([{"role": "system", "content": "Follow the user's request directly."}] if with_system else []) + [{"role": "user", "content": job["prompt"]}]
-            kwargs = builder(provider, model_id, messages, timeout=45, reasoning_config=reasoning,
-                             base_url=runtime.get("base_url"), max_tokens=max_output_tokens)
+            # Use Hermes' bounded reference projection for quick probes only. This
+            # is a kwargs builder option, never a routing or accounting task.
+            bounded = max_output_tokens is not None and mode in ("chat_completions", "codex_responses")
+            kwargs = builder(provider, model_id, messages, timeout=240, reasoning_config=reasoning,
+                             base_url=runtime.get("base_url"), max_tokens=max_output_tokens,
+                             task="moa_reference" if bounded else None)
             built = kwargs
             kwargs = _merge_kwargs(kwargs, runtime.get("request_overrides", {}))
             if runtime.get("extra_headers"):
@@ -80,26 +121,34 @@ def generate_once(job, *, resolver=None, builder=None):
                 builder_token_key = next((key for key in token_keys if key in built), None)
                 if builder_token_key is None:
                     raise ValueError("unsupported parameter: selected route cannot enforce an output limit")
-                for key in token_keys:
-                    if key != builder_token_key:
-                        kwargs.pop(key, None)
-                configured_limit = kwargs.get(builder_token_key)
-                if isinstance(configured_limit, int) and not isinstance(configured_limit, bool):
-                    kwargs[builder_token_key] = min(configured_limit, max_output_tokens)
-                else:
-                    kwargs[builder_token_key] = max_output_tokens
+                # The SDK overlays extra_body last. Keep the strictest positive
+                # budget, a single completion, and exactly the builder-selected key.
+                limit = max_output_tokens
+                for options in (kwargs, kwargs.get("extra_body", {})):
+                    for key in token_keys:
+                        configured = options.pop(key, None)
+                        if type(configured) is int and configured > 0:
+                            limit = min(limit, configured)
+                    options.pop("n", None)
+                    options.pop("best_of", None)
+                kwargs[builder_token_key] = limit
                 output_limit_applied = True
             # The selected route and effort outrank imported static settings.
             kwargs["model"] = model_id
             started = time.perf_counter()
-            response = client.chat.completions.create(**kwargs)
+            if bounded_responses:
+                text, completion_tokens = _bounded_responses(client, kwargs, builder_token_key)
+            else:
+                response = client.chat.completions.create(**kwargs)
+                choices = getattr(response, "choices", None)
+                if not choices:
+                    raise ValueError("Provider response has no choices")
+                text = getattr(getattr(choices[0], "message", None), "content", None)
+                usage = getattr(response, "usage", None)
+                completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else getattr(usage, "completion_tokens", None)
             elapsed = max(time.perf_counter() - started, 0.001)
-            choices = getattr(response, "choices", None)
-            if not choices:
-                raise ValueError("Provider response has no choices")
-            text = getattr(getattr(choices[0], "message", None), "content", None)
-            usage = getattr(response, "usage", None)
-            completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else getattr(usage, "completion_tokens", None)
+            if max_output_tokens is not None and (not isinstance(text, str) or not text.strip()):
+                raise ValueError("quick probe returned no visible text")
             provider_usage = isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool) and completion_tokens >= 0
             if not provider_usage:
                 completion_tokens = max(1, math.ceil(len(text) / 4)) if isinstance(text, str) and text else 0

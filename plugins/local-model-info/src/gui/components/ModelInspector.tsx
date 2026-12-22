@@ -17,6 +17,8 @@ export function ModelInspector(props: {
   readonly model: EnrichedModel;
   readonly onClose: () => void;
   readonly onUsed: () => void;
+  readonly onBeforeSelect?: () => void;
+  readonly onSelectFailed?: () => void;
 }) {
   const [effortIndex, setEffortIndex] = createSignal<string>("");
   const [rawOpen, setRawOpen] = createSignal(false);
@@ -198,6 +200,8 @@ export function ModelInspector(props: {
         model: props.model,
         variantIndex: effortIndex() === "" ? "" : Number(effortIndex()),
         store: props.store,
+        beforeSelect: props.onBeforeSelect ?? props.onUsed,
+        onSelectFailed: props.onSelectFailed,
         onSelected: props.onUsed,
       });
     } finally {
