@@ -2,7 +2,7 @@
 
 Browse models, manage providers, compare metadata, choose API endpoints, and run manual behavioral model checks in **Hermes Desktop and Webapp**.
 
-**v1.1.0 is an unpublished experimental development version.** The actual-chat routing adapter still fails Hermes' no-core-overrides admission check. See [installation](docs/INSTALL_HERMES.md), [verification and blockers](docs/HERMES_VERIFICATION.md), [delivery issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1), and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2).
+**v1.1.0 remains unpublished and experimental.** PRs [#2](https://github.com/mani-moh/hermes-model-studio/pull/2) and [#3](https://github.com/mani-moh/hermes-model-studio/pull/3) are merged. The current Model Studio plugin validator passes the no-core-overrides and Desktop-surface checks, but reports a security-scan caution and private-core-import compatibility warnings. Real installed Desktop/Webapp acceptance remains open in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1). See [installation](docs/INSTALL_HERMES.md), the [current verification record](docs/HERMES_VERIFICATION.md), and the [visual project status](docs/PROJECT_STATUS.md).
 
 ## Features
 
@@ -30,7 +30,7 @@ python -B tests/hermes-integration-migration.py
 
 The default build produces the native Hermes core, contract and frontend. Shared source remains under `plugins/local-model-info`; shared regression filenames retain historical prefixes. Native CI covers Linux and Windows. Real acceptance requires official Doctor/admission checks and usable UI on Hermes Desktop and Webapp.
 
-The final-review fix wave passes 126 native/shared tests, 66 backend tests with four real-host skips, 20 migration fixtures, and native build/typecheck. HTTP manual probes retain their verification binding; native Save/Refresh preserve raw environment references; missing terminal-`:free` limits inherit independent maxima. Installed acceptance remains partial/pending; older installed hashes do not certify this source. The separate local legacy context hotfix is a scoped exception, not renewed OpenCode support. See the [evidence record](docs/HERMES_VERIFICATION.md) for provenance and limits.
+Current source verification on `main` (`dd08f51`, 2026-12-22): the native/shared Node suite passes 217/217; Hermes Python tests pass 121 with one real-host skip; Studio Telemetry passes 15; migration fixtures run 20 with five skips. Native and legacy builds, Model Studio typecheck, runtime audit (zero vulnerabilities), Doctor, and plugin validators pass. GitHub CI passed on Linux and Windows for the merged head. Admission warnings and installed-surface limitations are recorded separately; no live inference was performed. See the [evidence record](docs/HERMES_VERIFICATION.md) for scope and provenance.
 
 From committed, reviewed source, stage an unpublished native archive with `node scripts/package-release.mjs <output-directory>`. Verify `SHA256SUMS` and extracted `release.json` hashes. Do not publish while Hermes acceptance gates remain open.
 
