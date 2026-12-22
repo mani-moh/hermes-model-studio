@@ -234,6 +234,15 @@ class HermesHostTests(unittest.TestCase):
         self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "new"}]})
         self.assertTrue(self.backend.doc["providers"]["mixed"]["models_discovered"])
 
+    def test_discovery_removes_only_retired_provider_managed_models(self):
+        self.backend.doc["providers"]["mixed"]["models"] = {"manual": {}}
+        self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "manual"}, {"id": "retired"}, {"id": "edited"}]})
+        self.backend.doc["providers"]["mixed"]["models"]["edited"] = {"name": "Pinned"}
+        self.host.merge_discovery("custom:mixed", {"nativeModels": [{"id": "replacement"}]})
+        self.assertEqual(self.backend.doc["providers"]["mixed"]["models"], {
+            "manual": {}, "edited": {"name": "Pinned"}, "replacement": {},
+        })
+
     def test_global_edit_does_not_copy_a_project_overlay_into_profile_config(self):
         project = {"providerID": "custom:mixed", "baseURL": "https://example.test/project", "scope": "project", "overwrite": True}
         self.host.save_provider(project, session_id="owned", workspace=str(self.workspace))
