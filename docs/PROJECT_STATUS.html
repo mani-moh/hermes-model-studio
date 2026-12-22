@@ -127,8 +127,8 @@
       <h1>Hermes Model Studio</h1>
       <p class="lede">A release-gate view of merged source, automated checks, active work, and unresolved installed acceptance. Gate labels are factual states—not feature-completion percentages.</p>
       <div class="meta">
-        <span>Evidence time <strong>2026-12-22 10:12 UTC</strong></span>
-        <span>Main <strong>f9c9f2b</strong></span>
+        <span>Evidence time <strong>2026-12-22 10:42 UTC</strong></span>
+        <span>Source baseline <strong>b0410ff · PR #6</strong></span>
         <span>Release <strong>v1.1.0 experimental</strong></span>
         <span>Live inference <strong>not run</strong></span>
       </div>
@@ -141,23 +141,23 @@
       <div class="gates">
         <article class="gate done">
           <div class="gate-title">Merged source <span class="badge done">Verified</span></div>
-          <p>PR #2, #3, and #4 are merged. Main and origin/main both point to the PR #4 merge snapshot.</p>
-          <small>f9c9f2b3a312f6a6…</small>
+          <p>PRs #2 through #6 are merged. Approval-panel fix is integrated, not merely reviewed.</p>
+          <small>b0410ff74dd1b62b… · merged 10:40 UTC</small>
         </article>
         <article class="gate done">
           <div class="gate-title">Automated CI <span class="badge done">Green</span></div>
-          <p>Post-merge CI for main commit f9c9f2b passed on Ubuntu, Windows, and the retained legacy smoke job.</p>
-          <small>Run 51025960843 · 3/3 jobs</small>
+          <p>Post-merge CI for source baseline b0410ff passed on Ubuntu, Windows, and the retained legacy smoke job.</p>
+          <small>Run 51036528046 · 3/3 jobs</small>
         </article>
         <article class="gate warn">
           <div class="gate-title">Plugin admission <span class="badge warn">Warnings</span></div>
-          <p>Validator and Doctor pass their gates; this is not warning-free admission.</p>
-          <small>2 generated-text cautions · 7 private-import warnings</small>
+          <p>Model Studio's recorded baseline retains warnings. Both approval-fix companion validators pass without warnings.</p>
+          <small>Model Studio: 2 text cautions · 7 private-import warnings</small>
         </article>
-        <article class="gate active">
-          <div class="gate-title">Approval contract <span class="badge active">In progress</span></div>
-          <p>Worker is investigating safe lifecycle transitions versus truthful read-only guidance.</p>
-          <small>t_be4296c2 · run 166 · isolated worktree</small>
+        <article class="gate done">
+          <div class="gate-title">Approval panel <span class="badge done">Merged</span></div>
+          <p>Reviewed read-only guidance replaces unsupported writes and false local success. Durable transitions remain unsupported.</p>
+          <small>t_be4296c2 done · PR #6 merged</small>
         </article>
         <article class="gate warn">
           <div class="gate-title">Installed acceptance <span class="badge warn">Open</span></div>
@@ -177,7 +177,7 @@
         <article class="gate">
           <div class="gate-title">Working tree <span class="badge neutral">Untracked items</span></div>
           <p>Untracked worktrees and four draft research/plan documents remain outside this source change.</p>
-          <small>No unrelated files staged or included in PR #4</small>
+          <small>No unrelated files included in PR #5 or #6</small>
         </article>
       </div>
     </section>
@@ -187,23 +187,23 @@
       <div class="panel path">
         <svg viewBox="0 0 1040 150" role="img" aria-labelledby="svg-title svg-desc">
           <title id="svg-title">Model Studio release-gate dependency path</title>
-          <desc id="svg-desc">Merged source and green CI lead to approval contract work, independent review and CI, then installed acceptance, and only then release v1.1.0.</desc>
+          <desc id="svg-desc">Merged source, the reviewed read-only approval fix, and green post-merge CI are verified. Installed acceptance is still open, so v1.1.0 release remains held.</desc>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 Z" fill="#65798b"/></marker>
           </defs>
           <path d="M168 70 H221 M374 70 H427 M580 70 H633 M786 70 H839" stroke="#65798b" stroke-width="2" marker-end="url(#arrow)"/>
           <rect x="8" y="30" width="160" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
           <text x="88" y="58" fill="#edf3f8" font-size="15" font-weight="700" text-anchor="middle">Merged main</text>
-          <text x="88" y="82" fill="#b7c6d2" font-size="12" text-anchor="middle">PR #2–#4</text>
-          <text x="88" y="99" fill="#70d7aa" font-size="10" text-anchor="middle">f9c9f2b</text>
-          <rect x="221" y="30" width="153" height="80" rx="7" fill="#102335" stroke="#8bc8ff" stroke-width="2"/>
-          <text x="297" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Approval contract</text>
-          <text x="297" y="82" fill="#8bc8ff" font-size="11" text-anchor="middle">worker active</text>
+          <text x="88" y="82" fill="#b7c6d2" font-size="12" text-anchor="middle">PR #2–#6</text>
+          <text x="88" y="99" fill="#70d7aa" font-size="10" text-anchor="middle">b0410ff</text>
+          <rect x="221" y="30" width="153" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
+          <text x="297" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Approval panel</text>
+          <text x="297" y="82" fill="#70d7aa" font-size="11" text-anchor="middle">read-only fix merged</text>
           <text x="297" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">t_be4296c2</text>
-          <rect x="427" y="30" width="153" height="80" rx="7" fill="#172330" stroke="#73889b" stroke-width="2" stroke-dasharray="5 4"/>
+          <rect x="427" y="30" width="153" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
           <text x="503" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Review + CI</text>
-          <text x="503" y="82" fill="#bdc6d0" font-size="11" text-anchor="middle">not yet reached</text>
-          <text x="503" y="99" fill="#a4b2c1" font-size="10" text-anchor="middle">independent gate</text>
+          <text x="503" y="82" fill="#70d7aa" font-size="11" text-anchor="middle">independent QA passed</text>
+          <text x="503" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">post-merge 3/3 green</text>
           <rect x="633" y="30" width="153" height="80" rx="7" fill="#2b2112" stroke="#ffd078" stroke-width="2"/>
           <text x="709" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Installed UX</text>
           <text x="709" y="82" fill="#ffd078" font-size="11" text-anchor="middle">issue #1 open</text>
@@ -214,21 +214,21 @@
           <text x="930" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">after acceptance</text>
           <text x="1000" y="139" fill="#78899a" font-size="10" text-anchor="end">arrows = dependency order, not a time estimate</text>
         </svg>
-        <p class="path-note">Do not collapse “merged”, “CI green”, “installed”, and “released” into one status. Current evidence reaches merged source and CI; later gates remain open.</p>
+        <p class="path-note">Do not collapse “merged”, “CI green”, “installed”, and “released” into one status. Approval-panel source, QA, and CI pass; installed acceptance and release remain open.</p>
       </div>
     </section>
 
     <section class="section" aria-labelledby="evidence-heading">
       <h2 id="evidence-heading">Verified evidence</h2>
       <div class="evidence-grid">
-        <article class="evidence-card"><h3>Native/shared Node</h3><div class="value">217 passed</div><p>Latest merged runtime-fix suite; no new code was added in docs-only PR #4.</p></article>
-        <article class="evidence-card"><h3>Hermes Python</h3><div class="value">121 · 1 skip</div><p>Skip is a pinned-host test; read source verification for scope.</p></article>
-        <article class="evidence-card"><h3>Studio Telemetry</h3><div class="value">15 passed</div><p>Local backend suite.</p></article>
+        <article class="evidence-card"><h3>Native/shared Node</h3><div class="value">217 passed</div><p>Recorded runtime-fix baseline; PR #6 post-merge suite also passed.</p></article>
+        <article class="evidence-card"><h3>Hermes Python</h3><div class="value">121 · 1 skip</div><p>Recorded runtime-fix baseline; skip is a pinned-host test.</p></article>
+        <article class="evidence-card"><h3>Studio Telemetry</h3><div class="value">15 passed</div><p>Independently rerun for PR #6; read-only capability and absent decision route asserted.</p></article>
         <article class="evidence-card warn"><h3>Migration fixtures</h3><div class="value">20 run · 5 skip</div><p>Synthetic fixtures; not a real migration.</p></article>
-        <article class="evidence-card"><h3>Command Center</h3><div class="value">12 passed</div><p>Typecheck and build passed at the merged runtime-fix baseline.</p></article>
+        <article class="evidence-card"><h3>Command Center</h3><div class="value">13 passed</div><p>Independently rerun for PR #6; typecheck/build pass; copied identifiers fail closed.</p></article>
         <article class="evidence-card"><h3>Runtime audit</h3><div class="value">0 findings</div><p>Production npm dependency audit.</p></article>
-        <article class="evidence-card"><h3>PR #4 CI</h3><div class="value">3 / 3 pass</div><p>Ubuntu, Windows, and unsupported legacy smoke check.</p></article>
-        <article class="evidence-card warn"><h3>Plugin validator</h3><div class="value">Pass + warnings</div><p>No-core-overrides and Desktop-surface checks pass; warnings remain under review.</p></article>
+        <article class="evidence-card"><h3>PR #6 post-merge CI</h3><div class="value">3 / 3 pass</div><p>Ubuntu, Windows, and unsupported legacy smoke check at b0410ff.</p></article>
+        <article class="evidence-card"><h3>Companion validators</h3><div class="value">0 warnings</div><p>Telemetry and Command Center rerun. Model Studio's separate recorded warnings remain.</p></article>
         <article class="evidence-card active"><h3>External inference</h3><div class="value">0 calls</div><p>No provider was contacted for model generation.</p></article>
       </div>
     </section>
@@ -240,9 +240,10 @@
           <table>
             <thead><tr><th>Change</th><th>Result</th><th>Evidence</th></tr></thead>
             <tbody>
+              <tr><td>PR #6 · approval panel</td><td>Removed unsupported decision POST, false local success, and approval action controls. Added read-only API capability and validated Copy Inspect commands; regenerated Desktop bundle.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/6">PR #6 merged</a><br>8 files · +78 / −223<br>QA approved · 15 / 13 tests</td></tr>
+              <tr><td>PR #5 · visual report</td><td>Added this offline dashboard, evidence cards and release dependency map; fixed narrow-screen overflow with contained scrolling.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/5">PR #5 merged</a><br>390px / 1440px checked</td></tr>
               <tr><td>PR #4 · docs/status refresh</td><td>Merged; current-source and release claims aligned; added Markdown gate report.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/4">PR #4</a><br>5 files · +91 / −9</td></tr>
               <tr><td>PR #3 · generation and selection fixes</td><td>Aligned deadlines; retained bounded Responses text; preserved canceled inspector selection; refined 403 classification.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/3">PR #3</a><br>217 Node / 121 Python</td></tr>
-              <tr><td>Approval contract · active</td><td>Safe underlying transition or truthful operator guidance; never optimistic success.</td><td>Kanban `t_be4296c2`<br>run 166</td></tr>
             </tbody>
           </table>
         </div>
@@ -252,7 +253,8 @@
         <ul>
           <li><strong>Installed acceptance:</strong> latest-source Desktop/Webapp interaction and deployed-byte equality are not proven. Issue #1 is still open; older-build partial checks do not close it.</li>
           <li><strong>Admission:</strong> the latest recorded validator result is passing but still has two generated-bundle text cautions and seven private-core-import compatibility warnings.</li>
-          <li><strong>Approval writes:</strong> UI calls do not establish durable decisions. The current work must preserve Kanban review/block lifecycle and read back state.</li>
+          <li><strong>Approval writes:</strong> unsupported by design. The Operator panel is guidance-only; designated reviewers and supported CLI lifecycle retain control. Separate Board task actions are outside this fix.</li>
+          <li><strong>GUI timing:</strong> initial PR checks had existing wait failures that passed on rerun. Required and post-merge checks are green; no timing fix is claimed.</li>
           <li><strong>Release:</strong> v1.1.0 remains experimental and unpublished; v1.0.0 is latest.</li>
           <li><strong>Model verification:</strong> no exact provider/model live probe is run without explicit scope and bounded cost approval.</li>
         </ul>
@@ -262,7 +264,7 @@
     <section class="section" aria-labelledby="next-heading">
       <h2 id="next-heading">Next roadmap sequence</h2>
       <div class="next">
-        <article class="next-item"><span class="num">01</span><div><h3>Finish approval contract; request independent review</h3><p>Use supported Kanban lifecycle API only; otherwise remove false success affordances. Then run focused tests, companion suites, plugin validation, review, and exact-head CI.</p></div><span class="risk">ACTIVE</span></article>
+        <article class="next-item"><span class="num">01</span><div><h3>Approval-panel fix integrated</h3><p>Existing card t_be4296c2 is done after independent QA. PR #6 merged; source and post-merge CI verified. No duplicate card or graph created from the delayed notification.</p></div><span class="badge done">DONE</span></article>
         <article class="next-item"><span class="num">02</span><div><h3>Close installed acceptance on Issue #1</h3><p>Verify actual Webapp and native Desktop, endpoint editing, light/dark themes, and current bundle hashes. Separate host/device evidence from local synthetic tests.</p></div><span class="risk">OPEN</span></article>
         <article class="next-item"><span class="num">03</span><div><h3>Reduce or clearly bound admission warnings</h3><p>Address the seven private-core-import warnings where public APIs suffice; retain evidence for generated-bundle scan cautions. Do not relax validators to create a clean-looking pass.</p></div><span class="risk">PLANNED</span></article>
         <article class="next-item"><span class="num">04</span><div><h3>Continue the post-Sprint-3 roadmap</h3><p>Cost-aware QuickSwitcher and recommender; read-only hot-path patch diagnostics; key-vault and loopback remediation; controlled migration and Windows scheduled-writer handoff. Schedule only after checking the live board.</p></div><span class="risk">PLANNED</span></article>
@@ -271,10 +273,10 @@
     </section>
 
     <section class="section callout" aria-label="Scope note">
-      <strong>Scope note.</strong> Snapshot baseline is the merged `main` commit `f9c9f2b3a312f6a61b43f016662beff3e5cac679`. The report is offline/self-contained and makes no network calls. The working tree also has untracked `.worktrees/` and four draft documents; these were not included in PR #4 or this snapshot's tracked source changes.
+      <strong>Scope note.</strong> Implementation baseline is merged source commit b0410ff74dd1b62bab19db1c759fc3dec40a3f4e (PR #6); later documentation-only commits do not change that baseline. This is an offline evidence snapshot, not a live monitor. The working tree also has untracked .worktrees/ and four draft documents; none are included in this report change. No deployment, installed acceptance, durable approval support, or live inference is claimed.
     </section>
     <section class="section" aria-label="Source links">
-      <p class="code">Sources: <a href="https://github.com/mani-moh/hermes-model-studio/commit/f9c9f2b3a312f6a61b43f016662beff3e5cac679">main commit</a> · <a href="https://github.com/mani-moh/hermes-model-studio/issues/1">Issue #1</a> · <a href="https://github.com/mani-moh/hermes-model-studio/actions/runs/51025960843">CI run 51025960843</a> · <a href="PROJECT_STATUS.md">full Markdown status</a> · <a href="HERMES_VERIFICATION.md">verification record</a></p>
+      <p class="code">Sources: <a href="https://github.com/mani-moh/hermes-model-studio/commit/b0410ff74dd1b62bab19db1c759fc3dec40a3f4e">source baseline</a> · <a href="https://github.com/mani-moh/hermes-model-studio/pull/6">PR #6</a> · <a href="https://github.com/mani-moh/hermes-model-studio/issues/1">Issue #1</a> · <a href="https://github.com/mani-moh/hermes-model-studio/actions/runs/51036528046">post-merge CI</a> · <a href="PROJECT_STATUS.md">full Markdown status</a> · <a href="HERMES_VERIFICATION.md">runtime-fix verification record</a></p>
     </section>
   </main>
   <footer><div class="wrap footrow"><span>Hermes Model Studio · status snapshot, not a release approval</span><span>Offline HTML · no scripts, fonts, or remote assets</span></div></footer>
