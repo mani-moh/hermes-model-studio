@@ -102,9 +102,10 @@ function fakeIndexedDB(options = {}) {
 }
 const DETECTOR_LS_KEY = 'local-model-info:detector:v1';
 async function waitForSaved(key) {
-  for (let i = 0; i < 100; i++) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
     if (harness.saved?.has(key)) return harness.saved.get(key);
-    await flush();
+    await new Promise(resolve => setTimeout(resolve, 10));
   }
   return harness.saved?.get(key);
 }
@@ -410,6 +411,7 @@ test('tampered cached detector metadata or bytes are rejected offline', async ()
   await pill1.show({ session: h1.ctx.sessions.current(), screen: h1.screen }).run();
   assert.equal(f1.scored.length, 1);
   const pristine = await waitForSaved(DETECTOR_LS_KEY);
+  assert.ok(pristine, 'detector should be persisted before tampering');
   const tampers = [
     ['display_name', record => { record.models[0].display_name = 'Forged Model'; }],
     ['built_at', record => { record.built_at = '1999-01-01'; }],
@@ -891,6 +893,8 @@ test('endpoint preference saves only the inspected model and refreshes metadata 
   const drawer = await inspect(h), endpoint = field(drawer, 'API endpoint for <script>model</script>');
   assert.equal(endpoint.value, 'auto');
   assert.equal(endpoint.disabled, false);
+  assert.equal([...endpoint.options].find(option => option.value === 'auto')?.textContent, 'Automatic (configuration + metadata)');
+  assert.match(endpoint.title, /provider protocol before existing discovery metadata/);
   assert.match(drawer.textContent, /Current: Chat Completions · Discovery metadata/);
   let release;
   const save = h.handlers.modelEndpointSet;
@@ -933,6 +937,38 @@ test('endpoint failure is visible and allows retry through provider default and 
   }
   assert.match(drawer.textContent, /Current: Chat Completions · Discovery metadata/);
   assert.ok(!h.calls.some(c => ['generateText', 'providerTest', 'providerRefresh'].includes(c.name)));
+});
+
+test('open inspector re-resolves its endpoint after a provider update event', async t => {
+  const h = studio(t); await h.open();
+  const drawer = await inspect(h);
+  assert.match(drawer.textContent, /Current: Chat Completions · Discovery metadata/);
+  const endpointCallsBefore = h.calls.filter(call => call.name === 'endpointResolve').length;
+  h.data.models[0].endpoint = {
+    ...h.data.models[0].endpoint,
+    effective: 'responses',
+    source: 'provider',
+  };
+  h.emitEvent('providersUpdated', { updatedAt: 'after-provider-edit' });
+  await until(() => drawer.textContent.includes('Current: Responses · Provider default'));
+  assert.equal(h.calls.filter(call => call.name === 'endpointResolve').length, endpointCallsBefore + 1);
+});
+
+test('provider update does not let an obsolete in-flight endpoint response overwrite the inspector', async t => {
+  const resolutions = [];
+  const h = studio(t, { rpc: {
+    endpointResolve: async () => new Promise(resolve => resolutions.push(resolve)),
+  } });
+  await h.open();
+  const drawer = await inspect(h);
+  await until(() => resolutions.length === 1);
+  h.emitEvent('providersUpdated', { updatedAt: 'while-endpoint-is-pending' });
+  await until(() => resolutions.length === 2);
+  resolutions[1]({ mode: 'auto', effective: 'responses', detected: null, source: 'provider', editable: true });
+  await until(() => drawer.textContent.includes('Current: Responses · Provider default'));
+  resolutions[0]({ mode: 'auto', effective: 'chat-completions', detected: 'chat-completions', source: 'metadata', editable: true });
+  await flush(); await flush();
+  assert.match(drawer.textContent, /Current: Responses · Provider default/);
 });
 
 test('providers that own their protocol expose a disabled endpoint preference', async t => {

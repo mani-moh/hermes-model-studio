@@ -235,7 +235,7 @@ test('model switching awaits native confirmation, preserves deferred picks, and 
 });
 
 test('native registrations mount the existing dialog, inspector, settings, side panel and composer popover', async t => {
-  const h = await createHermesHarness();
+  const h = await createHermesHarness({ supportsAnthropic: true });
   t.after(() => h.dispose());
   h.exports.default.register(h.ctx);
   const shell = h.mount('titleBar.right', 'studio');
@@ -251,6 +251,10 @@ test('native registrations mount the existing dialog, inspector, settings, side 
   assert.deepEqual(h.calls.find(call => call.params?.method === 'preferencesUpdate').params.input, { favorites: ['["p","x"]'] });
   await click(elements(dialog).find(node => hasClass(node, 'ms-row')));
   assert.ok(dialog.textContent.includes('API endpoint'));
+  const endpoint = field(dialog, 'API endpoint for Fixture X');
+  assert.ok([...endpoint.options].some(option => option.value === 'anthropic-messages'));
+  await input(endpoint, 'anthropic-messages');
+  await until(() => h.calls.some(call => call.params?.method === 'modelEndpointSet' && call.params.input.mode === 'anthropic-messages'));
   await click(button(dialog, 'Close inspector'));
   await click(elements(dialog).find(node => node.id === 'ms-tab-providers'));
   assert.ok(dialog.textContent.includes('Add provider'));
@@ -744,23 +748,64 @@ test('providerSave uses its discovered catalog without a second all-provider met
 });
 
 test('providerEndpointSet updates the provider wire protocol and refreshes providers and catalog', async t => {
-  const h = await createHermesHarness({ rpc: { providerEndpointSet: async input => ({ ok: true, message: `Provider endpoint set to ${input.apiMode}.`, apiMode: input.apiMode }) } });
+  let endpoint = { mode: 'auto', effective: 'chat-completions', source: 'provider', editable: true };
+  const h = await createHermesHarness({ rpc: {
+    providerEndpointSet: async input => {
+      endpoint = { ...endpoint, effective: input.apiMode, source: 'provider' };
+      return { ok: true, message: `Provider endpoint set to ${input.apiMode}.`, apiMode: input.apiMode };
+    },
+    endpointResolve: async () => ({ ...endpoint }),
+  } });
   const bridge = h.exports.createHermesHost(h.ctx);
   await until(() => bridge.current());
   const store = h.exports.getStudioStore(bridge.current().session);
   t.after(() => { store.dispose(); h.dispose(); });
 
   await store.loadCatalog(false);
+  const model = { providerID: 'p', id: 'x' };
+  assert.equal((await store.resolveEndpoint(model)).effective, 'chat-completions');
   const providersBefore = h.calls.filter(call => call.params?.method === 'providersList').length;
   const res = await store.setProviderEndpoint({ providerID: 'p', apiMode: 'responses' });
   assert.equal(res.ok, true);
   assert.equal(res.apiMode, 'responses');
+  assert.equal((await store.resolveEndpoint(model)).effective, 'responses', 'Provider default changes must invalidate cached model endpoint results');
   const calls = h.calls.filter(call => call.method === 'plugin.model-studio.call');
   const sets = calls.filter(call => call.params.method === 'providerEndpointSet');
   assert.equal(sets.length, 1);
   assert.deepEqual(sets[0].params.input, { providerID: 'p', apiMode: 'responses' });
   assert.equal(h.calls.filter(call => call.params?.method === 'providersList').length, providersBefore + 1);
   assert.equal(calls.filter(call => call.params.method === 'catalog').length, 2, 'The fresh frontend catalog cache must be bypassed after endpoint change');
+  assert.equal(calls.filter(call => call.params.method === 'endpointResolve').length, 2, 'Endpoint resolution must be repeated after the provider default changes');
+  endpoint = { ...endpoint, effective: 'chat-completions' };
+  h.emit({ type: 'plugin.model-studio.providersUpdated', connectionId: 'aws', profile: 'work', payload: {} });
+  assert.equal((await store.resolveEndpoint(model)).effective, 'chat-completions', 'Provider updates from another store or host must also invalidate endpoint results');
+  assert.equal(h.calls.filter(call => call.params?.method === 'endpointResolve').length, 3);
+});
+
+test('provider updates bypass an in-flight endpoint resolution request', async t => {
+  let endpointCalls = 0;
+  let releaseFirst;
+  const h = await createHermesHarness({ rpc: {
+    endpointResolve: async () => {
+      endpointCalls += 1;
+      if (endpointCalls === 1) return new Promise(resolve => { releaseFirst = resolve; });
+      return { mode: 'auto', effective: 'responses', source: 'provider', editable: true };
+    },
+  } });
+  const bridge = h.exports.createHermesHost(h.ctx);
+  await until(() => bridge.current());
+  const store = h.exports.getStudioStore(bridge.current().session);
+  t.after(() => { store.dispose(); h.dispose(); });
+
+  const model = { providerID: 'p', id: 'x' };
+  const first = store.resolveEndpoint(model);
+  await until(() => endpointCalls === 1);
+  h.emit({ type: 'plugin.model-studio.providersUpdated', connectionId: 'aws', profile: 'work', payload: {} });
+  const second = store.resolveEndpoint(model);
+  await until(() => endpointCalls === 2, 'provider update must not reuse the old in-flight endpoint request');
+  assert.equal((await second).effective, 'responses');
+  releaseFirst({ mode: 'auto', effective: 'chat-completions', source: 'metadata', editable: true });
+  assert.equal((await first).effective, 'chat-completions');
 });
 
 const AA_INDEX = 'artificial_analysis_intelligence_index';

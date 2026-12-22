@@ -33,10 +33,16 @@ test('Hermes endpoint choices use explicit metadata, restore configured defaults
   let state = {};
   const resolve = async (input) => (await run({ method: 'endpointResolve', input: { providerID: 'example', modelID: 'gpt-test', providerProtocol: 'chat-completions', ...input }, state })).result;
   assert.equal((await resolve({ metadata: { supported_endpoints: ['/v1/responses'] } })).effective, 'responses');
+  assert.equal((await resolve({ metadata: { supported_endpoints: ['/v1/messages'] }, supportsAnthropic: true })).effective, 'anthropic-messages');
+  assert.equal((await resolve({ metadata: { supported_endpoints: ['/v1/messages', '/v1/responses'] }, supportsAnthropic: true })).effective, 'chat-completions');
+  assert.equal((await resolve({ providerProtocol: 'anthropic-messages', supportsAnthropic: true })).effective, 'anthropic-messages');
+  assert.equal((await resolve({ providerProtocol: 'anthropic-messages', providerExplicit: true, metadata: { api_type: 'responses' }, supportsAnthropic: true })).effective, 'anthropic-messages');
   assert.equal((await resolve({ metadata: { id: 'gpt-responses-only' } })).effective, 'chat-completions');
   assert.equal((await resolve({ configuredProtocol: 'chat-completions', metadata: { api_type: 'responses' } })).effective, 'chat-completions');
   ({ state } = await run({ method: 'modelEndpointSet', input: { providerID: 'example', modelID: 'gpt-test', mode: 'responses' }, state }));
   assert.equal((await resolve({})).effective, 'responses');
+  ({ state } = await run({ method: 'modelEndpointSet', input: { providerID: 'example', modelID: 'gpt-test', mode: 'anthropic-messages' }, state }));
+  assert.equal((await resolve({ supportsAnthropic: true })).effective, 'anthropic-messages');
   ({ state } = await run({ method: 'modelEndpointSet', input: { providerID: 'example', modelID: 'gpt-test', mode: 'provider-default' }, state }));
   assert.equal((await resolve({ configuredProtocol: 'responses', metadata: { api_type: 'responses' } })).effective, 'chat-completions');
   ({ state } = await run({ method: 'modelEndpointSet', input: { providerID: 'example', modelID: 'gpt-test', mode: 'auto' }, state }));

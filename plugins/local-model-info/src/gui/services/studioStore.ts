@@ -76,6 +76,7 @@ export function formatRelativeTime(ts: number | undefined | null): string {
 
 export interface StudioClientState {
   readonly catalog: () => CatalogResponse | null;
+  readonly endpointRevision: () => number;
   readonly catalogLoading: () => boolean;
   readonly catalogStatus: () => string;
   readonly analysis: () => AAResponse | null;
@@ -218,6 +219,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }
 
   const [catalog, setCatalog] = createSignal<CatalogResponse | null>(null);
+  const [endpointRevision, setEndpointRevision] = createSignal(0);
   const [catalogLoading, setCatalogLoading] = createSignal(false);
   const [catalogStatus, setCatalogStatus] = createSignal("Catalog ready");
   const [analysis, setAnalysis] = createSignal<AAResponse | null>(null);
@@ -912,6 +914,13 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     return res;
   }
 
+  const endpointCache = new Map<string, Promise<ModelEndpointInfo | null>>();
+  function invalidateEndpointCache(providerID?: string, modelID?: string) {
+    if (providerID && modelID) endpointCache.delete(JSON.stringify([providerID, modelID]));
+    else endpointCache.clear();
+    setEndpointRevision(revision => revision + 1);
+  }
+
   async function saveProvider(input: {
     readonly providerID: string;
     readonly baseURL: string;
@@ -924,6 +933,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }) {
     const res = (await client.providerSave(input, locationOpt)) as ProviderSaveResult;
     if (res?.ok) {
+      invalidateEndpointCache();
       await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
@@ -932,6 +942,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function setProviderEndpoint(input: { readonly providerID: string; readonly apiMode: ProviderApiMode; readonly scope?: ConfigScope }) {
     const res = (await client.providerEndpointSet(input, locationOpt)) as ProviderEndpointResult;
     if (res?.ok) {
+      invalidateEndpointCache();
       await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
@@ -940,6 +951,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function removeProvider(input: { readonly providerID: string; readonly scope?: ConfigScope }) {
     const res = (await client.providerRemove(input, locationOpt)) as ProviderRemoveResult;
     if (res?.ok) {
+      invalidateEndpointCache();
       await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     }
     return res;
@@ -947,29 +959,37 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   async function refreshProviders(providerID?: string) {
     const res = (await client.providerRefresh(providerID ? { providerID, clearCache: true } : { clearCache: true }, locationOpt)) as ProviderRefreshResult;
+    invalidateEndpointCache();
     await Promise.all([loadProviders(), loadCatalog(false, false, true)]);
     return res;
   }
 
   async function setModelEndpoint(model: Pick<CatalogModel, "id" | "providerID">, mode: ModelEndpointMode) {
+    const revision = endpointRevision();
     const result = await client.modelEndpointSet({ providerID: model.providerID, modelID: model.id, mode }, locationOpt);
     if (!result?.ok) throw new Error(result?.message || "Could not update the model endpoint.");
-    endpointCache.delete(JSON.stringify([model.providerID, model.id]));
     await loadCatalog(false, true, true);
+    if (endpointRevision() === revision) invalidateEndpointCache(model.providerID, model.id);
   }
 
   // Lazy one-model endpoint resolution (catalog no longer ships it per row).
-  const endpointCache = new Map<string, Promise<ModelEndpointInfo | null>>();
   async function resolveEndpoint(model: Pick<CatalogModel, "id" | "providerID">): Promise<ModelEndpointInfo | null> {
     const key = JSON.stringify([model.providerID, model.id]);
     const hit = endpointCache.get(key);
     if (hit) return hit;
-    const pending = (async () => {
+    let pending!: Promise<ModelEndpointInfo | null>;
+    pending = (async () => {
       try {
-        const res = await client.endpointResolve?.({ providerID: model.providerID, modelID: model.id }, locationOpt);
+        // The store already deduplicates endpoint reads. A signaled read bypasses
+        // the Hermes host's broader in-flight read dedupe, so an invalidation
+        // cannot join a request that captured the old provider configuration.
+        const res = await client.endpointResolve?.(
+          { providerID: model.providerID, modelID: model.id },
+          { ...locationOpt, signal: new AbortController().signal },
+        );
         return (res && typeof res === "object") ? res as ModelEndpointInfo : null;
       } catch {
-        endpointCache.delete(key);
+        if (endpointCache.get(key) === pending) endpointCache.delete(key);
         return null;
       }
     })();
@@ -981,9 +1001,18 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const unsubs: Array<() => void> = [];
   try {
     if (client.events?.on) {
-      unsubs.push(client.events.on("catalogUpdated", () => void loadCatalog(false, false, true)));
-      unsubs.push(client.events.on("modelEndpointUpdated", () => void loadCatalog(false, true, true)));
-      unsubs.push(client.events.on("providersUpdated", () => void loadProviders()));
+      unsubs.push(client.events.on("catalogUpdated", () => {
+        invalidateEndpointCache();
+        void loadCatalog(false, false, true);
+      }));
+      unsubs.push(client.events.on("modelEndpointUpdated", () => {
+        invalidateEndpointCache();
+        void loadCatalog(false, true, true);
+      }));
+      unsubs.push(client.events.on("providersUpdated", () => {
+        invalidateEndpointCache();
+        void loadProviders();
+      }));
       unsubs.push(client.events.on("verificationUpdated", () => void loadVerifications()));
       unsubs.push(client.events.on("settingsUpdated", () => {
         const previousOverrides = JSON.stringify(settings().providerDiscoverOverrides);
@@ -1006,6 +1035,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   const state: StudioClientState = {
     catalog,
+    endpointRevision,
     catalogLoading,
     catalogStatus,
     analysis,

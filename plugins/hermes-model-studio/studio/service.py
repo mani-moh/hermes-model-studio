@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from .errors import StudioError, generation_failure
-from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, expand_env_vars, models_dict, provider_key, route_fingerprint
+from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, expand_env_vars, models_dict, provider_api_mode, provider_key, route_fingerprint
 from .process import NodeCore, process_env, run_json_process
 from .routing import configured_protocol, endpoint_info, protocol
 from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
@@ -330,13 +330,16 @@ class StudioService:
                 catalog, _ = self._catalog(session_id=session_id, workspace=workspace)
                 known = any(model["providerID"] == input["providerID"] and model["id"] == input["modelID"] for model in catalog)
             enriched = dict(input)
-            if known and protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions"):
+            if known and isinstance(entry, dict) and protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions"):
                 # Server-side enrichment for core's rich-input resolveEndpoint
                 # (mirrors OpenCode resolveModelEndpoint): provider protocol from
                 # the configured entry, per-model protocol, cached metadata.
                 # Ungoverned/unknown rows stay bare so core returns editable:false.
-                enriched["providerProtocol"] = protocol(entry.get("api_mode") or entry.get("transport") or "chat_completions")
+                provider_mode = protocol(provider_api_mode(entry))
+                enriched["providerProtocol"] = provider_mode or "chat-completions"
+                enriched["providerExplicit"] = provider_mode is not None
                 enriched["providerPackage"] = "@opencode/ai/providers/openai-compatible"
+                enriched["supportsAnthropic"] = True
                 configured = configured_protocol(entry, input["modelID"], input["providerID"], model_config=models_dict(entry).get(input["modelID"], {}))
                 if configured:
                     enriched["configuredProtocol"] = configured

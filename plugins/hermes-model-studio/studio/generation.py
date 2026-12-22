@@ -95,6 +95,14 @@ def generate_once(job, *, resolver=None, builder=None):
             kwargs = builder(provider, model_id, messages, timeout=240, reasoning_config=reasoning,
                              base_url=runtime.get("base_url"), max_tokens=max_output_tokens,
                              task="moa_reference" if bounded else None)
+            if max_output_tokens is not None and mode == "anthropic_messages":
+                # Hermes' shared builder uses URL/provider heuristics to decide
+                # whether to forward max_tokens. A generic custom proxy URL can
+                # hide the Anthropic wire, but this selected route is explicit.
+                budgets = [max_output_tokens]
+                budgets.extend(value for key in ("max_tokens", "max_completion_tokens")
+                               if type(value := kwargs.get(key)) is int and value > 0)
+                kwargs = {**kwargs, "max_tokens": min(budgets)}
             built = kwargs
             kwargs = _merge_kwargs(kwargs, runtime.get("request_overrides", {}))
             if runtime.get("extra_headers"):

@@ -292,6 +292,9 @@ export function createProviderService(
       if (!model || !provider || !endpointInfo(model, provider.package).editable || !host.model?.reload) {
         return { ok: false, message: "Endpoint switching is available for configured OpenAI-compatible text models only." };
       }
+      if (input.mode === "anthropic-messages") {
+        return { ok: false, message: "Anthropic Messages endpoint selection is available for Hermes custom providers, not OpenCode models." };
+      }
       try {
         cachedModelEndpoints = await store.setModelEndpoint(JSON.stringify([input.providerID, input.modelID]), input.mode);
       } catch {
@@ -516,9 +519,10 @@ export function createProviderService(
         if (!info.editable) continue;
         const protocol = info.mode === "responses" || info.mode === "chat-completions" ? info.mode :
           info.mode === "auto" && !configuredPackage ? info.detected : null;
-        if (info.mode === "provider-default" || protocol) {
+        const packageName = protocol ? protocolPackage(protocol) : undefined;
+        if (info.mode === "provider-default" || packageName) {
           editor.update(model.providerID, model.id, (draft: any) => {
-            draft.package = protocol ? protocolPackage(protocol) : providerPackage;
+            draft.package = packageName ?? providerPackage;
           });
         }
       }

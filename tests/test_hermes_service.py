@@ -95,6 +95,60 @@ class ServiceTests(unittest.TestCase):
         invalid = self.service.call("providerEndpointSet", {"providerID": "custom:mixed", "apiMode": "bogus"})
         self.assertFalse(invalid["ok"], invalid)
 
+    def test_endpoint_resolve_honors_provider_level_anthropic_default(self):
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["models"]["one"] = {}
+        result = self.service.call("providerEndpointSet", {"providerID": "custom:mixed", "apiMode": "anthropic-messages"})
+        self.assertTrue(result["ok"], result)
+        entry = self.backend.doc["providers"]["mixed"]
+        self.assertEqual(entry["api_mode"], "anthropic_messages")
+        self.host.cache_discovery(
+            "custom:mixed", entry,
+            {"rawById": {"one": {"supported_endpoints": ["/v1/responses"]}}},
+        )
+        with patch("studio.service.configured_protocol", return_value=None):
+            info = self.service.call("endpointResolve", {"providerID": "custom:mixed", "modelID": "one"})
+            self.assertEqual(info["effective"], "anthropic-messages")
+            self.assertEqual(info["source"], "provider")
+
+            entry.pop("api_mode")
+            entry["transport"] = "anthropic_messages"
+            info = self.service.call("endpointResolve", {"providerID": "custom:mixed", "modelID": "one"})
+            self.assertEqual(info["effective"], "anthropic-messages")
+            self.assertEqual(info["source"], "provider")
+
+    def test_endpoint_resolve_per_model_protocol_outranks_provider_default(self):
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["api_mode"] = "anthropic_messages"
+        entry["models"]["one"] = {"api_mode": "responses"}
+        self.host.cache_discovery(
+            "custom:mixed", entry,
+            {"rawById": {"one": {"supported_endpoints": ["/v1/messages"]}}},
+        )
+        info = self.service.call("endpointResolve", {"providerID": "custom:mixed", "modelID": "one"})
+        self.assertEqual(info["effective"], "responses")
+        self.assertEqual(info["source"], "configured")
+
+    def test_endpoint_resolve_honors_legacy_provider_protocols_over_metadata(self):
+        entry = self.backend.doc["providers"]["mixed"]
+        entry["models"]["one"] = {}
+        cases = (
+            ("codex_responses", "responses", "/v1/chat/completions"),
+            ("chat_completions", "chat-completions", "/v1/responses"),
+        )
+        with patch("studio.service.configured_protocol", return_value=None):
+            for transport, expected, conflicting_endpoint in cases:
+                with self.subTest(transport=transport):
+                    entry.pop("api_mode", None)
+                    entry["transport"] = transport
+                    self.host.cache_discovery(
+                        "custom:mixed", entry,
+                        {"rawById": {"one": {"supported_endpoints": [conflicting_endpoint]}}},
+                    )
+                    info = self.service.call("endpointResolve", {"providerID": "custom:mixed", "modelID": "one"})
+                    self.assertEqual(info["effective"], expected)
+                    self.assertEqual(info["source"], "provider")
+
     def test_inventory_only_configured_models_have_one_editable_route(self):
         self.backend.doc["providers"]["mixed"].pop("models")
         inventory = types.ModuleType("hermes_cli.inventory")

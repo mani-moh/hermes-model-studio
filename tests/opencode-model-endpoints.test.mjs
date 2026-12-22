@@ -66,6 +66,9 @@ test('endpoint discovery requires explicit unambiguous metadata, never model nam
     [{ supported_endpoints: ['/v1/responses'] }, 'responses'],
     [{ supported_endpoint_types: ['responses'] }, 'responses'],
     [{ supported_endpoint_types: ['openai'] }, 'chat-completions'],
+    [{ supported_endpoints: ['/v1/messages'] }, 'anthropic-messages'],
+    [{ supported_endpoint_types: ['anthropic-messages'] }, 'anthropic-messages'],
+    [{ supported_endpoint_types: ['anthropic'] }, undefined],
     [{ supported_endpoint_types: ['openai', 'openai-response'] }, undefined],
     [{ supported_endpoint_types: ['openai-response', 'anthropic'] }, undefined],
     [{ supported_endpoints: ['/v1/responses', '/v1/messages'] }, undefined],
@@ -261,6 +264,8 @@ test('endpoint switching changes one model, restores configured/default protocol
   const { package: _selectedPackage, ...remaining } = h.models()[0];
   assert.deepEqual({ ...remaining, variants: original.variants }, original);
   assert.equal(h.models()[1].package, RESPONSES);
+  assert.equal((await h.service.setModelEndpoint({ providerID: 'example', modelID: 'first', mode: 'anthropic-messages' })).ok, false,
+    'OpenCode must not claim support for Hermes-native Anthropic routing');
   const catalog = await h.service.getCatalog({ catalogOnly: true });
   // Catalog rows no longer ship endpoint info; it resolves lazily per model.
   assert.equal(catalog.models[0].endpoint, undefined);

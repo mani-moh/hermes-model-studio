@@ -1,3 +1,4 @@
+import importlib.util
 import sys
 import types
 import unittest
@@ -51,6 +52,51 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(calls[0]["extra_body"], {"other": "kept"})
         self.assertEqual(calls[0].get("n", 1), 1)
         self.assertEqual(body["max_tokens"], 99)
+
+    def test_bounded_quick_probe_uses_anthropic_messages_adapter(self):
+        from studio.generation import generate_once
+        calls = []
+        ns = types.SimpleNamespace
+        def create(**kwargs):
+            calls.append(kwargs)
+            return ns(choices=[ns(message=ns(content="OK"))], usage=ns(completion_tokens=2))
+        client = ns(chat=ns(completions=ns(create=create)))
+        def resolve(provider, **kwargs):
+            self.assertEqual(provider, "custom:mixed")
+            self.assertEqual(kwargs["api_mode"], "anthropic_messages")
+            self.assertFalse(kwargs["raw_codex"])
+            return client, "claude-proxy-model"
+        result = generate_once({
+            "prompt": "Say OK.", "maxOutputTokens": 12,
+            "model": {"providerID": "custom:mixed", "id": "claude-proxy-model"},
+            "runtime": {"api_mode": "anthropic_messages", "base_url": "https://claude-proxy.test/v1"},
+        }, resolver=resolve, builder=lambda *args, **kwargs: {
+            "model": args[1], "messages": args[2], "max_tokens": kwargs["max_tokens"],
+        })
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(calls[0]["max_tokens"], 12)
+        self.assertEqual(result["text"], "OK")
+
+    @unittest.skipUnless(importlib.util.find_spec("agent") is not None, "Hermes runtime required for the real kwargs builder")
+    def test_anthropic_quick_probe_caps_generic_proxy_when_hermes_builder_omits_limit(self):
+        from agent.auxiliary_client import _build_call_kwargs
+        from studio.generation import generate_once
+        calls = []
+        ns = types.SimpleNamespace
+        client = ns(base_url="https://claude-proxy.test/v1", chat=ns(completions=ns(
+            create=lambda **kwargs: calls.append(kwargs) or ns(
+                choices=[ns(message=ns(content="OK"))], usage=ns(completion_tokens=2)),
+        )))
+
+        result = generate_once({
+            "prompt": "Say OK.", "maxOutputTokens": 12,
+            "model": {"providerID": "custom:mixed", "id": "claude-proxy-model"},
+            "runtime": {"api_mode": "anthropic_messages", "base_url": "https://claude-proxy.test/v1"},
+        }, resolver=lambda *args, **kwargs: (client, "claude-proxy-model"), builder=_build_call_kwargs)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(calls[0]["max_tokens"], 12)
+        self.assertEqual(result["metrics"]["outputLimitApplied"], True)
 
     def test_bounded_responses_uses_exact_raw_endpoint_and_completed_text(self):
         from studio.generation import generate_once

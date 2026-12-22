@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, metrics, modelRef } from "../../shared/explorer.js";
 import { classifyProviderHealth } from "../../shared/provider-status.js";
@@ -35,14 +35,15 @@ export function ModelInspector(props: {
   // Falls back to a freshly-fetched catalog row (post-save refresh) when present.
   const [resolvedEndpoint, setResolvedEndpoint] = createSignal<import("../../shared/endpoints.js").ModelEndpointInfo | null>(null);
   createEffect(() => {
+    props.store.endpointRevision();
     const m = props.model;
     let live = true;
     void props.store.resolveEndpoint(m).then((info) => { if (live && info) setResolvedEndpoint(info); });
-    return () => { live = false; };
+    onCleanup(() => { live = false; });
   });
   const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
     props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
-  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : "Unknown";
+  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : "Unknown";
 
   const ref = () => modelRef(props.model);
   const verification = () => props.store.verifications[ref()];
@@ -404,11 +405,14 @@ export function ModelInspector(props: {
               disabled={savingEndpoint() || !endpoint()?.editable}
               value={endpoint()?.mode ?? "auto"}
               onChange={(e) => void handleEndpointChange(e.currentTarget.value as ModelEndpointMode)}
-              title="Changes only this model. Automatic detection reads existing discovery metadata and sends no extra requests."
+              title="Changes only this model. Automatic uses an explicit model/provider protocol before existing discovery metadata; no extra requests are sent."
             >
-              <option value="auto">Automatic (metadata only)</option>
+              <option value="auto">Automatic (configuration + metadata)</option>
               <option value="responses">Responses (/responses)</option>
               <option value="chat-completions">Chat Completions (/chat/completions)</option>
+              <Show when={endpoint()?.supportsAnthropic}>
+                <option value="anthropic-messages">Claude Code / Anthropic Messages (/messages)</option>
+              </Show>
               <option value="provider-default">Provider default</option>
             </select>
           </label>

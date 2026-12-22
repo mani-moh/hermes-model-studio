@@ -104,12 +104,14 @@ class RoutingTests(unittest.TestCase):
 
     def test_auto_precedence_configured_then_cached_metadata_then_default(self):
         from studio.routing import apply_runtime_overrides
+        self.backend.doc["providers"]["mixed"].pop("transport", None)
         self.host.cache_discovery(
             "custom:mixed",
             self.backend.doc["providers"]["mixed"],
             {
                 "rawById": {
                     "detected": {"supported_endpoints": ["/v1/responses"]},
+                    "messages": {"supported_endpoints": ["/v1/messages"]},
                     "ambiguous": {"supported_endpoints": ["/v1/responses", "/v1/chat/completions"]},
                     "configured": {"endpoint": "chat_completions"},
                 }
@@ -118,6 +120,7 @@ class RoutingTests(unittest.TestCase):
         for model, expected in (
             ("configured", "codex_responses"),
             ("detected", "codex_responses"),
+            ("messages", "anthropic_messages"),
             ("ambiguous", "chat_completions"),
             ("looks-like-responses", "chat_completions"),
         ):
@@ -164,6 +167,56 @@ class RoutingTests(unittest.TestCase):
             model="detected",
         )
         self.assertEqual(runtime2["api_mode"], "codex_responses")
+
+    def test_legacy_provider_transports_override_conflicting_metadata(self):
+        from studio.routing import apply_runtime_overrides, endpoint_info
+        entry = self.backend.doc["providers"]["mixed"]
+        entry.pop("api_mode", None)
+        entry["models"] = {}
+        cases = (
+            ("codex_responses", "responses", "/v1/chat/completions", "codex_responses"),
+            ("chat_completions", "chat-completions", "/v1/responses", "chat_completions"),
+            ("anthropic_messages", "anthropic-messages", "/v1/responses", "anthropic_messages"),
+        )
+        for transport, expected, conflicting_endpoint, expected_wire in cases:
+            with self.subTest(transport=transport):
+                entry["transport"] = transport
+                model = f"model-{transport}"
+                self.host.cache_discovery(
+                    "custom:mixed", entry,
+                    {"rawById": {model: {"supported_endpoints": [conflicting_endpoint]}}},
+                )
+                info = endpoint_info(self.host, "custom:mixed", entry, model)
+                self.assertEqual(info["effective"], expected)
+                self.assertEqual(info["source"], "provider")
+                runtime = apply_runtime_overrides(
+                    self.host, self._make_runtime(model=model),
+                    provider="custom:mixed", model=model,
+                )
+                self.assertEqual(runtime["api_mode"], expected_wire)
+
+    def test_auto_detection_and_per_model_preference_support_anthropic_messages(self):
+        from studio.routing import apply_runtime_overrides, endpoint_info
+        entry = self.backend.doc["providers"]["mixed"]
+        entry.pop("transport", None)
+        entry["models"] = {}
+        self.host.cache_discovery(
+            "custom:mixed",
+            entry,
+            {"rawById": {"messages": {"supported_endpoints": ["/v1/messages"]}}},
+        )
+        info = endpoint_info(self.host, "custom:mixed", entry, "messages")
+        self.assertEqual(info["effective"], "anthropic-messages")
+        self.assertEqual(info["source"], "metadata")
+        self.assertTrue(info["editable"])
+        runtime = apply_runtime_overrides(
+            self.host, self._make_runtime(model="messages"), provider="custom:mixed", model="messages",
+        )
+        self.assertEqual(runtime["api_mode"], "anthropic_messages")
+
+        self.preference("anthropic-messages")
+        selected = endpoint_info(self.host, "custom:mixed", entry, "configured")
+        self.assertEqual(selected["effective"], "anthropic-messages")
 
     def test_unrelated_provider_or_explicit_route_is_untouched(self):
         from studio.routing import apply_runtime_overrides
@@ -297,6 +350,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_discovery_metadata_cannot_cross_header_or_credential_changes(self):
         from studio.routing import apply_runtime_overrides
+        self.backend.doc["providers"]["mixed"].pop("transport", None)
         self.host.cache_discovery(
             "custom:mixed",
             self.backend.doc["providers"]["mixed"],
