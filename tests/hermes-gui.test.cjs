@@ -355,7 +355,7 @@ test('declining Hermes expensive-model confirmation keeps the picker open withou
   h.registrations.get('palette:models-info').data.run();
   await until(() => h.document.body.textContent.includes('Fixture X'));
   await click(button(h.document.body, 'Use'));
-  await until(() => h.confirms.length === 1);
+  await untilAsync(() => h.confirms.length === 1);
   await flush();
   assert.ok(h.document.body.textContent.includes('Fixture X'));
   assert.equal(h.notices.filter(item => item.kind === 'error').length, 0);

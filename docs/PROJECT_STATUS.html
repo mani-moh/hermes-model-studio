@@ -127,8 +127,8 @@
       <h1>Hermes Model Studio</h1>
       <p class="lede">A release-gate view of merged source, automated checks, active work, and unresolved installed acceptance. Gate labels are factual states—not feature-completion percentages.</p>
       <div class="meta">
-        <span>Evidence time <strong>2026-12-22 15:31 UTC</strong></span>
-        <span>Main <strong>b0410ff</strong></span>
+        <span>Evidence time <strong>2026-12-22 15:39 UTC</strong></span>
+        <span>Verified source <strong>1228cc6</strong></span>
         <span>Release <strong>v1.1.0 experimental</strong></span>
         <span>Live inference <strong>not run</strong></span>
       </div>
@@ -141,13 +141,13 @@
       <div class="gates">
         <article class="gate done">
           <div class="gate-title">Merged source <span class="badge done">Verified</span></div>
-          <p>PRs #3–#6 are merged. Main and origin/main point to the PR #6 merge snapshot.</p>
-          <small>b0410ff74dd1b62b…</small>
+          <p>PRs #3–#7 are merged. Endpoint routing is included in the verified source snapshot.</p>
+          <small>1228cc6bc04da491…</small>
         </article>
         <article class="gate done">
           <div class="gate-title">Automated CI <span class="badge done">Green</span></div>
-          <p>Post-merge CI for b0410ff passed on Ubuntu, Windows, and the retained legacy smoke job.</p>
-          <small>Run 51036528046 · 3/3 jobs</small>
+          <p>Post-merge CI for 1228cc6 passed on Ubuntu, Windows, and the retained legacy smoke job.</p>
+          <small>Run 51097781146 · 3/3 jobs</small>
         </article>
         <article class="gate warn">
           <div class="gate-title">Plugin admission <span class="badge warn">Warnings</span></div>
@@ -159,10 +159,10 @@
           <p>Read-only guidance is explicit; unsupported decision writes and optimistic status claims were removed.</p>
           <small>PR #6 · t_be4296c2 · b0410ff</small>
         </article>
-        <article class="gate active">
-          <div class="gate-title">Endpoint routing <span class="badge active">Review passed</span></div>
+        <article class="gate done">
+          <div class="gate-title">Endpoint routing <span class="badge done">Merged</span></div>
           <p>Provider-route and cache fixes are covered; the real-builder regression is gated to Hermes runtime for standalone CI.</p>
-          <small>20 tracked files · independently reviewed · local only</small>
+          <small>PR #7 · independently reviewed · post-merge CI green</small>
         </article>
         <article class="gate warn">
           <div class="gate-title">Installed acceptance <span class="badge warn">Open</span></div>
@@ -187,23 +187,23 @@
       <div class="panel path">
         <svg viewBox="0 0 1040 150" role="img" aria-labelledby="svg-title svg-desc">
           <title id="svg-title">Model Studio release-gate dependency path</title>
-          <desc id="svg-desc">Merged source and green CI lead to approval contract work, independent review and CI, then installed acceptance, and only then release v1.1.0.</desc>
+          <desc id="svg-desc">Source, endpoint routing, independent review and CI are complete; installed acceptance remains open and release v1.1.0 is held.</desc>
           <defs>
             <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 Z" fill="#65798b"/></marker>
           </defs>
           <path d="M168 70 H221 M374 70 H427 M580 70 H633 M786 70 H839" stroke="#65798b" stroke-width="2" marker-end="url(#arrow)"/>
           <rect x="8" y="30" width="160" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
           <text x="88" y="58" fill="#edf3f8" font-size="15" font-weight="700" text-anchor="middle">Merged main</text>
-          <text x="88" y="82" fill="#b7c6d2" font-size="12" text-anchor="middle">PR #3–#6</text>
-          <text x="88" y="99" fill="#70d7aa" font-size="10" text-anchor="middle">b0410ff</text>
-          <rect x="221" y="30" width="153" height="80" rx="7" fill="#102335" stroke="#8bc8ff" stroke-width="2"/>
+          <text x="88" y="82" fill="#b7c6d2" font-size="12" text-anchor="middle">PR #3–#7</text>
+          <text x="88" y="99" fill="#70d7aa" font-size="10" text-anchor="middle">1228cc6</text>
+          <rect x="221" y="30" width="153" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
           <text x="297" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Endpoint routing</text>
-          <text x="297" y="82" fill="#8bc8ff" font-size="11" text-anchor="middle">local checks green</text>
-          <text x="297" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">review pending</text>
-          <rect x="427" y="30" width="153" height="80" rx="7" fill="#172330" stroke="#73889b" stroke-width="2" stroke-dasharray="5 4"/>
+          <text x="297" y="82" fill="#70d7aa" font-size="11" text-anchor="middle">PR #7 merged</text>
+          <text x="297" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">272 local Node tests</text>
+          <rect x="427" y="30" width="153" height="80" rx="7" fill="#10271f" stroke="#70d7aa" stroke-width="2"/>
           <text x="503" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Review + CI</text>
-          <text x="503" y="82" fill="#bdc6d0" font-size="11" text-anchor="middle">review + exact CI</text>
-          <text x="503" y="99" fill="#a4b2c1" font-size="10" text-anchor="middle">next publication gate</text>
+          <text x="503" y="82" fill="#70d7aa" font-size="11" text-anchor="middle">independent pass</text>
+          <text x="503" y="99" fill="#b7c6d2" font-size="10" text-anchor="middle">3/3 post-merge jobs</text>
           <rect x="633" y="30" width="153" height="80" rx="7" fill="#2b2112" stroke="#ffd078" stroke-width="2"/>
           <text x="709" y="58" fill="#edf3f8" font-size="14" font-weight="700" text-anchor="middle">Installed UX</text>
           <text x="709" y="82" fill="#ffd078" font-size="11" text-anchor="middle">issue #1 open</text>
@@ -228,7 +228,7 @@
         <article class="evidence-card warn"><h3>Migration fixtures</h3><div class="value">20 run · 5 skip</div><p>Synthetic fixtures; not a real migration.</p></article>
         <article class="evidence-card"><h3>Command Center</h3><div class="value">13 passed</div><p>PR #6 verification; companion plugin typecheck/build passed.</p></article>
         <article class="evidence-card"><h3>Typecheck + builds</h3><div class="value">Pass</div><p>Native and legacy local build paths verified.</p></article>
-        <article class="evidence-card"><h3>PR #6 CI</h3><div class="value">3 / 3 pass</div><p>Ubuntu, Windows, and unsupported legacy smoke check.</p></article>
+        <article class="evidence-card"><h3>PR #7 post-merge CI</h3><div class="value">3 / 3 pass</div><p>Ubuntu, Windows, and unsupported legacy smoke check at 1228cc6.</p></article>
         <article class="evidence-card warn"><h3>Plugin validator</h3><div class="value">Pass + warnings</div><p>No-core-overrides and Desktop-surface checks pass; warnings remain under review.</p></article>
         <article class="evidence-card active"><h3>External inference</h3><div class="value">0 calls</div><p>No paid/live provider was contacted; no exact spend approval.</p></article>
       </div>
@@ -243,7 +243,7 @@
             <tbody>
               <tr><td>PR #6 · approval contract</td><td>Merged read-only guidance; no unsupported decision write or optimistic status mutation.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/6">PR #6</a><br>3/3 CI jobs pass</td></tr>
               <tr><td>PR #3 · generation and selection fixes</td><td>Aligned deadlines; retained bounded Responses text; preserved canceled inspector selection; refined 403 classification.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/3">PR #3</a><br>217 Node / 121 Python</td></tr>
-              <tr><td>Endpoint routing · local</td><td>Per-model Responses/Anthropic Messages selection, provider defaults, bounded generic-URL Anthropic test, consistent legacy transport precedence, endpoint-cache invalidation, in-flight event race protection, and accurate auto-mode wording.</td><td>20 tracked files<br>two independent reviews passed</td></tr>
+              <tr><td>PR #7 · endpoint routing</td><td>Per-model Responses/Anthropic Messages selection, provider defaults, bounded generic-URL Anthropic test, consistent legacy transport precedence, endpoint-cache invalidation, in-flight event race protection, and accurate auto-mode wording.</td><td><a href="https://github.com/mani-moh/hermes-model-studio/pull/7">PR #7</a> · 1228cc6<br>independent review + CI passed<br><span class="code">studio/{generation,routing,service}.py<br>ModelInspector.tsx · studioStore.ts<br>core.ts · provider-service.ts · endpoints.ts · rpc.ts<br>9 test/harness files · 2 status files</span></td></tr>
             </tbody>
           </table>
         </div>
@@ -253,7 +253,7 @@
         <ul>
           <li><strong>Installed acceptance:</strong> latest-source Desktop/Webapp interaction and deployed-byte equality are not proven. Issue #1 is still open; older-build partial checks do not close it.</li>
           <li><strong>Admission:</strong> the latest recorded validator result is passing but still has two generated-bundle text cautions and seven private-core-import compatibility warnings.</li>
-          <li><strong>Endpoint slice:</strong> provider `transport` precedence, stale inspector-cache, and in-flight event race findings are corrected with regressions; standalone CI skips the real-Hermes-builder test as intended. Both independent reviews passed; exact-head CI is pending publication. Changes remain uncommitted.</li>
+          <li><strong>Endpoint controls:</strong> corrected and merged in PR #7; both independent reviews and pre/post-merge CI passed. This source is not yet certified in installed Desktop/Webapp acceptance.</li>
           <li><strong>Approval writes:</strong> durable transitions are still unsupported; PR #6 intentionally keeps the panel read-only.</li>
           <li><strong>Release:</strong> v1.1.0 remains experimental and unpublished; v1.0.0 is latest.</li>
           <li><strong>Model verification:</strong> no exact provider/model live probe is run without explicit scope and bounded cost approval.</li>
@@ -264,7 +264,7 @@
     <section class="section" aria-labelledby="next-heading">
       <h2 id="next-heading">Next roadmap sequence</h2>
       <div class="next">
-        <article class="next-item"><span class="num">01</span><div><h3>Finish endpoint-routing review and publish</h3><p>Complete independent re-review, commit only the scoped changes, then require exact-head Ubuntu/Windows/legacy CI before merging.</p></div><span class="risk">ACTIVE</span></article>
+        <article class="next-item"><span class="num">01</span><div><h3>Endpoint-routing review and publication complete</h3><p>PR #7 merged after independent review and exact-head CI. All three post-merge jobs passed at 1228cc6.</p></div><span class="badge done">DONE</span></article>
         <article class="next-item"><span class="num">02</span><div><h3>Close installed acceptance on Issue #1</h3><p>Verify actual Webapp and native Desktop, endpoint editing, light/dark themes, and current bundle hashes. Separate host/device evidence from local synthetic tests.</p></div><span class="risk">OPEN</span></article>
         <article class="next-item"><span class="num">03</span><div><h3>Reduce or clearly bound admission warnings</h3><p>Address the seven private-core-import warnings where public APIs suffice; retain evidence for generated-bundle scan cautions. Do not relax validators to create a clean-looking pass.</p></div><span class="risk">PLANNED</span></article>
         <article class="next-item"><span class="num">04</span><div><h3>Live-verify exact model routes only after approval</h3><p>Use a tiny fixed prompt and output cap. Keep exact provider/model pairs pending until bounded cost approval is explicit; synthetic tests remain separate.</p></div><span class="risk">GATED</span></article>
@@ -273,10 +273,10 @@
     </section>
 
     <section class="section callout" aria-label="Scope note">
-      <strong>Scope note.</strong> Merged baseline is `b0410ff74dd1b62bab19db1c759fc3dec40a3f4e`. Endpoint-routing changes shown here are an uncommitted local slice based on that commit; the report is offline/self-contained and makes no network calls. It does not claim a PR, merge, deployment, installed acceptance, or live model verification for the slice.
+      <strong>Scope note.</strong> Verified endpoint implementation is `1228cc6bc04da491e4d1c8c708a9df43326c42a6` (PR #7). The report is an offline evidence snapshot, not a live monitor. Later documentation-only commits do not imply deployment, installed acceptance, a new release, or live model verification.
     </section>
     <section class="section" aria-label="Source links">
-      <p class="code">Sources: <a href="https://github.com/mani-moh/hermes-model-studio/commit/b0410ff74dd1b62bab19db1c759fc3dec40a3f4e">main commit</a> · <a href="https://github.com/mani-moh/hermes-model-studio/pull/6">PR #6</a> · <a href="https://github.com/mani-moh/hermes-model-studio/issues/1">Issue #1</a> · <a href="https://github.com/mani-moh/hermes-model-studio/actions/runs/51036528046">CI run 51036528046</a> · <a href="PROJECT_STATUS.md">full Markdown status</a> · <a href="HERMES_VERIFICATION.md">verification record</a></p>
+      <p class="code">Sources: <a href="https://github.com/mani-moh/hermes-model-studio/commit/1228cc6bc04da491e4d1c8c708a9df43326c42a6">verified source commit</a> · <a href="https://github.com/mani-moh/hermes-model-studio/pull/7">PR #7</a> · <a href="https://github.com/mani-moh/hermes-model-studio/issues/1">Issue #1</a> · <a href="https://github.com/mani-moh/hermes-model-studio/actions/runs/51097781146">post-merge CI</a> · <a href="PROJECT_STATUS.md">full Markdown status</a> · <a href="HERMES_VERIFICATION.md">verification record</a></p>
     </section>
   </main>
   <footer><div class="wrap footrow"><span>Hermes Model Studio · status snapshot, not a release approval</span><span>Offline HTML · no scripts, fonts, or remote assets</span></div></footer>
