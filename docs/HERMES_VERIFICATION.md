@@ -1,8 +1,16 @@
 # Hermes port verification — v1.1.0
 
-## Current source and acceptance status, 2026-12-12
+## Current source and acceptance status, 2026-12-22
 
-**v1.1.0 remains experimental and unpublished; PR #2 remains draft.** Latest local evidence covers the consolidated final-review fixes on base `fe68673`; exact commits and commands are in `.superpowers/sdd/2026-12-12-hermes-first/final-fix-report.md`. No push, publication, migration or scheduled-writer handoff is established by this documentation update. Published v1.0.0 remains immutable. Current tracking is [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2); the repository rename preserved their identity and release history. Their latest remote state was not rechecked during this stage.
+**v1.1.0 remains experimental and unpublished.** PRs [#2](https://github.com/mani-moh/hermes-model-studio/pull/2) and [#3](https://github.com/mani-moh/hermes-model-studio/pull/3) are merged; current source is `dd08f5132fa1d8a3d3f0efbbc95772599986fb5d`. Published v1.0.0 remains immutable. [Issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) remains open for installed Desktop/Webapp acceptance; no live deployment, migration, scheduled-writer handoff, or provider inference is claimed here.
+
+### Latest source and CI evidence
+
+- Native/shared Node CI: **217 passed**. Hermes Python suite: **121 passed, 1 skipped**. Studio Telemetry: **15 passed**. Migration fixtures: **20 run, 5 skipped**.
+- Native and legacy builds, local-model-info typecheck, Studio Command Center typecheck/build/tests, runtime dependency audit (**0 vulnerabilities**), Model Studio Plugin Doctor, and all three plugin validators passed.
+- The current Model Studio validator passes **no core override** and **desktop surface** checks. It still reports a security-scan caution for two generated-bundle `inline_shell_exec` text-filter matches and seven private-core-import compatibility warnings. The validator reports `ok: true`; these warnings remain explicit compatibility/security review items.
+- GitHub Actions passed on Ubuntu and Windows for the merged head; unsupported legacy smoke checks also passed. An independent review of the latest four regression corrections found no security concerns or logic errors.
+- No paid/live model call was performed. Source/test/build evidence does not establish deployed-byte parity or usable Desktop/Webapp UI; those remain acceptance work under issue #1.
 
 ### Local implementation and independent review
 
@@ -50,7 +58,7 @@ At the earlier repair checkpoint, the displayed-identifier search fix and an ini
 
 At that earlier checkpoint, the native/shared suite had 106 passes and Python had 63 passes plus four real-host skips; migration fixtures had 20 passes. Native build/typecheck and extracted-package checks passed. The temporary tunnel stopped carrying traffic, the page became blank during restart/reload, and SSH later became unreachable. The initial endpoint editability repair was installed but had no final live catalog acceptance. These observations are historical; later local tests do not establish installed acceptance.
 
-Repository identity is now `mani-moh/hermes-model-studio`, retaining issue #1, draft PR #2, and published v1.0.0. Current tracking lives at [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). Older sections below are historical baseline evidence and predate the repair; their installed hashes and pending observations describe that earlier revision, not the new frontend.
+Repository identity is `mani-moh/hermes-model-studio`; PRs #2 and #3 have since merged, while issue #1 remains open and v1.0.0 remains the latest published release. The older sections below are historical baseline evidence; installed hashes and pending observations describe those earlier revisions, not current-source or deployed-copy parity.
 
 At that checkpoint, the AWS backend was installed/enabled and the matching frontend copied to Windows with a rollback copy. These are point-in-time installation statements, not current source-equality claims. No v1.1.0 release was published and the scheduled provider writer was not repointed.
 
@@ -62,7 +70,7 @@ At that checkpoint, the AWS backend was installed/enabled and the matching front
 - OpenCode now loads the repository embed from a stable installed directory. A live check preserves login and reloads the page but still displays a Refresh failure. Logs show the earlier client rejecting `show`/`reload` as missing methods. Inspection of the installed OpenCode 2.5.1 source reveals that IPC clients retain their first method set by token id across GUI reloads. A fresh controls token and a failing-then-passing cached-client regression address that case; a new live check is pending.
 - The free desktop test agent initially inspected Firefox Webapp, not native Hermes Desktop (none was running). Market discovers Model Studio v1.1.0 as Agent + Desktop, but the frontend switch is Off. Composer/dialog/docking observations from that disabled Webapp do not certify native Desktop. Enabling the frontend and a native-app check remain acceptance work.
 
-These historical blockers were tracked in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). The current repair status above supersedes the old installed observations; the PR remains draft and v1.0.0 remains immutable.
+These findings were tracked in [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2), which has since merged. The older installed-package core-override failure is historical; current source passes that validator check, while the scan/import warnings and installed acceptance gap remain. v1.0.0 remains immutable and latest published.
 
 ## Historical delivery repair evidence
 

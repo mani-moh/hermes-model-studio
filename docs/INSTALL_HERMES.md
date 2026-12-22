@@ -1,10 +1,10 @@
 # Hermes Model Studio installation
 
-Version 1.1.0 is an experimental development build, tracked in [delivery issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) and [draft PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2). It is not a supported Hermes release: its current routing adapter overrides core runtime functions, which Hermes' plugin contract forbids. A successful import or Plugin Doctor result does not establish admission compatibility. Use [HERMES_VERIFICATION.md](HERMES_VERIFICATION.md) for the remaining acceptance failures.
+Version 1.1.0 remains an unpublished experimental build; [PR #2](https://github.com/mani-moh/hermes-model-studio/pull/2) and [PR #3](https://github.com/mani-moh/hermes-model-studio/pull/3) are merged. On current source, Plugin Doctor and plugin admission pass, including the no-core-overrides and Desktop-surface checks. Admission still reports a security-scan caution (two generated-bundle `inline_shell_exec` text-filter matches) and seven private-core-import compatibility warnings. Passing these checks does not establish installed Desktop/Webapp acceptance; [issue #1](https://github.com/mani-moh/hermes-model-studio/issues/1) remains open. Do not treat v1.1.0 as a supported release until installation and cross-surface acceptance are complete. See [HERMES_VERIFICATION.md](HERMES_VERIFICATION.md) for current evidence and limits.
 
 ## Runtime and build
 
-The original compatibility baseline is Hermes revision `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`. The AWS checkout subsequently updated to `750c82d8c6ea29fe0d431cd71d4baef86692eb64`; fresh real-host tests and Doctor pass there, while its official validator still rejects the core overrides. Hermes supplies Python, its API framework, React and the desktop plugin SDK. The shared backend core additionally needs Node 20 or newer. Its bundle needs no npm installation on the Hermes server.
+The original compatibility investigation used Hermes revision `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` and later recorded `750c82d8c6ea29fe0d431cd71d4baef86692eb64`; statements below about those installations are historical, not a current-source or installed-copy claim. Current local checks on `main` report no core overrides. Hermes supplies Python, its API framework, React and the desktop plugin SDK. The shared backend core additionally needs Node 20 or newer. Its bundle needs no npm installation on the Hermes server.
 
 Chat routing requires `plugins.isolation: in_process` on this revision. A separate plugin host cannot change the gateway's resolver; Model Studio refuses loading there before registering partial functionality. Do not change managed isolation policy to install it. Migrated Responses bodies are preserved at the native conversion boundary; scalar settings without a Responses representation are rejected before inference rather than silently discarded.
 
@@ -38,7 +38,7 @@ The native output lives in `plugins/hermes-model-studio`: Python sources, `dist/
 
 Use matching frontend/backend builds for the development version: manual checks now capture their route through the native `verificationBegin` call and send a binding on each probe. An older backend cannot validate that binding; the frontend fails before generation instead of saving evidence against an untracked route.
 
-The latest source checks at `c27cb8b` do not establish that every installed copy matches source. The independent installed check could hit-test the Webapp entry but could not open Studio; endpoint editability, actual light-theme rendering and native Desktop acceptance remain open. Earlier successful dark-theme checks apply only to their observed build. A native Desktop follow-up is pending; consult the verification record before treating any installation as accepted.
+The merged source currently builds and passes CI, but this does not establish that every installed copy matches source. The recorded independent installed check could hit-test the Webapp entry but could not open Studio; endpoint editability, actual light-theme rendering and native Desktop acceptance remain open. Earlier successful dark-theme checks apply only to their observed build. Consult the verification record before treating any installation as accepted.
 
 ## Staging and recovery
 

@@ -8,6 +8,7 @@ Changes are listed by date. Source publication and installation are separate ste
 - Native favorites persistence across client surfaces and historical verification host attribution.
 - Removed automatic free-model verification, background queues and their settings. Manual verification and existing history remain available; legacy opt-in settings cannot restart automatic checks.
 - Separate Hermes package with standalone core, frontend, native backend and file checksums; published v1.0.0 artifacts remain immutable.
+- Closed reviewed generation deadline, Responses truncation, inspector-cancellation and HTTP 403 billing-classification regressions; aligned worker/bridge/UI deadlines and added deterministic regression coverage in PR #3. Installed acceptance remains tracked separately.
 
 ## 1.0.0 — 2026-12-11
 
