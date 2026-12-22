@@ -65,7 +65,8 @@ async function createHermesHarness(options = {}) {
   let model = { provider: 'p', model: 'x', variant: 'high' }, disposed = false;
   const data = { models: [{ id: 'x', name: 'Fixture X', providerID: 'p', provider: 'Fixture provider', selectionKey: 'fixture', variants,
     price: { input: 0, output: 2, currency: 'USD', source: 'Provider API' }, limit: { context: 4000, output: null }, metadata: {},
-    endpoint: { mode: 'auto', effective: 'chat-completions', source: 'metadata', editable: true } }],
+    endpoint: { mode: 'auto', effective: 'chat-completions', source: 'metadata', editable: true,
+      ...(options.supportsAnthropic ? { supportsAnthropic: true } : {}) } }],
     providers: [{ id: 'p', status: 'Loaded', limits: null }], updatedAt: '2026-12-11T00:00:00.000Z', usage: null };
   const settings = { aaUsePro: false, universalReasoningEfforts: true, defaultProviderScope: 'global', displayStyle: 'slug', providerDiscoverOverrides: {}, aaMatches: {} };
   const records = {};

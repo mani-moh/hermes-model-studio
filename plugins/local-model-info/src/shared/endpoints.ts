@@ -1,7 +1,7 @@
 export const CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export const RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
 
-export type EndpointProtocol = "responses" | "chat-completions";
+export type EndpointProtocol = "responses" | "chat-completions" | "anthropic-messages";
 export type ModelEndpointMode = EndpointProtocol | "auto" | "provider-default";
 export interface ModelEndpointInfo {
   readonly mode: ModelEndpointMode;
@@ -9,10 +9,11 @@ export interface ModelEndpointInfo {
   readonly detected: EndpointProtocol | null;
   readonly source: "manual" | "configured" | "metadata" | "provider";
   readonly editable: boolean;
+  readonly supportsAnthropic?: boolean;
 }
 
 export function isEndpointMode(value: unknown): value is ModelEndpointMode {
-  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions";
+  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages";
 }
 
 export function packageProtocol(pkg: unknown): EndpointProtocol | undefined {
@@ -23,8 +24,10 @@ export function packageProtocol(pkg: unknown): EndpointProtocol | undefined {
   return undefined;
 }
 
-export function protocolPackage(protocol: EndpointProtocol): string {
-  return protocol === "responses" ? RESPONSES_PACKAGE : CHAT_PACKAGE;
+export function protocolPackage(protocol: EndpointProtocol): string | undefined {
+  if (protocol === "responses") return RESPONSES_PACKAGE;
+  if (protocol === "chat-completions") return CHAT_PACKAGE;
+  return undefined;
 }
 
 /** Only fixed tokens/paths are evidence; remote URLs and package names never become executable settings. */
@@ -45,6 +48,8 @@ export function detectEndpoint(metadata: unknown): EndpointProtocol | undefined 
     if (["responses", "/responses", "/v1/responses", "openai-response"].includes(value)) protocols.add("responses");
     else if (["chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"].includes(value)) {
       protocols.add("chat-completions");
+    } else if (["anthropic-messages", "anthropic_messages", "/messages", "/v1/messages"].includes(value)) {
+      protocols.add("anthropic-messages");
     } else return undefined;
   }
   return protocols.size === 1 ? [...protocols][0] : undefined;

@@ -14,6 +14,7 @@ _PROTECTED_REQUEST_KEYS = frozenset({"model", "messages", "input", "tools"})
 _MODES = {
     "responses": "responses", "codex_responses": "responses", "openai_responses": "responses",
     "chat-completions": "chat-completions", "chat_completions": "chat-completions", "openai": "chat-completions",
+    "anthropic-messages": "anthropic-messages", "anthropic_messages": "anthropic-messages", "anthropic": "anthropic-messages",
 }
 _WIRE = {"responses": "codex_responses", "chat-completions": "chat_completions", "anthropic-messages": "anthropic_messages"}
 
@@ -39,6 +40,8 @@ def detect_endpoint(metadata):
             found.add("responses")
         elif value in ("chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"):
             found.add("chat-completions")
+        elif value in ("anthropic-messages", "anthropic_messages", "/messages", "/v1/messages"):
+            found.add("anthropic-messages")
         else:
             return None
     return next(iter(found)) if len(found) == 1 else None
@@ -63,21 +66,17 @@ def configured_protocol(entry, model, provider=None, *, model_config=None):
 
 
 def endpoint_info(host, identity, entry, model, *, workspace=None, state=None):
-    # Messages is not a variant of the OpenAI transport. An old per-model
-    # chat preference must not override the provider's native wire.
-    if provider_api_mode(entry) == "anthropic-messages":
-        return {"mode": "provider-default", "effective": "anthropic-messages", "detected": None, "source": "provider", "editable": False}
     state = host.store().read() if state is None else state
     ref = json.dumps([identity, model], ensure_ascii=False, separators=(",", ":"))
     mode = state.get("studio:model-endpoints:v1", {}).get(ref, "auto")
-    if mode not in ("auto", "provider-default", "responses", "chat-completions"):
+    if mode not in ("auto", "provider-default", "responses", "chat-completions", "anthropic-messages"):
         raise StudioError("corrupt_state", "Studio endpoint preferences are corrupt.")
     configured = configured_protocol(entry, model, identity, model_config=models_dict(entry).get(model, {}))
     detected = detect_endpoint(host.cached_metadata(identity, model, workspace=workspace, state=state, entry=entry))
-    explicit_provider = protocol(entry.get("api_mode"))
-    provider = explicit_provider or protocol(entry.get("transport")) or "chat-completions"
+    explicit_provider = protocol(provider_api_mode(entry))
+    provider = explicit_provider or "chat-completions"
     effective = provider if mode == "provider-default" else protocol(mode) or configured or explicit_provider or detected or provider
-    return {"mode": mode, "effective": effective, "detected": detected, "source": "manual" if mode != "auto" else "configured" if configured else "provider" if explicit_provider else "metadata" if detected else "provider", "editable": provider is not None}
+    return {"mode": mode, "effective": effective, "detected": detected, "source": "manual" if mode != "auto" else "configured" if configured else "provider" if explicit_provider else "metadata" if detected else "provider", "editable": provider is not None, "supportsAnthropic": True}
 
 
 def _workspace(host):

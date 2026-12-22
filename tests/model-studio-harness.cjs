@@ -36,6 +36,7 @@ function createDocument() {
     get nextSibling() { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null; }
     get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
     get children() { return this.childNodes.filter(n => n.nodeType === 1); }
+    get options() { return this.localName === 'select' ? this.children.filter(n => n.localName === 'option') : undefined; }
     get textContent() { return this.nodeType === 3 ? this.data : this.nodeType === 8 ? '' : this.childNodes.map(n => n.textContent).join(''); }
     set textContent(value) {
       if (this.nodeType === 3) { this.data = String(value); return; }
@@ -138,6 +139,7 @@ function createStudioHarness(options = {}) {
   const document = createDocument();
   const saved = options.saved ?? new Map();
   const commands = [], pills = [], calls = [], selections = [], variantSelections = [], toasts = [], downloads = [], registrations = new Map();
+  const eventListeners = new Map();
   let chosen = { providerID: 'p', modelID: 'x', variant: 'high' }, root, disposeDialog, pending;
   const variants = ['none', 'high'];
   const selectionKey = createHash('sha256').update(JSON.stringify(['p', 'x', variants])).digest('hex');
@@ -164,7 +166,13 @@ function createStudioHarness(options = {}) {
     bridgeHealth: async () => ({ checkedAt: Date.now(), bridges: [] }),
     ...options.rpc,
   };
-  const rpc = new Proxy({}, { get: (_target, name) => name === 'events' ? undefined : async (input, callOptions) => {
+  const events = { on(name, handler) {
+    const listeners = eventListeners.get(name) ?? new Set();
+    listeners.add(handler);
+    eventListeners.set(name, listeners);
+    return () => listeners.delete(handler);
+  } };
+  const rpc = new Proxy({}, { get: (_target, name) => name === 'events' ? events : async (input, callOptions) => {
     calls.push({ name, input: plain(input), options: callOptions });
     assert.equal(callOptions?.location?.directory, 'D:\\fixture', `${String(name)} must use the session location`);
     assert.ok(handlers[name], `Unexpected RPC: ${String(name)}`);
@@ -222,6 +230,7 @@ function createStudioHarness(options = {}) {
     get root() { return root; }, get chosen() { return chosen; },
     open: async (id = 'models-info') => { const command = commands.map(fn => fn()).find(cmd => cmd.id === id); assert.ok(command, `Missing command: ${id}`); command.run(); await flush(); },
     close: () => disposeDialog?.(),
+    emitEvent: (name, payload = {}) => { for (const handler of [...(eventListeners.get(name) ?? [])]) handler(payload); },
     assertRequests: () => {
       assert.deepEqual(downloads, [], 'Studio must not download or call live models');
       for (const call of calls) {

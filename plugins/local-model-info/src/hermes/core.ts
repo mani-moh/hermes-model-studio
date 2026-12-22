@@ -22,7 +22,7 @@ export interface CoreJob {
 
 const record = (value: unknown): value is JsonRecord => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const protocol = (value: unknown): EndpointProtocol | undefined =>
-  value === "responses" || value === "chat-completions" ? value : undefined;
+  value === "responses" || value === "chat-completions" || value === "anthropic-messages" ? value : undefined;
 function invalid(): never {
   throw Object.assign(new Error("Invalid Model Studio request."), { code: "invalid_input" });
 }
@@ -52,15 +52,17 @@ export function validateStudioInput(value: unknown, schema: JsonRecord): void {
 export function resolveEndpoint(input: JsonRecord, preferences: JsonRecord = {}): ModelEndpointInfo {
   const mode = preferences[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
   const provider = protocol(input.providerProtocol) ?? packageProtocol(input.providerPackage);
+  const providerExplicit = input.providerExplicit === true;
   const configured = protocol(input.configuredProtocol) ?? packageProtocol(input.configuredPackage);
   const detected = detectEndpoint(input.metadata);
   return {
     mode,
     effective: !provider ? null : mode === "provider-default" ? provider :
-      protocol(mode) ?? configured ?? detected ?? provider,
+      protocol(mode) ?? configured ?? (providerExplicit ? provider : undefined) ?? detected ?? provider,
     detected: detected ?? null,
-    source: mode !== "auto" ? "manual" : configured ? "configured" : detected ? "metadata" : "provider",
+    source: mode !== "auto" ? "manual" : configured ? "configured" : providerExplicit ? "provider" : detected ? "metadata" : "provider",
     editable: provider !== undefined,
+    ...(input.supportsAnthropic === true ? { supportsAnthropic: true } : {}),
   };
 }
 
