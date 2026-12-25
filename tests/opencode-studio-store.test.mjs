@@ -62,3 +62,24 @@ test('file import works without AA, ranks matches and clears without retaining s
   assert.equal(store.externalIndexes().length, 0);
   assert.ok(store.rankedModels().every(m => !m.externalBenchmark));
 });
+
+test('inspector receives an actionable, sanitized log without changing the simple row code', async t => {
+  let saved;
+  const store = await fixture(t, {
+    generateText: async () => ({ ok:false, error:{ status:400, hint:'responses_api_required', tag:'AIError',
+      reason:'InvalidRequest', causeStatus:422, causeName:'secret', detail:'secret', headers:'secret' } }),
+    quickTestSave: async data => {
+      saved = data;
+      return { record:{ ...data, checkedAt:12345, failures:[{...data.diagnostic,httpStatus:data.httpStatus,checkedAt:12345}] } };
+    },
+  });
+  await store.runQuickTest(models[0]);
+  const result = store.quickTestResults[ref];
+  assert.equal(result.httpStatus, 400);
+  assert.equal(saved.diagnostic.hint, 'responses_api_required');
+  assert.ok(saved.diagnostic.elapsedMs >= 0);
+  assert.doesNotMatch(JSON.stringify([result, saved]), /secret/);
+  assert.match(result.failures[0].action, /responses/i);
+  assert.match(result.failures[0].facts.join(' '), /InvalidRequest/);
+  assert.match(result.failures[0].facts.join(' '), /422/);
+});
