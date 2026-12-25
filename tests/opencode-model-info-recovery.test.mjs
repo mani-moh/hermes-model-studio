@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import harness from './model-studio-harness.cjs';
+
+const { createDocument, click, elements, button, byLabel } = harness;
+const source = readFileSync(new URL('../plugins/local-model-info/gui/embed.ts', import.meta.url), 'utf8');
+const script = JSON.parse(source.split('EMBED_SCRIPT = ')[1].trim().slice(0, -1));
+const compact = { compact: 1, dictionaries: { providers: ['p'] }, columns: { id: ['atlas'], provider: [0] } };
+
+// Exercise the shipped Solid bundle and message bridge, without a live server or WebView.
+async function studio(catalog, records = {}, chunked = false, globals = {}) {
+  const document = createDocument();
+  document.head = document.createElement('head');
+  document.getElementById = () => null;
+  const window = document.createElement('window');
+  window.document = document;
+  window.setTimeout = () => 0;
+  window.__MODEL_STUDIO_HOST__ = { sessionId: 's', serverId: 'srv', directory: '/fixture' };
+  const calls = [];
+  const results = {
+    catalog, settingsGet: {}, analysis: { status: 'Not connected', models: [] },
+    providersList: { providers: [] }, verificationList: { records }, endpointResolve: null,
+  };
+  window.opencode = { postMessage(request) {
+    calls.push(request);
+    const result = request.method === 'rpc' ? results[request.input.method] : true;
+    if (chunked && request.catalogChunks) {
+      const json = JSON.stringify({ output: result });
+      for (let offset = 0; offset < json.length; offset += 8192) {
+        const detail = { type: 'studio-catalog', id: request.id, offset, text: json.slice(offset, offset + 8192), done: offset + 8192 >= json.length };
+        queueMicrotask(() => window.dispatchEvent({ type: 'opencode:message', detail }));
+      }
+      return;
+    }
+    queueMicrotask(() => window.dispatchEvent({ type: 'opencode:message', detail: {
+      type: 'studio-response', id: request.id, result,
+    } }));
+  } };
+  vm.runInNewContext(script, {
+    document, window, console, AbortController, AbortSignal, crypto, TextEncoder, TextDecoder,
+    Response, Blob, URL, setTimeout, clearTimeout, queueMicrotask,
+    localStorage: { getItem: () => null, setItem() {} },
+    ...globals,
+  }, { filename: 'embed.js' });
+  await new Promise(setImmediate);
+  const body = document.body;
+  return { body, calls, results, press: label => click(button(body, label)) };
+}
+
+test('filter rail docks only in wide panes and respects manual toggles within each mode', async () => {
+  let resize;
+  class ResizeObserver {
+    constructor(notify) { this.notify = notify; }
+    observe(target) {
+      if (harness.hasClass(target, 'ms-models-layout')) {
+        resize = width => this.notify([{ target, contentRect: { width } }]);
+      }
+    }
+    disconnect() {}
+  }
+  const { body, press } = await studio(compact, {}, false, { ResizeObserver });
+  resize(390);
+  assert.ok(button(body, 'Show filters'));
+  resize(1068);
+  assert.ok(button(body, 'Hide filters'));
+  resize(870);
+  await press('Show filters');
+  resize(850);
+  assert.ok(button(body, 'Hide filters'));
+});
+
+test('large wrapped catalogs cross the message bridge without a provider refresh', async () => {
+  const columns = { id: Array.from({ length: 9200 }, (_, i) => `atlas-${i}`), provider: Array(9200).fill(0) };
+  const { body, calls } = await studio({ ...compact, columns, metadata: ['x'.repeat(1048576)] }, {}, true);
+  assert.match(body.textContent, /9,?200 models/);
+  assert.ok(byLabel(body, 'Favorite atlas-0'));
+  const request = calls.find(c => c.input.method === 'catalog');
+  assert.ok(request.catalogChunks && request.input.input.catalogOnly && !request.input.input.refresh);
+});
+
+test('unexpected catalog envelope never replaces the panel; retry accepts a valid compact catalog', async () => {
+  const { body, results, press, calls } = await studio({ ok: true, status: 200 });
+  assert.match(body.textContent, /Could not load the model catalog/);
+  results.catalog = compact;
+  await press('Retry');
+  assert.ok(byLabel(body, 'Favorite atlas'));
+  assert.doesNotMatch(body.textContent, /failed to render|Could not load/);
+  assert.equal(calls.filter(c => c.input.method === 'catalog').length, 2);
+  assert.ok(calls.every(c => !c.input.input?.refresh));
+});
+
+test('failed refresh preserves the last usable catalog; valid empty catalog clears it', async () => {
+  const { body, results, press } = await studio(compact);
+  for (const response of [null, { models: [null] }, { compact: 1, columns: {} }, { ...compact, columns: { id: ['orphan'] } }]) {
+    results.catalog = response;
+    await press('Refresh');
+    assert.match(body.textContent, /Showing the last loaded catalog/);
+    assert.ok(byLabel(body, 'Favorite atlas'));
+  }
+  results.catalog = { models: [] };
+  await press('Retry');
+  assert.doesNotMatch(body.textContent, /failed to render|Refresh failed/);
+  assert.ok(!byLabel(body, 'Favorite atlas'));
+});
+
+test('legacy records without reasons and compact rows without variants still render the badge and inspector', async () => {
+  const records = { '["p","atlas"]': { ccfp: { decision: 'match' } }, invalid: null };
+  const { body } = await studio(compact, records);
+  const row = elements(body).find(n => n.localName === 'tr' && n.textContent.includes('atlas'));
+  assert.match(row.textContent, /✓ OK/);
+  await click(row);
+  assert.ok(byLabel(body, 'Model inspector'));
+  assert.doesNotMatch(body.textContent, /failed to render/);
+});
+
+test('a failed tab stays isolated; copied diagnostics omit exception contents and retry restores Settings', async () => {
+  const { body, calls, press } = await studio(compact);
+  const proto = Object.getPrototypeOf(body);
+  const listen = proto.addEventListener;
+  proto.addEventListener = function (type, handler) {
+    if (this.localName === 'select' && type === 'change') {
+      throw 'private fixture info /home/private/example';
+    }
+    return listen.call(this, type, handler);
+  };
+  await press('Settings');
+  proto.addEventListener = listen;
+  assert.match(body.textContent, /Settings failed to render/);
+  assert.doesNotMatch(body.textContent, /private|Model Studio failed to render/);
+  assert.ok(button(body, 'Quick switch'));
+  await press('Copy diagnostics');
+  const copied = calls.find(c => c.method === 'copy').input.text;
+  assert.match(copied, /^Model Studio\nSettings failed to render(?:\n\d+:\d+){1,5}$/);
+  await press('Retry');
+  assert.ok(button(body, 'Clear history'));
+  assert.doesNotMatch(body.textContent, /failed to render/);
+  assert.equal(calls.filter(c => c.input.method === 'catalog').length, 1);
+});

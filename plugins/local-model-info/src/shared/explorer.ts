@@ -31,7 +31,27 @@ const normalizeName = (value: unknown): string =>
 export const modelRef = (model: { readonly providerID: string; readonly id: string }): string =>
   JSON.stringify([model.providerID, model.id]);
 
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+// The Rune/PsychoScript VM has no Intl global; explorer is bundled into gui/init.js,
+// so constructing a Collator unguarded at module load kills the whole plugin entry
+// before defineWindow runs. Keep the real collator where Intl exists (server/embed).
+const naturalCompare = (a: string, b: string): number => {
+  const ax = String(a).split(/(\d+)/);
+  const bx = String(b).split(/(\d+)/);
+  for (let i = 0; i < Math.min(ax.length, bx.length); i++) {
+    if (ax[i] === bx[i]) continue;
+    const an = /^\d+$/.test(ax[i]) ? Number(ax[i]) : NaN;
+    const bn = /^\d+$/.test(bx[i]) ? Number(bx[i]) : NaN;
+    if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+    const al = ax[i].toLowerCase();
+    const bl = bx[i].toLowerCase();
+    return al < bl ? -1 : al > bl ? 1 : 0;
+  }
+  return ax.length - bx.length;
+};
+const collator: { compare(a: string, b: string): number } =
+  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
+    : { compare: naturalCompare };
 
 const variantIdentityTokens = new Set([
   "base",
@@ -96,6 +116,38 @@ const stripTrailingWrappers = (value: string): string => {
 };
 
 const suffixOf = (value: string): string => stripTrailingWrappers(value.slice(value.lastIndexOf("/") + 1));
+
+// https://docs.literouter.com/model-naming — only billing, routing and budget
+// variants. Never erase -code, -thinking, unknown tiers or dated releases.
+function routeIdentity(model: { id: string; providerID?: string }): string {
+  if (model.providerID !== "literouter") return model.id;
+  return model.id.replace(/(?::(?:payg|metered|free|(?:full|32k|64k|128k|256k)-context))+$/i, "")
+    .replace(/-(?:cheap|flatcost|official)$/i, "");
+}
+
+type BenchmarkRow = NonNullable<EnrichedModel["externalBenchmark"]>;
+
+export function indexBenchmarkRows(rows: readonly BenchmarkRow[]) {
+  const full = new Map<string, BenchmarkRow | null>();
+  const short = new Map<string, BenchmarkRow | null>();
+  for (const row of rows) {
+    const id = row.id.toLowerCase();
+    const tail = id.slice(id.lastIndexOf("/") + 1);
+    full.set(id, full.has(id) ? null : row);
+    short.set(tail, short.has(tail) ? null : row);
+  }
+  return (model: Pick<CatalogModel, "id" | "providerID">): BenchmarkRow | undefined => {
+    const raw = model.id.toLowerCase();
+    const base = stripTrailingWrappers(routeIdentity(model)).toLowerCase();
+    for (const id of [raw, base]) {
+      if (full.has(id)) return full.get(id) ?? undefined;
+      const tail = id.slice(id.lastIndexOf("/") + 1);
+      const row = short.get(tail);
+      if (row && (!id.includes("/") || !row.id.includes("/"))) return row;
+    }
+    return undefined;
+  };
+}
 
 // Verified provider spellings whose date-like segment is not a version
 // (public source metadata); stored in aa-aliases.json for data-driven auditing.
@@ -291,7 +343,7 @@ export function buildAAIndex(records: readonly AAModelRecord[]): AAIndex {
 }
 
 export function matchAnalysis(
-  model: Pick<CatalogModel, "id" | "metadata">,
+  model: Pick<CatalogModel, "id" | "metadata"> & { providerID?: string },
   records: readonly AAModelRecord[],
   precomputed?: AAIndex,
 ): AAMatchResult | null {
@@ -346,6 +398,13 @@ export function matchAnalysis(
   const strippedHit = resolveExact(exactLookup(stripTrailingWrappers));
   if (strippedHit !== undefined) return strippedHit;
 
+  const base = routeIdentity(model);
+  if (base && base !== model.id) {
+    const match = matchAnalysis({ id: base, metadata: model.metadata }, records, index);
+    if (match && identityTokens(base).dates.size && !compactReleaseDate(match.record.releaseDate) && !identityTokens(match.record.slug).dates.size) return null;
+    return match && { ...match, method: `LiteRouter route · ${match.method}` };
+  }
+
   const modelProfiles = identitiesForModel(model).map(identityTokens);
   const modelDates = new Set<string>();
   for (const profile of modelProfiles) for (const date of profile.dates) modelDates.add(date);
@@ -392,14 +451,18 @@ export function matchAnalysis(
     : null;
 }
 
+function scoreFor(model: Pick<EnrichedModel, "analysis" | "externalBenchmark">, benchmark: string) {
+  return benchmark.startsWith("external:") ? model.externalBenchmark?.scores[benchmark] : model.analysis?.evaluations?.[benchmark];
+}
+
 export function metrics(
-  model: { readonly price?: { readonly input?: number | null; readonly output?: number | null; readonly currency?: string | null }; readonly analysis?: AAModelRecord },
+  model: { readonly price?: { readonly input?: number | null; readonly output?: number | null; readonly currency?: string | null }; readonly analysis?: AAModelRecord; readonly externalBenchmark?: BenchmarkRow },
   workload: WorkloadConfig = {},
   benchmark = DEFAULT_BENCHMARK,
 ): ModelMetrics {
   const { input = 1000, output = 500, tasks = 1, currency = "USD" } = workload;
-  const score = model.analysis?.evaluations?.[benchmark];
-  const intelligence = model.analysis?.evaluations?.[DEFAULT_BENCHMARK];
+  const score = scoreFor(model, benchmark);
+  const intelligence = benchmark.startsWith("external:") ? score : model.analysis?.evaluations?.[DEFAULT_BENCHMARK];
   let taskCost: number | null = null;
   if (
     nonnegative(input) &&
@@ -440,6 +503,7 @@ const PRIORITY_BENCHMARKS = [
 ];
 
 export function formatBenchmarkLabel(key: string): string {
+  if (key.startsWith("external:")) return key.slice("external:".length);
   return key
     .replace(/^artificial_analysis_|^aa_/, "")
     .replaceAll("_", " ")
@@ -461,7 +525,7 @@ export function benchmarkRatings(model: {
     const ai = PRIORITY_BENCHMARKS.indexOf(a.key);
     const bi = PRIORITY_BENCHMARKS.indexOf(b.key);
     if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
-    return a.label.localeCompare(b.label);
+    return collator.compare(a.label, b.label);
   });
   return entries;
 }
@@ -480,16 +544,20 @@ export function rankModels<T extends EnrichedModel>(
 > {
   // Group by (version, trustedAccess) without JSON keys; sort each group once and binary-search the rank.
   const groups = new Map<string | null | undefined, Map<boolean, Map<string, number>>>();
+  const external = benchmark.startsWith("external:");
+  const cohort = (model: T) => external ? benchmark : model.analysis?.version;
+  const restricted = (model: T) => !external && model.analysis?.trustedAccess === true;
   for (const model of models) {
-    const aa = model.analysis;
-    const score = aa?.evaluations?.[benchmark];
-    if (!aa?.version || !finite(score)) continue;
-    let byTrusted = groups.get(aa.version);
-    if (!byTrusted) groups.set(aa.version, (byTrusted = new Map()));
-    const trustedKey = aa.trustedAccess === true;
+    const id = external ? model.externalBenchmark?.id : model.analysis?.id;
+    const version = cohort(model);
+    const score = scoreFor(model, benchmark);
+    if (!version || !id || !finite(score)) continue;
+    let byTrusted = groups.get(version);
+    if (!byTrusted) groups.set(version, (byTrusted = new Map()));
+    const trustedKey = restricted(model);
     let group = byTrusted.get(trustedKey);
     if (!group) byTrusted.set(trustedKey, (group = new Map()));
-    group.set(aa.id, score);
+    group.set(id, score);
   }
   const sortedGroups = new Map<string | null | undefined, Map<boolean, number[]>>();
   for (const [version, byTrusted] of groups) {
@@ -499,11 +567,9 @@ export function rankModels<T extends EnrichedModel>(
     }
     sortedGroups.set(version, sortedByTrusted);
   }
-  const groupFor = (aa?: AAModelRecord) => sortedGroups.get(aa?.version)?.get(aa?.trustedAccess === true);
   return models.map((model) => {
-    const aa = model.analysis;
-    const sorted = groupFor(aa);
-    const score = aa?.evaluations?.[benchmark];
+    const sorted = sortedGroups.get(cohort(model))?.get(restricted(model));
+    const score = scoreFor(model, benchmark);
     let rank: number | null = null;
     if (sorted && finite(score)) {
       // Prefix length of strictly-better scores: rank with ties (competition ranking, as before).
@@ -516,7 +582,7 @@ export function rankModels<T extends EnrichedModel>(
       }
       rank = 1 + lo;
     }
-    const rankTotal = groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0;
+    const rankTotal = sorted?.length ?? 0;
     const percentile =
       rank != null && rankTotal > 0
         ? rankTotal <= 1
@@ -565,6 +631,7 @@ export function filterModels<T extends EnrichedModel>(
   verifications?: Readonly<Record<string, VerificationRecord>>,
 ): T[] {
   const benchmark = filters.benchmark || DEFAULT_BENCHMARK;
+  const external = benchmark.startsWith("external:");
   const currency = filters.currency || "USD";
   const terms = String(filters.query ?? "")
     .toLowerCase()
@@ -638,13 +705,14 @@ export function filterModels<T extends EnrichedModel>(
       if (!terms.every((term) => text.includes(term))) return false;
     }
     if (filters.provider && model.providerID !== filters.provider) return false;
-    if (filters.version && aa?.version !== filters.version) return false;
+    if (!external && filters.version && aa?.version !== filters.version) return false;
     if (filters.favorites && !favSet?.has(ref)) return false;
     if (filters.compareOnly && !compareSet?.has(ref)) return false;
-    if (filters.matched === "yes" && !aa) return false;
-    if (filters.matched === "no" && Boolean(aa)) return false;
-    if (filters.matched === "scored" && (!aa || !finite(value.score))) return false;
-    if (filters.matched === "unscored" && (!aa || finite(value.score))) return false;
+    const matched = external ? model.externalBenchmark : aa;
+    if (filters.matched === "yes" && !matched) return false;
+    if (filters.matched === "no" && matched) return false;
+    if (filters.matched === "scored" && !finite(value.score)) return false;
+    if (filters.matched === "unscored" && ((!external && !aa) || finite(value.score))) return false;
     if (filters.freeOnly && !isConfirmedFreeModel(model)) return false;
     if (filters.paretoOnly && model.isParetoOptimal !== true) return false;
     if (filters.verification && verifications) {
@@ -686,7 +754,7 @@ export function filterModels<T extends EnrichedModel>(
     ["speed", "context", "release", "smartScore"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
   const descending = filters.sortDirection ? filters.sortDirection === "desc" : defaultDesc;
 
-  const isScoreGroupSort = sort === "score" || sort === "costPerPoint";
+  const isScoreGroupSort = !external && (sort === "score" || sort === "costPerPoint");
   rows.sort((a, b) => {
     if (a.missing !== b.missing) return a.missing ? 1 : -1;
     // Different score versions are separate groups, never a shared leaderboard.
@@ -737,7 +805,7 @@ export function toCSV(
     "AA benchmark cost/task USD",
     "Estimated task cost",
     "Estimated total cost",
-    "Estimated cost per intelligence point",
+    benchmark.startsWith("external:") ? "Estimated cost per benchmark point" : "Estimated cost per intelligence point",
     "Input tokens/task",
     "Output including reasoning tokens/task",
     "Task count",

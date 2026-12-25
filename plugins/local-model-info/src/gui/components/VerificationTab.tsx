@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
+import { stringArray, styleMatches, verificationMatches } from "../../shared/verification-arrays.js";
 import type { VerificationMethod, VerificationRecord } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 import { CcfpBadge, StyleBadge, VerificationBadge } from "./VerificationBadge.js";
@@ -394,9 +395,9 @@ export function VerificationTab(props: {
                           <span class="ms-kv-v">{cf().declaredIdentity}</span>
                         </div>
                       </Show>
-                      <Show when={cf().reasons.length > 0}>
+                      <Show when={stringArray(cf().reasons).length > 0}>
                         <div style={{ "font-size": "11.5px", color: "var(--ms-muted)", "padding-top": "2px" }}>
-                          {cf().reasons.join(" · ")}
+                          {stringArray(cf().reasons).join(" · ")}
                         </div>
                       </Show>
                     </>
@@ -430,9 +431,9 @@ export function VerificationTab(props: {
                           <span class="ms-kv-v">{(st().claimedSimilarity! * 100).toFixed(1)}%</span>
                         </div>
                       </Show>
-                      <Show when={st().matches.length > 0}>
+                      <Show when={styleMatches(st().matches).length > 0}>
                         <div class="ms-prob-list">
-                          <For each={st().matches}>
+                          <For each={styleMatches(st().matches)}>
                             {(m, idx) => {
                               const pct = Math.max(0, Math.min(100, m.similarity * 100));
                               return (
@@ -466,9 +467,9 @@ export function VerificationTab(props: {
               </div>
               <div class="ms-card">
                 <div class="ms-card-title">Dubias Top-5 Reference Matches</div>
-                <Show when={rec().matches.length > 0} fallback={<div style={{ color: "var(--ms-muted)", "font-size": "12px" }}>No match scores recorded ({rec().decision}).</div>}>
+                <Show when={verificationMatches(rec().matches).length > 0} fallback={<div style={{ color: "var(--ms-muted)", "font-size": "12px" }}>No match scores recorded ({rec().decision}).</div>}>
                   <div class="ms-prob-list">
-                    <For each={rec().matches}>
+                    <For each={verificationMatches(rec().matches)}>
                       {(m, idx) => {
                         const pct = m.probability != null ? m.probability * 100 : 0;
                         return (

@@ -18,16 +18,18 @@ import urllib.error
 import urllib.request
 
 from .errors import StudioError, generation_failure
-from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, expand_env_vars, models_dict, provider_api_mode, provider_key, route_fingerprint
+from .host import EFFORTS, HermesHost, canonical_id, display_url, entry_url, expand_env_vars, limit_metadata, models_dict, provider_api_mode, provider_key, route_fingerprint
 from .process import NodeCore, process_env, run_json_process
 from .routing import configured_protocol, endpoint_info, protocol
 from .storage import MAX_STATE_BYTES, ProfileStore, StoreError, json_bytes
 from .validation import VERIFICATION_BINDING, validate, validate_request
 from .cancellation import RequestToken, cancel_request
 
-_CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet", "endpointResolve"}
-_READONLY_CORE = {"settingsGet", "preferencesGet", "verificationList", "styleBankList", "catalog", "endpointResolve"}
+_CORE_METHODS = {"settingsGet", "settingsUpdate", "preferencesGet", "preferencesUpdate", "quickTestList", "quickTestSave", "verificationList", "verificationSave", "verificationImport", "verificationClear", "styleBankList", "styleBankEnroll", "styleBankRemove", "analysis", "connectAnalysis", "modelEndpointSet", "endpointResolve"}
+_READONLY_CORE = {"settingsGet", "preferencesGet", "quickTestList", "verificationList", "styleBankList", "catalog", "endpointResolve"}
 _METHOD_STATE_KEYS = {
+    "quickTestList": ("studio:quick-tests:v1",),
+    "quickTestSave": ("studio:quick-tests:v1",),
     "settingsGet": ("studio:settings:v1",),
     "settingsUpdate": ("studio:settings:v1",),
     "preferencesGet": ("studio:favorites:v1",),
@@ -935,7 +937,7 @@ class StudioService:
                 for model in row.get("models", []):
                     caps = row.get("capabilities", {}).get(model, {})
                     price = row.get("pricing", {}).get(model, {})
-                    models[(identity, model)] = {"id": model, "providerID": identity, "capabilities": caps, "limit": {"context": caps.get("context_window")}, "cost": [{"input": price.get("input"), "output": price.get("output")}], "variants": [{"id": effort} for effort in caps.get("reasoning_efforts", [])]}
+                    models[(identity, model)] = {"id": model, "providerID": identity, "capabilities": caps, "limit": {"context": caps.get("context_window"), **limit_metadata(caps)}, "cost": [{"input": price.get("input"), "output": price.get("output")}], "variants": [{"id": effort} for effort in caps.get("reasoning_efforts", [])]}
             # shortcut: upstream picker rows for these built-ins are curated/overlap-stripped
             # (openrouter 45->1, kilocode 129 cached subset); Studio is a multi-provider
             # tester and must not inherit _strip_aggregator_overlaps. Supplement each built-in
@@ -992,6 +994,7 @@ class StudioService:
             cached = self.host.cached_discovery(identity, workspace=source.get("workspace"), state=state, discovery_state=discovery_state)
             native_identity_ok = bool(cached) and cached.get("baseURL") == entry_url(entry) and cached.get("identity") == self.host.discovery_identity(entry)
             native = {model["id"]: model for model in cached.get("nativeModels", [])} if native_identity_ok else {}
+            missing = set(cached.get("missingIDs", [])) if native_identity_ok else set()
             configured_models = models_dict(entry)
             inventory_models = {model: {} for provider, model in models if provider == identity}
             for model, model_config in (inventory_models | configured_models).items():
@@ -1005,7 +1008,18 @@ class StudioService:
                 cost = model_config.get("studio_cost", model_config.get("cost", native_model.get("cost") or existing.get("cost", [])))
                 if isinstance(cost, dict):
                     cost = [cost]
-                models[(identity, model)] = {**existing, "id": model, "providerID": identity, "name": model_config.get("name") or native_model.get("name") or model, "configuredProtocol": configured_protocol(entry, model, identity, model_config=model_config), "metadata": metadata, "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}), "limit": {"context": model_config.get("context_length") or native_model.get("limit", {}).get("context") or existing.get("limit", {}).get("context"), "output": model_config.get("max_output_tokens") or native_model.get("limit", {}).get("output") or existing.get("limit", {}).get("output")}, "cost": cost, "enabled": entry.get("enabled", True)}
+                models[(identity, model)] = {
+                    **existing, "id": model, "providerID": identity,
+                    **({"missingFromProvider": True} if model in missing else {}),
+                    "name": model_config.get("name") or native_model.get("name") or model,
+                    "configuredProtocol": configured_protocol(entry, model, identity, model_config=model_config),
+                    "metadata": metadata,
+                    "capabilities": model_config.get("capabilities") or native_model.get("capabilities") or existing.get("capabilities", {}),
+                    "limit": {**existing.get("limit", {}), **native_model.get("limit", {})},
+                    "cost": cost, "enabled": entry.get("enabled", True),
+                }
+                if configured_limits := limit_metadata(model_config):
+                    models[(identity, model)]["configuredLimits"] = configured_limits
         result = (list(models.values()), list(providers.values()))
         # Stability recheck: files rewritten during the build (SWR threads)
         # must never be memoized under the pre-build key. Key taken after

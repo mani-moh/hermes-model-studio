@@ -1,6 +1,7 @@
 import { For, Show, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
+import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { formatRelativeTime, getStudioStore } from "../services/studioStore.js";
 import type { VerificationMethod } from "../../shared/types.js";
 import type { StudioTabId } from "./StudioDialog.js";
@@ -158,8 +159,8 @@ export function CheckModelPopover(props: {
                             {cf().errorMessage}
                           </div>
                         </Show>
-                        <Show when={!cf().errorMessage && cf().reasons.length > 0}>
-                          <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{cf().reasons.join(" · ")}</div>
+                        <Show when={!cf().errorMessage && stringArray(cf().reasons).length > 0}>
+                          <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{stringArray(cf().reasons).join(" · ")}</div>
                         </Show>
                       </div>
                     )}
@@ -172,9 +173,9 @@ export function CheckModelPopover(props: {
                       </div>
                     )}
                   </Show>
-                  <Show when={rec().matches.length > 0}>
+                  <Show when={verificationMatches(rec().matches).length > 0}>
                     <div class="ms-prob-list">
-                      <For each={rec().matches.slice(0, 5)}>
+                      <For each={verificationMatches(rec().matches).slice(0, 5)}>
                         {(m, i) => {
                           const pct = m.probability != null ? Math.round(m.probability * 100) : 0;
                           const isTop = i() === 0;

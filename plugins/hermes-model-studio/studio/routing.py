@@ -26,19 +26,36 @@ def protocol(value):
 def detect_endpoint(metadata):
     if not isinstance(metadata, dict):
         return None
-    values = [metadata[key] for key in ("api_type", "apiType", "endpoint", "endpoint_type") if key in metadata]
-    for field in ("supported_endpoints", "supported_endpoint_types", "endpoints"):
+    # Mirror shared/endpoints.ts: accept only unambiguous fixed route tokens.
+    values = [metadata[key] for key in ("api_type", "apiType", "endpoint", "endpoint_type", "endpointType", "recommended_api", "recommendedApi") if key in metadata]
+    for field in ("supported_endpoints", "supported_endpoint_types", "supportedEndpoints", "supportedEndpointTypes", "endpoints"):
         if field not in metadata:
             continue
         items = metadata[field]
+        if field == "endpoints" and isinstance(items, dict):
+            if not items or len(items) > 100:
+                return None
+            for key, route in items.items():
+                if not isinstance(route, dict):
+                    return None
+                if route.get("status") == "unsupported":
+                    continue
+                path = route.get("path")
+                if route.get("status") != "supported" or not isinstance(path, str) or not path.startswith("/"):
+                    return None
+                values.extend((key, path))
+            continue
         if not isinstance(items, list) or len(items) > 100:
             return None
         values.extend("chat-completions" if field == "supported_endpoint_types" and value == "openai" else value for value in items)
     found = set()
     for value in values:
-        if value in ("responses", "/responses", "/v1/responses", "openai-response"):
+        if not isinstance(value, str):
+            return None
+        value = value.strip().lower().removesuffix("/")
+        if value in ("responses", "/responses", "/v1/responses", "openai-response", "openai-responses", "openai_responses", "openai_response"):
             found.add("responses")
-        elif value in ("chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"):
+        elif value in ("openai-chat-completions", "openai_chat_completions", "chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"):
             found.add("chat-completions")
         elif value in ("anthropic-messages", "anthropic_messages", "/messages", "/v1/messages"):
             found.add("anthropic-messages")

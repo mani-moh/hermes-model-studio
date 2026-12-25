@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { stringArray } from "../../shared/verification-arrays.js";
 import type { CcfpResult, CheckProgress, StyleClassificationResult, VerificationRecord } from "../../shared/types.js";
 import { shortFailureReason } from "../services/detector.js";
 
@@ -10,6 +11,7 @@ export function CcfpBadge(props: {
     <Show when={props.ccfp}>
       {(c) => {
         const res = c();
+        const reasons = stringArray(res.reasons);
         const capPct = res.capabilityScore != null ? Math.round(res.capabilityScore * 100) : null;
         const cut = res.estimatedCutoff ? ` · ≥${res.estimatedCutoff}` : "";
         const tip = [
@@ -17,7 +19,7 @@ export function CcfpBadge(props: {
           capPct != null ? `Capability: ${capPct}% (${res.capabilityPassed}/${res.capabilityTotal})` : null,
           res.estimatedCutoff ? `Cutoff: ≥ ${res.estimatedCutoff}` : null,
           res.declaredIdentity ? `Declared: ${res.declaredIdentity}` : null,
-          res.reasons.length ? res.reasons.join(" · ") : null,
+          reasons.length ? reasons.join(" · ") : null,
           res.errorMessage ? `Error: ${res.errorMessage}` : null,
         ]
           .filter(Boolean)
@@ -37,7 +39,7 @@ export function CcfpBadge(props: {
             <span class="ms-badge ms-badge-danger" title={tip}>
               {props.compact
                 ? `⚠ ${res.declaredIdentity || "Mismatch"}`
-                : `⚠ Suspect: ${res.declaredIdentity || res.reasons[0] || "Mismatch"}`}
+                : `⚠ Suspect: ${res.declaredIdentity || reasons[0] || "Mismatch"}`}
             </span>
           );
         }

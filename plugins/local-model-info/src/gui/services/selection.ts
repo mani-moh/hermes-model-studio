@@ -29,6 +29,7 @@ export async function selectModelInComposer(options: {
   readonly onSelected?: () => void;
 }): Promise<boolean> {
   const { ctx, session, screen, model, variantIndex = "", signal, store, beforeSelect, onSelectFailed, onSelected } = options;
+  if (model.missingFromProvider) return false;
   const currentSession = ctx.sessions.current();
   if (currentSession && (currentSession.key !== session.key || currentSession.visit !== session.visit)) {
     ctx.toast.show({

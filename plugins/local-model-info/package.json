@@ -2,7 +2,7 @@
   "name": "local-model-info",
   "version": "1.1.0",
   "private": true,
-  "description": "Model Studio for Hermes: model catalog, provider management, endpoint controls and manual model verification. OpenCode is unsupported legacy mode.",
+  "description": "Model Studio for OpenCode and Hermes: model exploration, provider management, endpoint controls, and manual model verification.",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -15,24 +15,31 @@
     "build:server": "tsc -p tsconfig.server.json && npm run build:jsonc && esbuild dist/server/index.js --bundle --format=esm --platform=node --outfile=dist/server/plugin.mjs",
     "build:rpc": "esbuild src/shared/rpc.ts --bundle --format=esm --platform=node --outfile=dist/shared/rpc.js",
     "build:gui": "vite build",
+    "build:opencode:embed": "node ../../scripts/build-opencode-embed.mjs",
+    "build:opencode:gui": "esbuild gui/init.ts --bundle --platform=browser --format=cjs --target=es2021 --external:@opencode/plugin --external:@opencode/plugin/rpc --external:@opencode/ui --outfile=gui/init.js",
+    "build:opencode": "npm run build:server && npm run build:rpc && npm run build:opencode:embed && npm run build:opencode:gui && tsc -p tsconfig.gui.json --noEmit",
     "build:hermes": "node ../../scripts/build-hermes.mjs",
-    "build": "npm run build:hermes",
+    "build": "npm run build:hermes && npm run build:opencode",
     "build:legacy": "npm run build:server && npm run build:rpc && npm run build:gui && node ../../scripts/build-legacy-embed.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.gui.json --noEmit"
   },
   "dependencies": {
     "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.5.1",
+    "@opencode/plugin": "2.6.7",
     "@types/node": "^24.0.0",
+    "@types/papaparse": "5.5.3",
+    "hyparquet": "1.35.3",
+    "papaparse": "5.7.2",
     "solid-js": "^1.9.12",
     "typescript": "^5.8.0",
     "vite": "^7.0.0",
-    "vite-plugin-solid": "^2.11.0"
+    "vite-plugin-solid": "^2.11.0",
+    "yaml": "^2.9.1"
   },
   "overrides": {
-    "@opencode/util@2.5.1": {
+    "@opencode/util@2.6.7": {
       "glob": "13.0.7"
     }
   }

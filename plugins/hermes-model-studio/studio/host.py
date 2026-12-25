@@ -153,16 +153,44 @@ def route_fingerprint(entry, *, active_key_id=None, protocol_name=None):
     raw = json.dumps([url, key_ref, proto], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
+# Keep the numeric inputs to shared readLimits, not arbitrary model_info or
+# capabilities payloads (which can also contain provider configuration).
+_LIMIT_FIELDS = frozenset("""
+    context_window context_window_tokens max_model_len context_length max_context_length
+    max_context_tokens max_context_window contextWindow contextLength maxContextLength
+    maxContextTokens max_context_window_tokens contextWindowTokens maxModelLen maxContextWindow
+    context_size context max_position_embeddings max_input_tokens input_token_limit inputTokenLimit
+    maxInputTokens max_prompt_tokens input max_completion_tokens max_output_tokens output_token_limit
+    outputTokenLimit maxOutputTokens maxCompletionTokens output max_tokens
+""".split())
+
+
+def limit_metadata(source):
+    def numeric_fields(item):
+        if not isinstance(item, dict):
+            return {}
+        return {k: v for k, v in item.items() if k in _LIMIT_FIELDS and (
+            type(v) in (int, float) and 0 < v <= 2**53 - 1 and int(v) == v or
+            isinstance(v, str) and re.fullmatch(r"[0-9]{1,16}", v.strip()))}
+
+    def limits(item):
+        result = numeric_fields(item)
+        for key in ("limit", "limits"):
+            if values := numeric_fields(item.get(key)):
+                result[key] = values
+        return result
+
+    result = limits(source)
+    for key in ("top_provider", "capabilities", "model_info"):
+        if isinstance(source.get(key), dict) and (values := limits(source[key])):
+            result[key] = values
+    return result
+
+
 _DISCOVERY_RAW_FIELDS = frozenset({
     "id",
     "pricing",
     "billing_currency",
-    "context_length",
-    "context_window",
-    "context_window_tokens",
-    "max_completion_tokens",
-    "max_output_tokens",
-    "top_provider",
     "architecture",
     "tool_call",
     "reasoning",
@@ -171,6 +199,11 @@ _DISCOVERY_RAW_FIELDS = frozenset({
     "apiType",
     "endpoint",
     "endpoint_type",
+    "endpointType",
+    "recommended_api",
+    "recommendedApi",
+    "supportedEndpoints",
+    "supportedEndpointTypes",
     "supported_endpoints",
     "supported_endpoint_types",
     "endpoints",
@@ -183,7 +216,7 @@ _DISCOVERY_RAW_FIELDS = frozenset({
 def _slim_raw_record(record):
     if not isinstance(record, dict):
         return record
-    slim = {}
+    slim = limit_metadata(record)
     for key in _DISCOVERY_RAW_FIELDS:
         if key not in record:
             continue
@@ -191,9 +224,6 @@ def _slim_raw_record(record):
         if key == "architecture" and isinstance(value, dict):
             if "input_modalities" in value:
                 slim["architecture"] = {"input_modalities": value["input_modalities"]}
-        elif key == "top_provider" and isinstance(value, dict):
-            if "max_completion_tokens" in value:
-                slim["top_provider"] = {"max_completion_tokens": value["max_completion_tokens"]}
         else:
             slim[key] = value
     return slim
@@ -646,6 +676,19 @@ class HermesHost:
         }
         def cache(state):
             caches = state.setdefault(DISCOVERY, {})
+            previous = caches.get(cache_key, {})
+            if previous.get("identity") != payload["identity"] or previous.get("baseURL") != payload["baseURL"]:
+                previous = {}
+            # Only IDs actually seen on this route are eligible. Configured-only
+            # models must never disappear because discovery didn't list them.
+            seen = {item["id"] for item in payload["nativeModels"]}
+            known = {item["id"] for item in previous.get("nativeModels", [])}
+            known.update(previous.get("historicalIDs", []))
+            historical = (known - seen).intersection(models_dict(entry))
+            complete = discovery.get("complete") is True and bool(seen) and len(seen) == len(payload["nativeModels"])
+            missing = historical if complete else historical.intersection(previous.get("missingIDs", []))
+            payload["historicalIDs"] = sorted(historical)
+            payload["missingIDs"] = sorted(missing)
             caches[cache_key] = payload
         self.discovery_store().transaction(cache)
 

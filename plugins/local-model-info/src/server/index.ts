@@ -1,4 +1,4 @@
-import type { ConfigScope, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
+import type { ConfigScope, ProviderApiMode, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
 import { StudioRpc, rpc } from "../shared/rpc.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
@@ -156,12 +156,16 @@ function parseAddProviderInput(raw: unknown, allowApiKey: boolean) {
   if (!baseURL) return "Invalid input: baseURL is required.";
   const apiKey = allowApiKey ? optionalString(raw.apiKey) : undefined;
   const scope = raw.scope === "global" || raw.scope === "project" ? (raw.scope as ConfigScope) : undefined;
+  const apiMode = raw.apiMode === "responses" || raw.apiMode === "chat-completions" || raw.apiMode === "anthropic-messages" || raw.apiMode === "auto"
+    ? raw.apiMode as ProviderApiMode
+    : undefined;
   return {
     providerID,
     baseURL,
     name: optionalString(raw.name),
     ...(apiKey ? { apiKey } : {}),
     ...(scope ? { scope } : {}),
+    ...(apiMode ? { apiMode } : {}),
     overwrite: raw.overwrite === true,
     ...(typeof raw.discover === "boolean" ? { discover: raw.discover } : {}),
   };
@@ -289,7 +293,7 @@ const plugin = {
     });
 
     const rpcRegistration = await ctx.rpc.register(StudioRpc, {
-      catalog(input: { refresh?: boolean; catalogOnly?: boolean }, context?: { signal?: AbortSignal }) {
+      catalog(input: { refresh?: boolean; catalogOnly?: boolean; compact?: boolean }, context?: { signal?: AbortSignal }) {
         return service.getCatalog(input, context?.signal ? AbortSignal.any([lifetime.signal, context.signal]) : lifetime.signal);
       },
       analysis(input: { refresh?: boolean; pro?: boolean; catalogOnly?: boolean }, context?: { signal?: AbortSignal }) {
@@ -360,8 +364,8 @@ const plugin = {
           return { ok: false, error: failure };
         }
       },
-      providersList() {
-        return service.listManagedProviders();
+      providersList(input: { refresh?: boolean }) {
+        return service.listManagedProviders(input?.refresh === true);
       },
       providerTest(input: { providerID?: string; baseURL: string; apiKey?: string; keyId?: string }, context?: { signal?: AbortSignal }) {
         return service.testProvider(input, context?.signal);
@@ -461,6 +465,12 @@ const plugin = {
       async styleBankRemove(input: { id: string }) {
         const bank = await store.removeStyleTemplate(input.id);
         return { ok: true, bank };
+      },
+      async quickTestList() {
+        return { records: await store.listQuickTests() };
+      },
+      async quickTestSave(input: unknown) {
+        return { record: await store.saveQuickTest(input) };
       },
       settingsGet() {
         return store.getSettings();

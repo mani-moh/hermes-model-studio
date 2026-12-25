@@ -79,10 +79,40 @@ export function ProvidersTab(props: {
   const [bulkText, setBulkText] = createSignal("");
 
   onMount(() => {
+    void props.store.loadProviders(true);
     void props.store.loadBridgeHealth();
   });
 
   const providers = () => props.store.providersData()?.providers ?? [];
+  const [showHidden, setShowHidden] = createSignal(false);
+  const [savingVisibility, setSavingVisibility] = createSignal(false);
+  const hidden = createMemo(() => new Set(props.store.settings().hiddenProviderIDs ?? []));
+  const otherProviders = createMemo(() => {
+    // The catalog can include routes absent from the provider manager. Keep
+    // saved IDs restorable even when they disappear from both responses.
+    const ids = new Set(hidden());
+    for (const m of props.store.catalog()?.models ?? []) ids.add(m.providerID);
+    for (const p of providers()) ids.delete(p.id);
+    return [...ids].filter((id) => (showHidden() || !hidden().has(id)) && id.toLowerCase().includes(query().trim().toLowerCase()));
+  });
+  async function toggleVisibility(providerID: string) {
+    if (savingVisibility()) return;
+    setSavingVisibility(true);
+    try {
+      await props.store.updateSettings({ providerVisibility: { providerID, hidden: !hidden().has(providerID) } });
+    } catch {
+      props.ctx.toast.show({ variant: "error", title: "Could not save provider visibility." });
+    } finally {
+      setSavingVisibility(false);
+    }
+  }
+  const VisibilityButton = (p: { id: string }) => (
+    <button type="button" class="ms-btn ms-btn-sm" disabled={savingVisibility()}
+      aria-label={`${hidden().has(p.id) ? "Restore" : "Hide"} ${p.id} in Studio`}
+      onClick={() => void toggleVisibility(p.id)}>
+      {hidden().has(p.id) ? "Restore" : "Hide"}
+    </button>
+  );
   const bridgeById = createMemo(() => {
     const map = new Map<string, LoopbackBridgeStatus>();
     for (const b of props.store.bridgeHealth()?.bridges ?? []) map.set(b.providerID, b);
@@ -127,6 +157,7 @@ export function ProvidersTab(props: {
     const kind = filterKind();
     const bridges = bridgeById();
     return providers().filter((p) => {
+      if (!showHidden() && hidden().has(p.id)) return false;
       if (q && !`${p.id} ${p.name} ${p.baseURL}`.toLowerCase().includes(q)) return false;
       if (kind === "dynamic" && p.discoveryMode !== "auto" && p.discoveryMode !== "opt-in") return false;
       if (kind === "global" && !p.inGlobalConfig) return false;
@@ -437,7 +468,7 @@ export function ProvidersTab(props: {
         <div class="ms-stats-row">
           <div class="ms-stat-box">
             <span class="ms-stat-val">{stats().total}</span>
-            <span class="ms-stat-lbl">Active providers</span>
+            <span class="ms-stat-lbl">Total providers</span>
           </div>
           <div class="ms-stat-box">
             <span class="ms-stat-val">{stats().dynamic}</span>
@@ -500,6 +531,13 @@ export function ProvidersTab(props: {
           </button>
         </div>
 
+        <div class="ms-provider-visibility">
+          <label class="ms-visibility-toggle">
+            <input type="checkbox" checked={showHidden()} onChange={(e) => setShowHidden(e.currentTarget.checked)} />
+            Show hidden providers ({hidden().size})
+          </label>
+          <span>Hiding only affects Studio. It keeps saved data and does not block requests.</span>
+        </div>
         <Show when={defaultModel()}>
           <div class="ms-status-strip">
             <span>
@@ -576,7 +614,7 @@ export function ProvidersTab(props: {
             </thead>
             <tbody>
               <Show
-                when={filteredProviders().length > 0}
+                when={filteredProviders().length > 0 || (filterKind() === "all" && otherProviders().length > 0)}
                 fallback={
                   <tr>
                     <td colSpan={6} style={{ padding: "32px", "text-align": "center", color: "var(--ms-muted)" }}>
@@ -593,6 +631,7 @@ export function ProvidersTab(props: {
                     return (
                       <tr class="ms-row" data-provider-id={p.id}>
                         <td>
+                          <Show when={hidden().has(p.id)}><span class="ms-badge ms-badge-warn">Hidden in Studio</span></Show>
                           <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
                             <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
                               <strong style={{ "font-weight": 500 }}>{p.name}</strong>
@@ -724,6 +763,7 @@ export function ProvidersTab(props: {
                         </td>
                         <td style={{ "text-align": "right" }}>
                           <div class="ms-row-actions">
+                            <VisibilityButton id={p.id} />
                             <Show when={p.discoveryMode === "auto" || p.discoveryMode === "opt-in"}>
                               <button
                                 type="button"
@@ -775,6 +815,17 @@ export function ProvidersTab(props: {
                     );
                   }}
                 </For>
+                <Show when={filterKind() === "all"}>
+                  <For each={otherProviders()}>{(id) => (
+                    <tr class="ms-row" data-provider-id={id}>
+                      <td title={id}>{id}</td>
+                      <td class="ms-col-hide-sm" />
+                      <td colSpan={2}>{hidden().has(id) ? "Hidden in Studio" : "Catalog only"}</td>
+                      <td class="ms-col-hide-sm" />
+                      <td style={{ "text-align": "right" }}><VisibilityButton id={id} /></td>
+                    </tr>
+                  )}</For>
+                </Show>
               </Show>
             </tbody>
           </table>

@@ -59,7 +59,18 @@ export const rpc = {
 export const StudioRpc = Rpc.define({
   id: "local-model-info",
   methods: {
-    catalog: rpc.methods.catalog,
+    catalog: {
+      input: {
+        type: "object",
+        properties: {
+          ...rpc.methods.catalog.input.properties,
+          // Compact column payload for the native OpenCode window.
+          compact: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: rpc.methods.catalog.output,
+    },
     analysis: rpc.methods.analysis,
     connectAnalysis: rpc.methods.connectAnalysis,
     generateText: {
@@ -100,7 +111,11 @@ export const StudioRpc = Rpc.define({
       output: { type: "object" },
     },
     providersList: {
-      input: { type: "object", properties: {}, additionalProperties: false },
+      input: {
+        type: "object",
+        properties: { refresh: { type: "boolean" } },
+        additionalProperties: false,
+      },
       output: { type: "object" },
     },
     providerTest: {
@@ -351,6 +366,28 @@ export const StudioRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    quickTestList: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: { type: "object" },
+    },
+    quickTestSave: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          modelID: { type: "string", minLength: 1, maxLength: 1024 },
+          status: { type: "string", enum: ["success", "error"] },
+          completionTokens: { type: "number" },
+          tokensPerSecond: { type: "number" },
+          estimated: { type: "boolean" },
+          httpStatus: { type: "number" },
+          timeout: { type: "boolean" },
+        },
+        required: ["providerID", "modelID", "status"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
     settingsGet: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" },
@@ -364,6 +401,25 @@ export const StudioRpc = Rpc.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          providerVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              hidden: { type: "boolean" },
+            },
+            required: ["providerID", "hidden"],
+            additionalProperties: false,
+          },
+          modelVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              hidden: { type: "boolean" },
+            },
+            required: ["providerID", "modelID", "hidden"],
+            additionalProperties: false,
+          },
           aaMatch: {
             type: "object",
             properties: {

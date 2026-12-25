@@ -1,24 +1,62 @@
+import { readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
 import { createHash } from "node:crypto";
-import type { CatalogModel } from "../shared/types.js";
+import type { CatalogModel, CompactCatalogResponse } from "../shared/types.js";
 
 const sensitive =
   /api(?:key|token)|authorization|credential|secret|password|cookie|access(?:key|token)|refresh(?:key|token)|privatekey|headers|settings|^auth(?:entication|token|key)?$|^bearer$|^token$/i;
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 
-function redactText(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (!secret) continue;
-    out = out.split(secret).join("[redacted]");
-    out = out.split(encodeURIComponent(secret)).join("[redacted]");
-  }
-  return out.replace(/\b(?:sk-|Bearer\s+)[A-Za-z0-9_.-]{8,}/gi, "[redacted]");
+const GENERIC_SECRET = /\b(?:sk-|Bearer\s+)[A-Za-z0-9_.-]{8,}/gi;
+
+interface Redactor {
+  readonly snapshot: readonly string[];
+  readonly pattern?: RegExp;
+  readonly keyPattern?: RegExp;
 }
 
-function isSensitiveKey(key: string, item: unknown, secrets: readonly string[]): boolean {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildRedactor(secrets: readonly string[]): Redactor {
+  const snapshot = [...secrets];
+  const variants = new Set<string>();
+  for (const secret of secrets) {
+    if (!secret) continue;
+    variants.add(secret);
+    variants.add(encodeURIComponent(secret));
+  }
+  if (variants.size === 0) return { snapshot };
+  // Longest first so a secret containing another secret is replaced whole.
+  const alternatives = [...variants].sort((a, b) => b.length - a.length).map(escapeRegExp).join("|");
+  return {
+    snapshot,
+    pattern: new RegExp(alternatives, "g"),
+    keyPattern: new RegExp(alternatives),
+  };
+}
+
+const redactorCache = new WeakMap<readonly string[], Redactor>();
+
+function redactorFor(secrets: readonly string[]): Redactor {
+  const cached = redactorCache.get(secrets);
+  if (cached && cached.snapshot.length === secrets.length && cached.snapshot.every((value, index) => value === secrets[index])) {
+    return cached;
+  }
+  const redactor = buildRedactor(secrets);
+  redactorCache.set(secrets, redactor);
+  return redactor;
+}
+
+function redactText(text: string, redactor: Redactor): string {
+  const out = redactor.pattern ? text.replace(redactor.pattern, "[redacted]") : text;
+  return out.replace(GENERIC_SECRET, "[redacted]");
+}
+
+function isSensitiveKey(key: string, item: unknown, redactor: Redactor): boolean {
   return (
     (sensitive.test(key.replace(/[^a-z0-9]/gi, "")) && !(key.toLowerCase() === "token" && typeof item === "number")) ||
-    secrets.some((secret) => secret && key.includes(secret))
+    Boolean(redactor.keyPattern?.test(key))
   );
 }
 
@@ -51,29 +89,64 @@ function isModelRecordMap(value: unknown): value is Record<string, Record<string
   return entries.length > 0 && entries.every(([, item]) => isModelRecord(item));
 }
 
-function redactRecordValue(value: unknown, secrets: readonly string[], depth: number): unknown {
-  if (typeof value === "string") return redactText(value, secrets).slice(0, RECORD_STRING_LIMIT);
+function redactRecordValue(value: unknown, redactor: Redactor, depth: number): unknown {
+  if (typeof value === "string") return redactText(value, redactor).slice(0, RECORD_STRING_LIMIT);
   if (Array.isArray(value)) {
     if (depth > RECORD_DEPTH_LIMIT) return [];
-    return value.slice(0, RECORD_ITEMS_LIMIT).map((item) => redactRecordValue(item, secrets, depth + 1));
+    return value.slice(0, RECORD_ITEMS_LIMIT).map((item) => redactRecordValue(item, redactor, depth + 1));
   }
   if (isPlainRecord(value)) {
     if (depth > RECORD_DEPTH_LIMIT) {
       const id = value.id;
-      return typeof id === "string" ? { id: redactText(id, secrets).slice(0, RECORD_STRING_LIMIT) } : {};
+      return typeof id === "string" ? { id: redactText(id, redactor).slice(0, RECORD_STRING_LIMIT) } : {};
     }
     return Object.fromEntries(
       Object.entries(value)
         .slice(0, RECORD_ITEMS_LIMIT)
-        .filter(([key, item]) => !isSensitiveKey(key, item, secrets))
-        .map(([key, item]) => [redactText(key, secrets), redactRecordValue(item, secrets, depth + 1)]),
+        .filter(([key, item]) => !isSensitiveKey(key, item, redactor))
+        .map(([key, item]) => [redactText(key, redactor), redactRecordValue(item, redactor, depth + 1)]),
     );
   }
   return typeof value === "number" && !Number.isFinite(value) ? null : value;
 }
 
 export function redactModelRecord<T>(value: T, secrets: readonly string[] = []): T {
-  return redactRecordValue(value, secrets, 0) as T;
+  return redactRecordValue(value, redactorFor(secrets), 0) as T;
+}
+
+function sanitizeValue<T>(
+  value: T,
+  redactor: Redactor,
+  depth: number,
+  budget: { chars: number; nodes: number },
+): T {
+  if (isModelRecordArray(value)) {
+    return value.map((item) => redactRecordValue(item, redactor, 0)) as T;
+  }
+  if (isModelRecordMap(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [redactText(key, redactor), redactRecordValue(item, redactor, 0)]),
+    ) as T;
+  }
+  if (--budget.nodes < 0 || budget.chars <= 0) return "[Additional metadata omitted]" as T;
+  if (depth > 6) return "[Additional nesting omitted]" as T;
+  if (typeof value === "string") {
+    const text = redactText(value, redactor).slice(0, Math.min(12000, budget.chars));
+    budget.chars -= text.length;
+    return text as T;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 100).map((item) => sanitizeValue(item, redactor, depth + 1, budget)) as T;
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .slice(0, 100)
+        .filter(([key, item]) => !isSensitiveKey(key, item, redactor))
+        .map(([key, item]) => [sanitizeValue(key, redactor, depth + 1, budget), sanitizeValue(item, redactor, depth + 1, budget)]),
+    ) as T;
+  }
+  return (typeof value === "number" && !Number.isFinite(value) ? null : value) as T;
 }
 
 export function sanitize<T>(
@@ -82,33 +155,7 @@ export function sanitize<T>(
   depth = 0,
   budget = { chars: 48000, nodes: 2000 },
 ): T {
-  if (isModelRecordArray(value)) {
-    return value.map((item) => redactRecordValue(item, secrets, 0)) as T;
-  }
-  if (isModelRecordMap(value)) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [redactText(key, secrets), redactRecordValue(item, secrets, 0)]),
-    ) as T;
-  }
-  if (--budget.nodes < 0 || budget.chars <= 0) return "[Additional metadata omitted]" as T;
-  if (depth > 6) return "[Additional nesting omitted]" as T;
-  if (typeof value === "string") {
-    const text = redactText(value, secrets).slice(0, Math.min(12000, budget.chars));
-    budget.chars -= text.length;
-    return text as T;
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 100).map((item) => sanitize(item, secrets, depth + 1, budget)) as T;
-  }
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .slice(0, 100)
-        .filter(([key, item]) => !isSensitiveKey(key, item, secrets))
-        .map(([key, item]) => [sanitize(key, secrets, depth + 1, budget), sanitize(item, secrets, depth + 1, budget)]),
-    ) as T;
-  }
-  return (typeof value === "number" && !Number.isFinite(value) ? null : value) as T;
+  return sanitizeValue(value, redactorFor(secrets), depth, budget);
 }
 
 function number(value: unknown): number | null {
@@ -118,6 +165,7 @@ function number(value: unknown): number | null {
 }
 
 export interface RawModelLike {
+  readonly modelID?: string;
   readonly id: string;
   readonly providerID: string;
   readonly name?: string;
@@ -151,10 +199,15 @@ const metadataAllowlist = [
   "tool_call",
   "reasoning",
   "supported_parameters",
+  "recommended_api",
+  "recommendedApi",
   "api_type",
   "apiType",
   "endpoint",
   "endpoint_type",
+  "endpointType",
+  "supportedEndpoints",
+  "supportedEndpointTypes",
   "supported_endpoints",
   "supported_endpoint_types",
   "endpoints",
@@ -195,9 +248,10 @@ function slimMetadata(remote: RawRemoteModel | undefined): Record<string, unknow
 
 export function normalizeModel(
   model: RawModelLike,
-  provider: { readonly name?: string },
+  provider: { readonly name?: string; readonly settings?: { baseURL?: string } },
   remote: RawRemoteModel | undefined,
   secrets: readonly string[] = [],
+  options: { readonly skipSelectionKey?: boolean; readonly configured?: ModelLimits } = {},
 ): CatalogModel {
   const pricing = remote?.pricing;
   let input: number | null = null;
@@ -236,41 +290,155 @@ export function normalizeModel(
     source = "OpenCode catalog/config";
   }
 
-  const context = number(remote?.context_length ?? remote?.context_window ?? remote?.context_window_tokens);
-  const outputLimit = number(
-    remote?.top_provider?.max_completion_tokens ?? remote?.max_completion_tokens ?? remote?.max_output_tokens,
-  );
+  const api = readLimits(remote);
+  const catalog = readLimits({ limit: model.limit });
+  const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);
+  const context = options.configured?.context ?? api.context ?? catalog.context;
+  const effectiveContext = tier ? Math.min(tier, context ?? tier, catalog.context ?? tier) : context;
+  const outputLimit = options.configured?.output ?? api.output ?? catalog.output;
+  const catalogSource = "OpenCode catalog/config (may include defaults)";
   const variantIds = (model.variants ?? []).map((variant) => variant.id);
+  const redactor = redactorFor(secrets);
+  const clean = (value: string): string => redactText(value, redactor);
+  const slimmed = slimMetadata(remote);
 
-  const row = sanitize(
-    {
-      id: model.id,
-      providerID: model.providerID,
-      name: model.name ?? model.id,
-      provider: provider.name ?? model.providerID,
-      price: { input, output, currency, source, unit: "per 1M tokens" },
-      limit: {
-        context: context ?? number(model.limit?.context),
-        output: outputLimit ?? number(model.limit?.output),
-        contextSource: context === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
-        outputSource: outputLimit === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
-      },
-      variants: variantIds,
-      // Only the signals explorer.capabilities() reads ship; raw caps stay server-side.
-      capabilities: slimCapabilities(model.capabilities),
-      // catalogPrices intentionally omitted: row.price already carries the
-      // extracted input/output/currency (see interface note in shared/types.ts).
-      metadata: slimMetadata(remote) as Record<string, unknown> | null,
-      selectionKey: "",
-    },
-    secrets,
-  );
-
+  // The row is already assembled from typed, fixed-shape fields. Only the
+  // model-derived strings and allowlisted remote metadata need redaction;
+  // avoiding a generic recursive sanitize() here saves repeating thousands of
+  // regex/allocations on every catalog read while preserving the same output.
   // Bind selections to the displayed variant order; reject stale choices after refresh.
-  row.selectionKey = createHash("sha256")
-    .update(JSON.stringify([model.providerID, model.id, variantIds]))
-    .digest("hex");
+  const selectionKey = options.skipSelectionKey
+    ? ""
+    : createHash("sha256")
+        .update(JSON.stringify([model.providerID, model.id, variantIds]))
+        .digest("hex");
+  const row: CatalogModel = {
+    id: clean(model.id),
+    providerID: clean(model.providerID),
+    name: clean(model.name ?? model.id),
+    provider: clean(provider.name ?? model.providerID),
+    price: { input, output, currency, source, unit: "per 1M tokens" },
+    limit: {
+      context: effectiveContext ?? null,
+      output: outputLimit ? Math.min(outputLimit, effectiveContext ?? outputLimit) : null,
+      contextSource: tier && effectiveContext === tier ? "LiteRouter context tier" :
+        options.configured?.context || !api.context ? catalogSource : "Provider API",
+      outputSource: options.configured?.output || !api.output ? catalogSource : "Provider API",
+    },
+    variants: variantIds.map(clean),
+    // Only the signals explorer.capabilities() reads ship; raw caps stay server-side.
+    capabilities: slimCapabilities(model.capabilities),
+    // catalogPrices intentionally omitted: row.price already carries the
+    // extracted input/output/currency (see interface note in shared/types.ts).
+    metadata: slimmed ? sanitize(slimmed, secrets) as Record<string, unknown> : null,
+    selectionKey,
+  };
   return row;
+}
+
+/**
+ * Compact normalized rows into a dictionary/column payload. Used by the native
+ * OpenCode window so a nine-thousand-model catalog is ~1 MB instead of >5 MB.
+ * Rows are already sanitized by normalizeModel; this only re-encodes them.
+ */
+export function compactCatalogModels(rows: readonly CatalogModel[]): Pick<
+  CompactCatalogResponse,
+  "dictionaries" | "columns" | "metadata"
+> {
+  const providers: string[] = [];
+  const providerNames: string[] = [];
+  const variants: string[][] = [];
+  const priceSources: string[] = [];
+  const limitSources: string[] = [];
+  const providerIndex = new Map<string, number>();
+  const providerNameIndex = new Map<string, number>();
+  const variantIndex = new Map<string, number>();
+  const priceSourceIndex = new Map<string, number>();
+  const limitSourceIndex = new Map<string, number>();
+  const intern = (list: string[], map: Map<string, number>, value: string): number => {
+    const existing = map.get(value);
+    if (existing !== undefined) return existing;
+    const index = list.length;
+    list.push(value);
+    map.set(value, index);
+    return index;
+  };
+  type Mutable<T> = { -readonly [K in keyof T]: T[K] extends readonly (infer U)[] ? U[] : T[K] };
+  const columns: Mutable<CompactCatalogResponse["columns"]> = {
+    provider: [], providerName: [], id: [], name: [],
+    priceInput: [], priceOutput: [], priceCurrency: [], priceSource: [],
+    limitContext: [], limitOutput: [], contextSource: [], outputSource: [],
+    capabilities: [], variants: [],
+  };
+  if (rows.some(row => row.missingFromProvider)) columns.missingFromProvider = rows.map(row => !!row.missingFromProvider);
+  let hasMetadata = false;
+  const metadata: (Record<string, unknown> | null)[] = [];
+  for (const row of rows) {
+    columns.provider.push(intern(providers, providerIndex, row.providerID));
+    columns.providerName.push(intern(providerNames, providerNameIndex, row.provider));
+    columns.id.push(row.id);
+    columns.name.push(row.name);
+    columns.priceInput.push(row.price.input);
+    columns.priceOutput.push(row.price.output);
+    columns.priceCurrency.push(row.price.currency);
+    columns.priceSource.push(intern(priceSources, priceSourceIndex, row.price.source));
+    columns.limitContext.push(row.limit.context);
+    columns.limitOutput.push(row.limit.output);
+    columns.contextSource.push(intern(limitSources, limitSourceIndex, row.limit.contextSource));
+    columns.outputSource.push(intern(limitSources, limitSourceIndex, row.limit.outputSource));
+    const capabilities = row.capabilities;
+    columns.capabilities.push(
+      (capabilities.tools ? 1 : 0) |
+      (capabilities.reasoning ? 2 : 0) |
+      (capabilities.image ? 4 : 0),
+    );
+    const variantKey = JSON.stringify(row.variants);
+    let variant = variantIndex.get(variantKey);
+    if (variant === undefined) {
+      variant = variants.length;
+      variants.push([...row.variants]);
+      variantIndex.set(variantKey, variant);
+    }
+    columns.variants.push(variant);
+    if (row.metadata != null) hasMetadata = true;
+    metadata.push(row.metadata ?? null);
+  }
+  return {
+    dictionaries: { providers, providerNames, variants, priceSources, limitSources },
+    columns,
+    metadata: hasMetadata ? metadata : null,
+  };
+}
+
+// A usable page is not necessarily an exhaustive inventory. Never infer removal
+// from a partial page, a truncated/filtered list, or an error envelope with data.
+export function completeModelList(raw: unknown, rows: unknown[], response: Response, url: URL): boolean {
+  if (response.status !== 200 || rows.length === 0 || rows.length > 15_000) return false;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (!isPlainRecord(row) || typeof row.id !== "string" || !row.id || /[\u0000-\u001f\u007f\ufffd]/.test(row.id) || row.id.trim() !== row.id || ids.has(row.id)) return false;
+    ids.add(row.id);
+  }
+  const pageKey = /^(?:page.*|perpage|cursor.*|after.*|before.*|offset|limit|start|end|continuation.*|next.*|prev.*|firstid|lastid|pagination.*|links?|contentrange|totalpages|totalpagecount|remaining|filter.*)$/;
+  const keyOf = (key: string) => key.toLowerCase().replace(/[-_]/g, "");
+  for (const key of url.searchParams.keys()) if (pageKey.test(keyOf(key))) return false;
+  function partial(fields: Record<string, unknown>, depth = 0): boolean {
+    for (const [key, value] of Object.entries(fields)) {
+      const name = keyOf(key);
+      if (pageKey.test(name) && value != null && value !== "") return true;
+      if (/^(?:hasmore.*|hasnext.*|hasprev.*|more|partial|ispartial|truncated|istruncated|incomplete|paginated)$/.test(name) && value !== false && value !== "false") return true;
+      if (/^(?:complete|iscomplete|success|ok)$/.test(name) && value !== true && value !== "true") return true;
+      if (/^(?:errors?|failure|failed)$/.test(name) && value && !(Array.isArray(value) && !value.length)) return true;
+      if (/^(?:total|totalcount|totalmodels|totalitems|totalrecords|count)$/.test(name) && value !== rows.length && value !== String(rows.length)) return true;
+      if (name === "code" && ![0, "0", 200, "200"].includes(value as string | number)) return true;
+      if (name === "status" && !["success", "ok", 200, "200"].includes(value as string | number)) return true;
+      if (["meta", "metadata"].includes(name) && isPlainRecord(value) && (depth >= 2 || partial(value, depth + 1))) return true;
+    }
+    return false;
+  }
+  const headers = Object.fromEntries([...response.headers].map(([key, value]) => [key.replace(/^x-/i, ""), value]));
+  if (partial(headers)) return false;
+  return Array.isArray(raw) || (isPlainRecord(raw) && !("models" in raw && "data" in raw) && !partial(raw));
 }
 
 export async function fetchMetadata(
@@ -278,6 +446,7 @@ export async function fetchMetadata(
   signal?: AbortSignal,
 ): Promise<{
   readonly models: RawRemoteModel[];
+  readonly complete: boolean;
   readonly headers: Record<string, string>;
   readonly extra: Record<string, unknown>;
 }> {
@@ -348,6 +517,7 @@ export async function fetchMetadata(
     [...response.headers].filter(([key]) => /^(?:x-)?(?:rate-?limit|quota)|^retry-after$/i.test(key)),
   );
   return {
+    complete: completeModelList(raw, models, response, endpoint),
     models: models.slice(0, 15000).filter((model): model is RawRemoteModel => Boolean(model && typeof model.id === "string")),
     headers,
     extra,

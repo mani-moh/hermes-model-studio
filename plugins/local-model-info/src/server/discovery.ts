@@ -1,7 +1,8 @@
+import { readLimits, resolveLimits, cappedLimits, tierBudget } from "./model-limits.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { redactModelRecord, type RawRemoteModel } from "./metadata.js";
+import { completeModelList, redactModelRecord, type RawRemoteModel } from "./metadata.js";
 import { detectEndpoint, type EndpointProtocol } from "../shared/endpoints.js";
 export { detectEndpoint } from "../shared/endpoints.js";
 import { CancelledError, SafeError, containsSecret } from "./secure.js";
@@ -78,7 +79,8 @@ interface ModelsDevEntry {
   readonly cost?: { readonly input?: number; readonly output?: number; readonly cache_read?: number; readonly cache_write?: number };
 }
 
-let lookup: Promise<Map<string, ModelsDevEntry>> | null = null;
+type Registry = Map<string, ModelsDevEntry | null>;
+let lookup: Promise<Registry> | null = null;
 let registryLinks: { file: string; mtime: number; links: Map<string, string> } | undefined;
 
 // Registry links belong to the exact provider and full route ID, unlike the shared pricing lookup.
@@ -168,15 +170,24 @@ async function loadCatalog(signal?: AbortSignal): Promise<Record<string, { model
   return entry?.data ?? {};
 }
 
-function getLookup(signal?: AbortSignal): Promise<Map<string, ModelsDevEntry>> {
+function getLookup(signal?: AbortSignal): Promise<Registry> {
   if (!lookup) {
     const pending = loadCatalog(signal).then((catalog) => {
-      const map = new Map<string, ModelsDevEntry>();
-      for (const provider of Object.values(catalog)) {
-        for (const model of Object.values(provider?.models ?? {})) {
-          if (typeof model?.id !== "string") continue;
-          const key = normalizeModelId(model.id);
-          if (!map.has(key)) map.set(key, model);
+      const map: Registry = new Map();
+      // A generic match is useful only if unique, never whichever host came first.
+      const add = (key: string, model: ModelsDevEntry) => map.set(key, map.has(key) ? null : model);
+      for (const [providerID, provider] of Object.entries(catalog)) {
+        const api = (provider as { api?: unknown })?.api;
+        for (const [route, model] of Object.entries(provider?.models ?? {})) {
+          if (!model || typeof model !== "object") continue;
+          const id = model.id ?? route;
+          if (typeof id !== "string") continue;
+          for (const key of new Set([id, route])) {
+            add(JSON.stringify(["provider", providerID, key]), model);
+            if (typeof api === "string") add(JSON.stringify(["api", api.replace(/\/+$/, ""), key]), model);
+          }
+          add(JSON.stringify(["exact", id]), model);
+          add(JSON.stringify(["generic", normalizeModelId(id)]), model);
         }
       }
       return map;
@@ -218,6 +229,7 @@ function networkMessage(error: unknown): string {
 }
 
 export interface EndpointModelsResponse {
+  readonly complete: boolean;
   readonly items: RawRemoteModel[];
   readonly headers: Record<string, string>;
   readonly extra: Record<string, unknown>;
@@ -348,7 +360,7 @@ async function fetchEndpointModelsAndMetaOnce(
     .slice(0, 15_000)
     .filter((item): item is RawRemoteModel => Boolean(item && typeof (item as { id?: unknown }).id === "string"));
 
-  return { items, headers: respHeaders, extra, latencyMs: Date.now() - startedAt };
+  return { items, complete: completeModelList(raw, data, res, target), headers: respHeaders, extra, latencyMs: Date.now() - startedAt };
 }
 
 function remoteCapabilities(item: RawRemoteModel) {
@@ -401,13 +413,6 @@ export interface NativeModelSpec {
 }
 
 const STATUSES = new Set(["alpha", "beta", "deprecated", "active"] as const);
-const DEFAULT_CONTEXT = 128_000;
-const DEFAULT_OUTPUT = 4096;
-
-function positiveInt(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
-}
-
 function finiteNonNegative(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
@@ -419,6 +424,7 @@ function normalizeModalities(value: unknown, fallback: readonly string[]): strin
 }
 
 export interface DiscoveryOutput {
+  readonly complete: boolean;
   readonly nativeModels: NativeModelSpec[];
   readonly rawById: Map<string, RawRemoteModel>;
   readonly headers: Record<string, string>;
@@ -433,11 +439,12 @@ export async function discoverAndEnrich(
     readonly apiKey?: string;
     readonly headers?: Record<string, string>;
     readonly signal?: AbortSignal;
+    readonly providerID?: string;
     readonly displayStyle?: "slug" | "name";
     readonly secrets?: readonly string[];
   } = {},
 ): Promise<DiscoveryOutput> {
-  const { items, headers, extra, latencyMs } = await fetchEndpointModelsAndMeta(baseURL, options);
+  const { items, complete, headers, extra, latencyMs } = await fetchEndpointModelsAndMeta(baseURL, options);
   if (options.signal?.aborted) throw new CancelledError();
   const table = await getLookup(options.signal);
   if (options.signal?.aborted) throw new CancelledError();
@@ -448,6 +455,18 @@ export async function discoverAndEnrich(
   const nativeModels: NativeModelSpec[] = [];
   const rawById = new Map<string, RawRemoteModel>();
   const seen = new Set<string>();
+
+  const canonicalModel = (route: string) => {
+    const slash = route.indexOf("/");
+    if (slash > 0) return table.get(JSON.stringify(["provider", route.slice(0, slash), route.slice(slash + 1)]));
+  };
+  const registryModel = (route: string) => {
+    const match = table.get(JSON.stringify(["api", baseURL.replace(/\/+$/, ""), route])) ??
+      table.get(JSON.stringify(["provider", options.providerID, route]));
+    if (match) return match;
+    return table.get(JSON.stringify(["exact", route])) ?? canonicalModel(route) ??
+      table.get(JSON.stringify(["generic", normalizeModelId(route)]));
+  };
 
   for (const item of items) {
     const id = sanitizeModelId(item.id);
@@ -462,27 +481,17 @@ export async function discoverAndEnrich(
     rawById.set(id, stored);
     if (item.id !== id) rawById.set(item.id, stored);
 
-    const meta = table.get(normalizeModelId(id));
-    const baseLimits = id.endsWith(":free") ? table.get(normalizeModelId(id.slice(0, -5)))?.limit : undefined;
+    const meta = registryModel(item.id);
+    const canonicalID = meta?.canonical_model_id ?? item.canonical_model_id;
+    const canonical = typeof canonicalID === "string" ? canonicalModel(canonicalID) ?? registryModel(canonicalID) : undefined;
+    const base = item.id.endsWith(":free") ? registryModel(item.id.slice(0, -5)) : undefined;
     const caps = remoteCapabilities(item);
     const remoteName =
       typeof item.name === "string" && item.name !== item.id && !containsSecret(item.name, secrets)
         ? item.name
         : undefined;
 
-    const context =
-      positiveInt(item.context_window ?? item.max_model_len ?? item.context_length) ??
-      positiveInt(meta?.limit?.context) ??
-      positiveInt(baseLimits?.context) ??
-      DEFAULT_CONTEXT;
-    const exactInput = positiveInt(meta?.limit?.input);
-    const output =
-      positiveInt(item.top_provider?.max_completion_tokens ?? item.max_completion_tokens ?? item.max_output_tokens) ??
-      positiveInt(meta?.limit?.output) ??
-      (baseLimits
-        ? Math.min(positiveInt(baseLimits.output) ?? DEFAULT_OUTPUT, context)
-        : DEFAULT_OUTPUT);
-    const limitInput = exactInput ?? positiveInt(Math.min(positiveInt(baseLimits?.input) ?? 0, context));
+    const limit = cappedLimits(tierBudget(item.id, options.providerID, baseURL), readLimits(item), readLimits(meta), readLimits(canonical), readLimits(base));
 
     const cost: Array<{ input: number; output: number; cache: { read: number; write: number } }> = [];
     if (meta?.cost) {
@@ -510,11 +519,12 @@ export async function discoverAndEnrich(
     const rawStatus = meta?.status;
     const status = typeof rawStatus === "string" && STATUSES.has(rawStatus as "active") ? (rawStatus as "active") : "active";
 
+    const endpoint = detectEndpoint(item);
     nativeModels.push({
       id,
       // Keep local refs stable for saved selections, but route with the provider's exact ID.
       ...(item.id !== id && /^[\p{L}\p{N}/_:.@~\[\]-]{1,1024}$/u.test(item.id) ? { upstreamID: item.id } : {}),
-      ...(detectEndpoint(item) ? { endpoint: detectEndpoint(item) } : {}),
+      ...(endpoint ? { endpoint } : {}),
       name: options.displayStyle === "name" ? remoteName ?? meta?.name ?? id : id,
       ...(typeof meta?.family === "string" && meta.family.length > 0 ? { family: meta.family } : {}),
       capabilities: {
@@ -522,18 +532,14 @@ export async function discoverAndEnrich(
         input: normalizeModalities(meta?.modalities?.input, ["text"]),
         output: normalizeModalities(meta?.modalities?.output, ["text"]),
       },
-      limit: {
-        context,
-        ...(limitInput !== undefined ? { input: limitInput } : {}),
-        output,
-      },
+      limit,
       cost,
       released: Number.isFinite(released) ? released : 0,
       status,
     });
   }
 
-  return { nativeModels, rawById, headers, extra, latencyMs, fetchedAt: Date.now() };
+  return { nativeModels, complete: complete && nativeModels.length === items.length, rawById, headers, extra, latencyMs, fetchedAt: Date.now() };
 }
 
 export function applyNativeModel(draft: Record<string, unknown>, model: NativeModelSpec): void {
@@ -551,11 +557,7 @@ export function applyNativeModel(draft: Record<string, unknown>, model: NativeMo
     input: [...model.capabilities.input],
     output: [...model.capabilities.output],
   };
-  draft.limit = {
-    context: model.limit.context,
-    ...(model.limit.input !== undefined ? { input: model.limit.input } : {}),
-    output: model.limit.output,
-  };
+  draft.limit = resolveLimits(readLimits({ limit: draft.limit }), model.limit);
   draft.cost = model.cost.map((cost) => ({
     input: cost.input,
     output: cost.output,

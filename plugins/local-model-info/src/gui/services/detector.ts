@@ -1,5 +1,4 @@
 import { generateChallenges, decodeDetector, analyzeSharedOutputs, parseNumbers } from "../../../dubias-detector.cjs";
-import { StudioRpc } from "../../shared/rpc.js";
 import type { CheckProgress, VerificationMatch, VerificationMismatch, VerificationRecord } from "../../shared/types.js";
 import { classifyVerificationMismatch } from "../../shared/verification.js";
 
@@ -552,6 +551,21 @@ export function checkFailureMessage(error: any, stage: string): string {
   return "Check unavailable: the detector or selected model responses could not be loaded and verified.";
 }
 
+/** Resolve the typed Studio generation method on native Rune and Hermes clients. */
+export function resolveGenerateText(
+  session: { readonly server: { readonly client: any } },
+): (input: unknown, options: unknown) => Promise<any> {
+  const client = session.server.client;
+  if (typeof client?.studioGenerateText === "function") return client.studioGenerateText;
+  if (typeof client?.rpc === "function") {
+    // Hermes exposes a generic RPC bridge here; passing no contract keeps the
+    // native window bundle free of server-only RPC schema imports.
+    const typed = client.rpc();
+    if (typeof typed?.generateText === "function") return typed.generateText;
+  }
+  throw new Error("Model generation RPC is unavailable.");
+}
+
 export interface SampleModelResult {
   readonly decision: string | null;
   readonly matches: VerificationMatch[];
@@ -577,11 +591,11 @@ export async function sampleModel(
     let doneCount = 0;
     onProgress?.({ method: "dubias", stage: "sampling", samplesDone: 0, samplesTotal: 3, staleDetector: Boolean(current.stale) });
 
-    const rpcClient = session.server.client.rpc(StudioRpc);
+    const generateText = resolveGenerateText(session);
     // Use minimal reasoning effort by default so thinking models don't spend 60s+ reasoning about random integers.
     let useMinimalVariant = !model.variant;
     const callRpc = async (prompt: string, targetModel: { readonly providerID: string; readonly id: string; readonly variant?: string }) => {
-      const result = await rpcClient.generateText(
+      const result = await generateText(
         { prompt, model: targetModel },
         { location: { directory: session.directory }, signal },
       );

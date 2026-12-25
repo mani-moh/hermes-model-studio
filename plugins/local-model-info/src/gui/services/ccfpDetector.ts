@@ -7,9 +7,8 @@ import {
   type CcfpDataset,
   type CcfpResult,
 } from "../../shared/ccfingerprint.js";
-import { StudioRpc } from "../../shared/rpc.js";
 import type { CheckProgress } from "../../shared/types.js";
-import { extractFailureReason, isVariantRejection } from "./detector.js";
+import { extractFailureReason, isVariantRejection, resolveGenerateText } from "./detector.js";
 
 const CCFP_TIMEOUT_MS = 90_000;
 const CCFP_CACHE_KEY = "local-model-info:ccfp-dataset:v1";
@@ -99,7 +98,7 @@ export async function runCcfpCheck(options: {
     timeoutController.abort();
   }, CCFP_TIMEOUT_MS);
 
-  const rpcClient = session.server.client.rpc(StudioRpc);
+  const generateText = resolveGenerateText(session);
   let useMinimalVariant = !model.variant;
   let doneCount = 0;
 
@@ -109,7 +108,7 @@ export async function runCcfpCheck(options: {
       const activeModel = useMinimalVariant
         ? { providerID: model.providerID, id: model.id, variant: "minimal" }
         : model;
-      const res = await rpcClient.generateText(
+      const res = await generateText(
         { prompt, model: activeModel },
         { location: { directory: session.directory }, signal },
       );

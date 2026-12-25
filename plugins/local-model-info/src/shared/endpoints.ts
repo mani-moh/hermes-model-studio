@@ -35,18 +35,31 @@ export function detectEndpoint(metadata: unknown): EndpointProtocol | undefined 
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
   const raw = metadata as Record<string, unknown>;
   const protocols = new Set<EndpointProtocol>();
-  const values = [raw.api_type, raw.apiType, raw.endpoint, raw.endpoint_type];
-  for (const field of [raw.supported_endpoints, raw.supported_endpoint_types, raw.endpoints]) {
+  const values = [raw.api_type, raw.apiType, raw.endpoint, raw.endpoint_type, raw.endpointType, raw.recommended_api, raw.recommendedApi];
+  for (const field of [raw.supported_endpoints, raw.supported_endpoint_types, raw.supportedEndpoints, raw.supportedEndpointTypes, raw.endpoints]) {
     if (field === undefined) continue;
+    if (field === raw.endpoints && field && typeof field === "object" && !Array.isArray(field)) {
+      const entries = Object.entries(field);
+      if (!entries.length || entries.length > 100) return undefined;
+      for (const [key, route] of entries) {
+        if (!route || typeof route !== "object" || Array.isArray(route)) return undefined;
+        const { status, path } = route as Record<string, unknown>;
+        if (status === "unsupported") continue;
+        if (status !== "supported" || typeof path !== "string" || !path.startsWith("/")) return undefined;
+        values.push(key, path);
+      }
+      continue;
+    }
     if (!Array.isArray(field) || field.length > 100) return undefined;
     // New API names the chat route "openai" specifically in supported_endpoint_types.
     values.push(...field.map(value => field === raw.supported_endpoint_types && value === "openai" ? "chat-completions" : value));
   }
-  for (const value of values) {
-    if (value === undefined) continue;
-    if (typeof value !== "string") return undefined;
-    if (["responses", "/responses", "/v1/responses", "openai-response"].includes(value)) protocols.add("responses");
-    else if (["chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"].includes(value)) {
+  for (const token of values) {
+    if (token === undefined) continue;
+    if (typeof token !== "string") return undefined;
+    const value = token.trim().toLowerCase().replace(/\/$/, "");
+    if (["responses", "/responses", "/v1/responses", "openai-response", "openai-responses", "openai_responses", "openai_response"].includes(value)) protocols.add("responses");
+    else if (["openai-chat-completions", "openai_chat_completions", "chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"].includes(value)) {
       protocols.add("chat-completions");
     } else if (["anthropic-messages", "anthropic_messages", "/messages", "/v1/messages"].includes(value)) {
       protocols.add("anthropic-messages");

@@ -7,6 +7,7 @@ import {
   buildAAIndex,
   computeParetoFrontier,
   filterModels,
+  indexBenchmarkRows,
   matchAnalysis,
   modelRef,
   rankModels,
@@ -48,11 +49,36 @@ import { runCcfpCheck } from "./ccfpDetector.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { checkFailureMessage, extractFailureReason, runVerificationCheck } from "./detector.js";
 import { runStyleCheck } from "./styleDetector.js";
+import { createQuickTests } from "./quickTests.js";
+import { parseLeaderboard, validateLeaderboard, type Leaderboard } from "./leaderboards.js";
 
 const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
 // Passive reopening reuses the last successful catalog/analysis for this long;
 // fixed from that success (never sliding), then the next passive load refetches.
 const CATALOG_FRESH_MS = 300_000;
+
+// Both the full Hermes response and the decoded OpenCode columns arrive here.
+// Validate before publishing: Solid can render synchronously on setCatalog().
+function checkedCatalog(value: CatalogResponse): CatalogResponse {
+  if (!Array.isArray(value?.models)) throw new Error("Missing catalog rows");
+  const models = value.models.map((row) => {
+    if (typeof row?.id !== "string" || !row.id || typeof row.providerID !== "string" || !row.providerID) {
+      throw new Error("Invalid catalog identity");
+    }
+    if (!row.price || typeof row.price !== "object" || !row.limit || typeof row.limit !== "object") {
+      throw new Error("Missing catalog metadata");
+    }
+    if (typeof row.name === "string" && typeof row.provider === "string" && Array.isArray(row.variants)) return row;
+    return {
+      ...row,
+      name: typeof row.name === "string" ? row.name : row.id,
+      provider: typeof row.provider === "string" ? row.provider : row.providerID,
+      variants: Array.isArray(row.variants) ? row.variants : [],
+    };
+  });
+  const providers = Array.isArray(value.providers) ? value.providers.filter(p => typeof p?.id === "string") : [];
+  return { ...value, models, providers };
+}
 
 export function formatCount(value: number | null | undefined): string {
   return value == null ? "—" : Number(value).toLocaleString();
@@ -74,11 +100,21 @@ export function formatRelativeTime(ts: number | undefined | null): string {
   return `${Math.floor(diff / 86_400_000)}d ago`;
 }
 
-export interface StudioClientState {
+export interface StudioClientState extends ReturnType<typeof createQuickTests> {
+  readonly visibleModels: () => CatalogModel[];
+  readonly selectableModels: () => EnrichedModel[];
+  readonly showHiddenModels: () => boolean;
+  readonly setShowHiddenModels: (value: boolean) => void;
+  readonly hiddenModelCount: () => number;
+  readonly externalIndexes: () => Leaderboard["indexes"];
+  readonly benchmarkStatus: () => string;
+  readonly importBenchmarks: (file: File) => Promise<void>;
+  readonly clearBenchmarks: () => Promise<void>;
   readonly catalog: () => CatalogResponse | null;
   readonly endpointRevision: () => number;
   readonly catalogLoading: () => boolean;
   readonly catalogStatus: () => string;
+  readonly catalogError: () => string;
   readonly analysis: () => AAResponse | null;
   readonly analysisLoading: () => boolean;
   readonly analysisStatus: () => string;
@@ -99,9 +135,9 @@ export interface StudioClientState {
   readonly enrichedModels: () => EnrichedModel[];
   readonly rankedModels: () => EnrichedModel[];
   readonly filteredModels: () => EnrichedModel[];
-  loadCatalog: (refresh?: boolean) => Promise<void>;
+  loadCatalog: (refresh?: boolean, catalogOnly?: boolean, force?: boolean) => Promise<void>;
   loadAnalysis: (refresh?: boolean) => Promise<void>;
-  loadProviders: () => Promise<void>;
+  loadProviders: (refresh?: boolean) => Promise<void>;
   loadBridgeHealth: () => Promise<void>;
   loadVerifications: () => Promise<void>;
   loadStyleBank: () => Promise<void>;
@@ -222,6 +258,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const [endpointRevision, setEndpointRevision] = createSignal(0);
   const [catalogLoading, setCatalogLoading] = createSignal(false);
   const [catalogStatus, setCatalogStatus] = createSignal("Catalog ready");
+  const [catalogError, setCatalogError] = createSignal("");
   const [analysis, setAnalysis] = createSignal<AAResponse | null>(null);
   const [analysisLoading, setAnalysisLoading] = createSignal(false);
   const [analysisStatus, setAnalysisStatus] = createSignal("AA not loaded");
@@ -261,6 +298,45 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   let settingsMutationSeq = 0;
   let migratedLegacyDb = false;
   const verificationLifetime = new AbortController();
+  const quickTests = createQuickTests(client, sessionLike.directory, verificationLifetime.signal);
+  const [showHiddenModels, setShowHiddenModels] = createSignal(false);
+  const hiddenRefs = createMemo(() => new Set(settings().hiddenModelRefs ?? []));
+  const hiddenProviders = createMemo(() => new Set(settings().hiddenProviderIDs ?? []));
+  const hidden = (model: CatalogModel) => model.missingFromProvider || hiddenRefs().has(modelRef(model));
+  const providerModels = createMemo(() => (catalog()?.models ?? []).filter(m => !hiddenProviders().has(m.providerID)));
+  const activeModels = createMemo(() => providerModels().filter(m => !hidden(m)));
+  const hiddenModelCount = () => providerModels().length - activeModels().length;
+  const visibleModels = createMemo(() => showHiddenModels() ? providerModels() : activeModels());
+
+  const benchmarkKey = `local-model-info:benchmark:v1:${scopeKey}`;
+  const [leaderboard, setLeaderboard] = createSignal<Leaderboard | null>(null);
+  const [benchmarkNote, setBenchmarkNote] = createSignal("");
+  try {
+    const raw = localStorage.getItem(benchmarkKey);
+    if (raw && raw.length <= 4_000_000) setLeaderboard(validateLeaderboard(JSON.parse(raw)));
+  } catch { /* A missing or damaged local cache must not block the catalog. */ }
+  const externalIndexes = () => leaderboard()?.indexes ?? [];
+  const externalMatch = createMemo(() => leaderboard() ? indexBenchmarkRows(leaderboard()!.rows) : null);
+  async function importBenchmarks(file: File) {
+    const board = await parseLeaderboard(file);
+    try {
+      localStorage.setItem(benchmarkKey, JSON.stringify(board));
+      setBenchmarkNote("");
+    } catch { setBenchmarkNote("Not saved on this device."); }
+    setLeaderboard(board);
+    setFilters(prev => ({ ...prev, benchmark: board.indexes[0].key, version: undefined, matched: undefined,
+      taskPreset: undefined, sort: "score", sortDirection: "desc", scoreOrder: "high" }));
+  }
+  async function clearBenchmarks() {
+    try { localStorage.removeItem(benchmarkKey); } catch {
+      if (!benchmarkNote()) throw new Error("Could not remove stored scores");
+    }
+    setLeaderboard(null);
+    setBenchmarkNote("");
+    if (filters().benchmark?.startsWith("external:")) {
+      setFilters(prev => ({ ...prev, benchmark: DEFAULT_BENCHMARK, matched: undefined, sort: "name", sortDirection: "asc" }));
+    }
+  }
 
   function verificationSignal(): AbortSignal {
     const signal = (sessionLike.server.client as unknown as { readonly studioSignal?: AbortSignal }).studioSignal;
@@ -273,13 +349,17 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   });
 
   const enrichedModels = createMemo<EnrichedModel[]>(() => {
-    const models = catalog()?.models ?? [];
+    const models = visibleModels();
     const records = analysis()?.models ?? [];
     const idx = aaIndex();
     const manual = settings().aaMatches ?? {};
     if (!models.length) return [];
-    if (!records.length || !idx) return models;
-    return models.map((model) => {
+    const lookup = externalMatch();
+    if (!idx && !lookup) return models;
+    return models.map((row) => {
+      const externalBenchmark = lookup?.(row);
+      const model = externalBenchmark ? { ...row, externalBenchmark } : row;
+      if (!idx) return model;
       const savedId = manual[modelRef(model)];
       if (savedId) {
         // Manual corrections resolve only a unique current AA record; stale/ambiguous IDs stay unmatched.
@@ -295,13 +375,45 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     });
   });
 
+  const benchmarkStatus = createMemo(() => {
+    const board = leaderboard();
+    if (!board) return "";
+    const matched = enrichedModels().filter(m => m.externalBenchmark).length;
+    return `${board.label}: ${board.rows.length.toLocaleString()} models · ${matched.toLocaleString()} matching routes. ${benchmarkNote()}`.trim();
+  });
+
+  // Only these filter fields affect ranking/scoring. Reading filters()
+  // directly in rankedModels made every keystroke/toggle re-run
+  // rankModels + task scoring + Pareto over the full catalog; this memo
+  // only notifies when a scoring input actually changes.
+  const scoringInputs = createMemo(
+    () => {
+      const f = filters();
+      return {
+        currency: f.currency || "USD",
+        benchmark: f.benchmark || DEFAULT_BENCHMARK,
+        scoreOrder: f.scoreOrder || "high",
+        taskPreset: f.taskPreset,
+        workload: workload(),
+      };
+    },
+    undefined,
+    {
+      equals: (a, b) =>
+        a.currency === b.currency &&
+        a.benchmark === b.benchmark &&
+        a.scoreOrder === b.scoreOrder &&
+        a.taskPreset === b.taskPreset &&
+        a.workload === b.workload,
+    },
+  );
+
   const rankedModels = createMemo<EnrichedModel[]>(() => {
-    const f = filters();
-    const wl = { ...workload(), currency: f.currency || "USD" };
-    const benchmark = f.benchmark || DEFAULT_BENCHMARK;
-    const ranked = rankModels(enrichedModels(), benchmark, f.scoreOrder || "high");
-    const scored = applyTaskScoring(ranked, f.taskPreset, wl);
-    return computeParetoFrontier(scored, wl, benchmark);
+    const inputs = scoringInputs();
+    const wl = { ...inputs.workload, currency: inputs.currency };
+    const ranked = rankModels(enrichedModels(), inputs.benchmark, inputs.scoreOrder);
+    const scored = applyTaskScoring(ranked, inputs.taskPreset, wl);
+    return computeParetoFrontier(scored, wl, inputs.benchmark);
   });
 
   const filteredModels = createMemo<EnrichedModel[]>(() => {
@@ -314,6 +426,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       verifications,
     );
   });
+  const selectableModels = createMemo(() => showHiddenModels() ? rankedModels().filter(m => !hidden(m)) : rankedModels());
 
   async function migrateLegacyVerificationsIfNeeded() {
     if (migratedLegacyDb) return;
@@ -362,8 +475,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     await migrateLegacyVerificationsIfNeeded();
     try {
       const res = await client.verificationList({}, locationOpt);
-      if (res?.records && typeof res.records === "object") {
-        setVerifications(reconcile(res.records));
+      if (res?.records && typeof res.records === "object" && !Array.isArray(res.records)) {
+        const valid = Object.entries<VerificationRecord>(res.records).filter(([, record]) =>
+          record && typeof record === "object" && !Array.isArray(record));
+        setVerifications(reconcile(Object.fromEntries(valid)));
       }
     } catch {
       // ignore
@@ -441,13 +556,15 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     const signal = catalogController.signal;
     const seq = ++catalogSeq;
     setCatalogLoading(true);
-    setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
+    setCatalogError("");
+    if (!catalog()) setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
     try {
-      const updated = (await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal })) as CatalogResponse;
+      const result = await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal });
       if (signal.aborted || seq !== catalogSeq) return;
+      const updated = checkedCatalog(result);
+      const available = new Set(updated.models.map(modelRef));
       catalogLoadedAt = catalogOnly ? 0 : Date.now();
       setCatalog(updated);
-      const available = new Set(updated.models.map(modelRef));
       setCompared((prev) => prev.filter((ref) => available.has(ref)));
       setCatalogStatus(
         `Updated ${new Date(updated.updatedAt).toLocaleTimeString()} · ${updated.models.length.toLocaleString()} models across ${updated.providers.length} providers`,
@@ -455,7 +572,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     } catch {
       if (!signal.aborted && seq === catalogSeq) {
         catalogLoadedAt = 0;
-        setCatalogStatus("Metadata request failed — catalog models remain selectable.");
+        if (!catalog()) setCatalogStatus("");
+        setCatalogError(catalog() ? "Refresh failed. Showing the last loaded catalog." : "Could not load the model catalog.");
       }
     } finally {
       if (seq === catalogSeq) setCatalogLoading(false);
@@ -498,11 +616,11 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadProviders() {
+  async function loadProviders(refresh = false) {
     setProvidersLoading(true);
     try {
-      const res = (await client.providersList({}, locationOpt)) as ProvidersListResponse;
-      if (res?.providers) setProvidersData(res);
+      const res = (await client.providersList(refresh ? { refresh: true } : {}, locationOpt)) as ProvidersListResponse;
+      if (Array.isArray(res?.providers) && res.providers.every(p => typeof p?.id === "string")) setProvidersData(res);
     } catch {
       // ignore
     } finally {
@@ -601,6 +719,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     signal = verificationSignal(),
   ): Promise<VerificationRecord | null> {
     const ref = modelRef(model);
+    if (catalog()?.models.some(m => m.missingFromProvider && modelRef(m) === ref)) return null;
     const cancelled = () => {
       if (!signal.aborted) return false;
       setActiveChecks(ref, undefined!);
@@ -1020,6 +1139,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         void loadSettings(true).then(() => {
           if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
             void loadCatalog(false, false, true);
+            // Discovery-mode labels live in providersList; without this the
+            // Providers tab keeps stale explicit/auto labels after an
+            // external override change (e.g. bulk-enable via RPC).
+            void loadProviders(true);
           }
         });
       }));
@@ -1034,10 +1157,14 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   void loadSettings();
 
   const state: StudioClientState = {
+    ...quickTests,
+    visibleModels, selectableModels, showHiddenModels, setShowHiddenModels, hiddenModelCount,
+    externalIndexes, benchmarkStatus, importBenchmarks, clearBenchmarks,
     catalog,
     endpointRevision,
     catalogLoading,
     catalogStatus,
+    catalogError,
     analysis,
     analysisLoading,
     analysisStatus,

@@ -4,6 +4,7 @@ import { discoverAndEnrich, fetchEndpointModelsAndMeta, applyUniversalVariants }
 import { normalizeModel, sanitize, type RawModelLike, type RawRemoteModel } from "../server/metadata.js";
 import { checkBaseURL, safeMessage, validateProviderId } from "../server/secure.js";
 import { StudioStore, parseOptions } from "../server/storage.js";
+import { readLimits } from "../server/model-limits.js";
 import { detectEndpoint, packageProtocol, type EndpointProtocol, type ModelEndpointInfo } from "../shared/endpoints.js";
 import { StudioRpc } from "../shared/rpc.js";
 import type { VerificationRecord } from "../shared/types.js";
@@ -97,6 +98,8 @@ export async function runStudioCore(job: CoreJob): Promise<{ result: any; state:
     .filter((value): value is string => typeof value === "string" && value.length > 0);
   let result: any;
   switch (job.method) {
+    case "quickTestList": result = { records: await store.listQuickTests() }; break;
+    case "quickTestSave": result = { record: await store.saveQuickTest(input) }; break;
     case "settingsGet": result = await store.getSettings(); break;
     case "settingsUpdate": result = await store.updateSettings(input); break;
     case "modelEndpointSet": {
@@ -141,11 +144,13 @@ export async function runStudioCore(job: CoreJob): Promise<{ result: any; state:
         // Per-row endpoint resolved lazily via endpointResolve (inspector only).
         models: (job.models ?? []).filter(model => model.enabled !== false).map(model => {
           const provider = providers.get(model.providerID) ?? {};
-          const draft = { ...model, variants: (model.variants ?? []).map((variant: any) => typeof variant === "string" ? { id: variant } : variant) };
+          const draft = { ...model, limit: readLimits(model.limit), variants: (model.variants ?? []).map((variant: any) => typeof variant === "string" ? { id: variant } : variant) };
           if (settings.universalReasoningEfforts) applyUniversalVariants(draft, provider.package);
           const metadata = model.metadata ?? model.remote;
-          const row = normalizeModel(draft as RawModelLike, provider, metadata as RawRemoteModel, secrets);
+          const row = normalizeModel(draft as RawModelLike, provider, metadata as RawRemoteModel, secrets,
+            { configured: model.configuredLimits ? readLimits(model.configuredLimits) : undefined });
           return { ...row,
+            ...(model.missingFromProvider === true ? { missingFromProvider: true } : {}),
             price: { ...row.price, source: row.price.source.replace("OpenCode", "Hermes") },
             limit: { ...row.limit, contextSource: row.limit.contextSource.replace("OpenCode", "Hermes"), outputSource: row.limit.outputSource.replace("OpenCode", "Hermes") },
           };
