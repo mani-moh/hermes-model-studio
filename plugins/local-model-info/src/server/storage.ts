@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { AAMatchPatch, ConfigScope, ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, QuickTestRecord, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
+import type { AAMatchPatch, ConfigScope, ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, QuickTestRecord, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, TokenLimits, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { stringArray } from "../shared/verification-arrays.js";
 import { isEndpointMode, type ModelEndpointMode } from "../shared/endpoints.js";
 import { modelRef } from "../shared/explorer.js";
+import { FAILURE_LIMIT, failureOf, projectDiagnostic } from "../shared/quick-test.js";
+import type { QuickTestFailure } from "../shared/types.js";
 
 const SETTINGS_KEY = "studio:settings:v1";
 const QUICK_TESTS_KEY = "studio:quick-tests:v1";
@@ -21,12 +23,29 @@ const VERIFICATION_LIMIT = 5000;
 const STYLE_BANK_LIMIT = 500;
 const HISTORY_LIMIT = 10;
 const AA_MATCHES_LIMIT = 2000;
+const TOKEN_LIMITS_MAX = 100_000_000;
+const MAX_LIMIT_OVERRIDES = 5000;
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 function boundedId(value: unknown, max: number, allowEmpty = false): string | null {
   if (typeof value !== "string" || value.length > max || CONTROL_CHARS.test(value)) return null;
   if (!allowEmpty && !value.trim()) return null;
   return value;
+}
+
+function readFailures(value: unknown): QuickTestFailure[] {
+  if (!Array.isArray(value)) return [];
+  const failures: QuickTestFailure[] = [];
+  for (const item of value.slice(0, FAILURE_LIMIT)) {
+    if (!isRecord(item)) continue;
+    const { checkedAt, httpStatus, timeout } = item;
+    if (typeof checkedAt !== "number" || !Number.isSafeInteger(checkedAt) || checkedAt <= 0) continue;
+    const diagnostic = projectDiagnostic(item);
+    if (item.hint !== diagnostic.hint) continue;
+    failures.push({ ...diagnostic, checkedAt, ...(timeout === true && { timeout }),
+      ...(typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 && { httpStatus }) });
+  }
+  return failures;
 }
 
 function normalizeQuickTest(raw: unknown, checkedAt: unknown): QuickTestRecord | null {
@@ -63,6 +82,50 @@ function canonicalModelRef(ref: unknown): string | null {
     const canonical = modelRef({ providerID, id });
     return canonical.length <= 2048 ? canonical : null;
   } catch { return null; }
+}
+
+function normalizeTokenLimits(raw: unknown): TokenLimits | null {
+  if (!isRecord(raw) || Object.keys(raw).some(key => !["context", "input", "output"].includes(key))) return null;
+  const result: { context?: number; input?: number; output?: number } = {};
+  for (const key of ["context", "input", "output"] as const) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > TOKEN_LIMITS_MAX) return null;
+    result[key] = value;
+  }
+  if (result.context !== undefined && ((result.input !== undefined && result.input > result.context) ||
+      (result.output !== undefined && result.output > result.context))) return null;
+  return result;
+}
+
+function sanitizeLimitOverrides(raw: unknown): Record<string, TokenLimits> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, TokenLimits> = {};
+  for (const [key, value] of Object.entries(raw).slice(0, MAX_LIMIT_OVERRIDES)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parsed) || (parsed.length !== 1 && parsed.length !== 2)) continue;
+    const providerID = boundedId(parsed[0], 128);
+    const modelID = parsed.length === 2 ? boundedId(parsed[1], 1024) : undefined;
+    if (!providerID || (parsed.length === 2 && !modelID)) continue;
+    const canonical = JSON.stringify(parsed.length === 1 ? [providerID] : [providerID, modelID]);
+    const limits = normalizeTokenLimits(value);
+    if (limits && Object.keys(limits).length && canonical === key) result[key] = limits;
+  }
+  return result;
+}
+
+function validateLimitOverride(patch: unknown): { key: string; limits: TokenLimits } {
+  if (!isRecord(patch) || Object.keys(patch).some(key => !["providerID", "modelID", "limits"].includes(key))) {
+    throw Object.assign(new Error("Invalid token limit override."), { code: "invalid_input" });
+  }
+  const providerID = boundedId(patch.providerID, 128);
+  const modelID = patch.modelID === undefined ? undefined : boundedId(patch.modelID, 1024);
+  const limits = normalizeTokenLimits(patch.limits);
+  if (!providerID || (patch.modelID !== undefined && !modelID) || !limits) {
+    throw Object.assign(new Error("Token limits must be positive whole numbers no greater than 100000000; input and output must fit the context window."), { code: "invalid_input" });
+  }
+  return { key: JSON.stringify(modelID ? [providerID, modelID] : [providerID]), limits };
 }
 
 function updateVisibility(current: string[] | undefined, patch: unknown, kind: "model" | "provider"): string[] {
@@ -177,6 +240,7 @@ export function parseOptions(raw: unknown): PluginOptionsSnapshot {
 
 export function defaultSettings(options: PluginOptionsSnapshot): StudioSettings {
   return {
+    limitOverrides: {},
     aaUsePro: false,
     universalReasoningEfforts: true,
     defaultProviderScope: "global",
@@ -201,6 +265,7 @@ function sanitizeSettings(raw: unknown, fallback: StudioSettings): StudioSetting
   }
 
   return {
+    limitOverrides: sanitizeLimitOverrides(raw.limitOverrides),
     aaUsePro: typeof raw.aaUsePro === "boolean" ? raw.aaUsePro : fallback.aaUsePro,
     universalReasoningEfforts:
       typeof raw.universalReasoningEfforts === "boolean" ? raw.universalReasoningEfforts : fallback.universalReasoningEfforts,
@@ -452,11 +517,20 @@ export class StudioStore {
       // Do not overwrite persisted settings with the read-only fallback on a failed read.
       const current = this.backend ? sanitizeSettings(await this.backend.get(SETTINGS_KEY), this.defaults) : await this.getSettings();
       // aaMatches maps are never accepted from callers; only validated aaMatch / aaMatchBatch entries merge.
-      const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, ...rest } = patch ?? {};
-      if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs")) {
+      const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, limitOverride, ...rest } = patch ?? {};
+      if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs") || Object.hasOwn(rest, "limitOverrides")) {
         throw Object.assign(new Error("Update one provider or model at a time."), { code: "invalid_input" });
       }
       const aaMatches = { ...(current.aaMatches ?? {}) };
+      const limitOverrides = { ...(current.limitOverrides ?? {}) };
+      if (limitOverride !== undefined) {
+        const validated = validateLimitOverride(limitOverride);
+        if (Object.keys(validated.limits).length) limitOverrides[validated.key] = validated.limits;
+        else delete limitOverrides[validated.key];
+        if (Object.keys(limitOverrides).length > MAX_LIMIT_OVERRIDES) {
+          throw Object.assign(new Error("Token limit override limit reached."), { code: "invalid_input" });
+        }
+      }
       const pendingPatches: AAMatchPatch[] = [];
       if (aaMatch !== undefined) pendingPatches.push(validateAaMatch(aaMatch));
       if (aaMatchBatch !== undefined) {
@@ -483,6 +557,7 @@ export class StudioStore {
           providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
           hiddenProviderIDs: updateVisibility(current.hiddenProviderIDs, providerVisibility, "provider"),
           hiddenModelRefs: updateVisibility(current.hiddenModelRefs, modelVisibility, "model"),
+          limitOverrides,
           aaMatches,
         },
         this.defaults,
@@ -535,7 +610,9 @@ export class StudioStore {
     for (const [ref, value] of Object.entries(raw)) {
       if (!isRecord(value)) continue;
       const record = normalizeQuickTest(value, value.checkedAt);
-      if (record && ref === modelRef({ providerID: record.providerID, id: record.modelID })) entries.push([ref, record]);
+      if (!record || ref !== modelRef({ providerID: record.providerID, id: record.modelID })) continue;
+      const failures = readFailures(value.failures);
+      entries.push([ref, failures.length ? { ...record, failures } : record]);
     }
     entries.sort((a, b) => b[1].checkedAt - a[1].checkedAt);
     return Object.fromEntries(entries.slice(0, QUICK_TEST_LIMIT));
@@ -544,15 +621,28 @@ export class StudioStore {
   async saveQuickTest(input: unknown): Promise<QuickTestRecord> {
     return this.serialize(async () => {
       const record = normalizeQuickTest(input, Date.now());
-      if (!record) throw Object.assign(new Error("Invalid quick test result."), { code: "invalid_input" });
+      const raw = isRecord(input) ? input.diagnostic : undefined;
+      const diagnostic = isRecord(raw) ? projectDiagnostic(raw) : undefined;
+      const invalidDiagnostic = raw !== undefined && (!isRecord(raw) || !diagnostic || record?.status !== "error" ||
+        ["hint", "elapsedMs", "tag", "name", "reason", "causeName", "causeStatus"].some(k => Object.hasOwn(raw, k) && !Object.hasOwn(diagnostic, k)));
+      if (!record || invalidDiagnostic) {
+        throw Object.assign(new Error("Invalid quick test result."), { code: "invalid_input" });
+      }
       if (!this.backend) throw new Error("Persistent quick test storage unavailable");
       const records = await this.listQuickTests();
       const ref = modelRef({ providerID: record.providerID, id: record.modelID });
+      const previous = records[ref];
+      const failures = [...(previous?.failures ?? [])];
+      // Older clients only saved a timestamp and HTTP code. Keep that evidence,
+      // but never infer technical labels or duration for those tests.
+      if (previous?.status === "error" && !failures.length) failures.push(failureOf(previous));
+      if (record.status === "error") failures.unshift(failureOf(record, diagnostic));
+      const saved = failures.length ? { ...record, failures: failures.slice(0, FAILURE_LIMIT) } : record;
       delete records[ref];
       // Insert first so an update wins even when timestamps tie.
       const retained = Object.fromEntries(Object.entries(records).slice(0, QUICK_TEST_LIMIT - 1));
-      await this.backend.set(QUICK_TESTS_KEY, { [ref]: record, ...retained });
-      return record;
+      await this.backend.set(QUICK_TESTS_KEY, { [ref]: saved, ...retained });
+      return saved;
     });
   }
 

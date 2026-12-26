@@ -1,4 +1,43 @@
+import type { CatalogModel, TokenLimits } from "../shared/types.js";
+
 export interface ModelLimits { context?: number; input?: number; output?: number }
+
+export function overrideLimits(base: ModelLimits, provider?: TokenLimits, specific?: TokenLimits, tier?: number): ModelLimits {
+  const requested = { ...base, ...provider, ...specific };
+  // A manual window is not evidence of the upstream model's native capacity.
+  // Preserve the tier's reply headroom and never fill unknown output limits.
+  const context = tier ? Math.min(requested.context ?? tier, tier) : requested.context;
+  const input = requested.input;
+  const output = requested.output;
+  return {
+    ...(context ? { context } : {}),
+    ...(input ? { input: Math.min(input, context ?? input, tier && base.input ? base.input : input) } : {}),
+    ...(output ? { output: Math.min(output, context ?? output) } : {}),
+  };
+}
+
+export function applyCatalogLimits<T extends Pick<CatalogModel, "providerID" | "id" | "limit">>(
+  model: T,
+  overrides: Record<string, TokenLimits> = {},
+  tier?: number,
+): T {
+  const provider = overrides[JSON.stringify([model.providerID])];
+  const specific = overrides[JSON.stringify([model.providerID, model.id])];
+  if (!provider && !specific) return model;
+  const limits = overrideLimits(readLimits(model.limit), provider, specific, tier);
+  return {
+    ...model,
+    limit: {
+      ...model.limit,
+      context: limits.context ?? null,
+      input: limits.input ?? null,
+      output: limits.output ?? null,
+      ...(specific?.context !== undefined ? { contextSource: "Model override" } : provider?.context !== undefined ? { contextSource: "Provider override" } : {}),
+      ...(specific?.output !== undefined ? { outputSource: "Model override" } : provider?.output !== undefined ? { outputSource: "Provider override" } : {}),
+      ...(specific?.input !== undefined ? { inputSource: "Model override" } : provider?.input !== undefined ? { inputSource: "Provider override" } : {}),
+    },
+  };
+}
 
 function positive(...values: unknown[]): number | undefined {
   for (const value of values) {

@@ -165,6 +165,7 @@ function number(value: unknown): number | null {
 }
 
 export interface RawModelLike {
+  readonly type?: string;
   readonly modelID?: string;
   readonly id: string;
   readonly providerID: string;
@@ -294,6 +295,7 @@ export function normalizeModel(
   const catalog = readLimits({ limit: model.limit });
   const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);
   const context = options.configured?.context ?? api.context ?? catalog.context;
+  const inputLimit = options.configured?.input ?? api.input ?? catalog.input;
   const effectiveContext = tier ? Math.min(tier, context ?? tier, catalog.context ?? tier) : context;
   const outputLimit = options.configured?.output ?? api.output ?? catalog.output;
   const catalogSource = "OpenCode catalog/config (may include defaults)";
@@ -320,9 +322,11 @@ export function normalizeModel(
     price: { input, output, currency, source, unit: "per 1M tokens" },
     limit: {
       context: effectiveContext ?? null,
+      input: inputLimit ? Math.min(inputLimit, effectiveContext ?? inputLimit) : null,
       output: outputLimit ? Math.min(outputLimit, effectiveContext ?? outputLimit) : null,
       contextSource: tier && effectiveContext === tier ? "LiteRouter context tier" :
         options.configured?.context || !api.context ? catalogSource : "Provider API",
+      inputSource: options.configured?.input ? "OpenCode catalog/config" : !api.input ? catalogSource : "Provider API",
       outputSource: options.configured?.output || !api.output ? catalogSource : "Provider API",
     },
     variants: variantIds.map(clean),
@@ -372,6 +376,10 @@ export function compactCatalogModels(rows: readonly CatalogModel[]): Pick<
   };
   if (rows.some(row => row.missingFromProvider)) columns.missingFromProvider = rows.map(row => !!row.missingFromProvider);
   let hasMetadata = false;
+  if (rows.some(row => row.limit.input != null)) {
+    columns.limitInput = rows.map(row => row.limit.input ?? null);
+    columns.inputSource = rows.map(row => intern(limitSources, limitSourceIndex, row.limit.inputSource ?? row.limit.contextSource));
+  }
   const metadata: (Record<string, unknown> | null)[] = [];
   for (const row of rows) {
     columns.provider.push(intern(providers, providerIndex, row.providerID));

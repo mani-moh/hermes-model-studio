@@ -138,3 +138,26 @@ test('a failed tab stays isolated; copied diagnostics omit exception contents an
   assert.doesNotMatch(body.textContent, /failed to render/);
   assert.equal(calls.filter(c => c.input.method === 'catalog').length, 1);
 });
+
+test('model panel shows detailed diagnostics and copies only safe facts; table keeps the short status', async () => {
+  const { body, calls, results, press } = await studio(compact);
+  results.generateText = { ok:false, error:{ status:400, hint:'responses_api_required', reason:'InvalidRequest', detail:'private-fixture' } };
+  results.quickTestSave = { record:{ providerID:'p', modelID:'atlas', status:'error', httpStatus:400, checkedAt:12345,
+    failures:[{ checkedAt:12345, httpStatus:400, reason:'InvalidRequest', hint:'responses_api_required', elapsedMs:73 }] } };
+  await press('Quick test atlas');
+  await new Promise(setImmediate);
+  const row = elements(body).find(n => n.localName === 'tr' && n.textContent.includes('atlas'));
+  assert.match(row.textContent, /✕ 400/);
+  assert.doesNotMatch(row.textContent, /InvalidRequest|Next step:|private-fixture/);
+  await click(row);
+  const panel = byLabel(body, 'Model inspector');
+  assert.match(panel.textContent, /Endpoint mismatch/);
+  assert.match(panel.textContent, /Elapsed: 73 ms/);
+  assert.match(panel.textContent, /Next step:.*Responses API/);
+  await press('Copy error log');
+  const copy = calls.find(c => c.method === 'copy').input.text;
+  assert.match(copy, /p\/atlas/);
+  assert.match(copy, /InvalidRequest/);
+  assert.doesNotMatch(JSON.stringify(calls), /private-fixture/);
+  assert.equal(calls.filter(c => c.input.method === 'generateText').length, 1);
+});

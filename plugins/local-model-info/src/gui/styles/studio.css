@@ -1,5 +1,15 @@
 /* OpenCode Model Studio — uses OpenCode Desktop 2.5.1 --v2-* design tokens
    with light-dark() fallbacks for standalone browser harness & theme parity. */
+.ms-limit-editor { margin: 6px 0; }
+.ms-limit-popover {
+  display: grid; gap: 8px; padding: 12px; margin-top: 6px; max-width: 380px;
+  white-space: normal; border: 1px solid var(--ms-border); border-radius: 8px; background: var(--ms-bg-elevated);
+}
+.ms-limit-title { font-weight: 600; }
+.ms-limit-field, .ms-limit-popover .ms-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ms-limit-field { justify-content: space-between; font-size: 12px; }
+.ms-limit-field .ms-input { width: min(100%, 130px); min-width: 0; }
+.ms-limit-note { font-size: 12px; color: var(--ms-muted); line-height: 1.45; }
 
 .ms-root,
 dialog.ms-studio-dialog {
@@ -962,6 +972,62 @@ th[aria-sort="descending"] .ms-sort-icon {
   margin-block: 4px;
   white-space: normal;
   line-height: 1.35;
+}
+
+.ms-quick-test-panel {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ms-test-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 10px 6px;
+}
+
+.ms-test-failure {
+  border-top: 1px solid var(--ms-border);
+}
+
+.ms-test-failure summary {
+  padding-block: 7px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.ms-test-failure summary::marker {
+  color: var(--ms-danger-fg);
+}
+
+.ms-test-failure summary:focus-visible {
+  outline: 2px solid var(--ms-focus);
+}
+
+.ms-test-failure summary span {
+  display: block;
+  color: var(--ms-muted);
+  font-size: 11px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.ms-test-failure p,
+.ms-test-failure ul {
+  margin: 0 0 8px;
+}
+
+.ms-test-failure ul {
+  list-style: none;
+  padding: 6px 8px;
+  background: var(--ms-bg-layer);
+  border-radius: 6px;
+  font-family: var(--ms-font-mono);
+  font-size: 11.5px;
 }
 
 /* Inspector Drawer */

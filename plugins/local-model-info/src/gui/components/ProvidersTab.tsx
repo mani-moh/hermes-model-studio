@@ -3,6 +3,7 @@ import type { Context } from "@opencode/plugin/gui";
 import { classifyBridgeStatus, classifyProviderHealth } from "../../shared/provider-status.js";
 import type { ConfigScope, LoopbackBridgeStatus, ManagedProviderInfo, ProviderApiKeyHealth, ProviderApiMode, ProviderKeyRotationMode, ProviderTestResult } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
+import { LimitEditor } from "./LimitEditor.js";
 
 function keyHealthBadge(health: ProviderApiKeyHealth | undefined): { readonly label: string; readonly cls: string } | null {
   if (!health) return null;
@@ -656,6 +657,7 @@ export function ProvidersTab(props: {
                             <span style={{ "font-size": "11px", color: "var(--ms-faint)", "font-family": "var(--ms-font-mono)" }}>
                               {p.id}
                             </span>
+                            <LimitEditor store={props.store} providerID={p.id} label={p.name} />
                             <Show when={(p.apiKeys?.length ?? 0) > 1}>
                               <div style={{ display: "flex", "align-items": "center", gap: "6px", "margin-top": "4px" }}>
                                 <select
@@ -818,7 +820,7 @@ export function ProvidersTab(props: {
                 <Show when={filterKind() === "all"}>
                   <For each={otherProviders()}>{(id) => (
                     <tr class="ms-row" data-provider-id={id}>
-                      <td title={id}>{id}</td>
+                      <td title={id}>{id}<LimitEditor store={props.store} providerID={id} label={id} /></td>
                       <td class="ms-col-hide-sm" />
                       <td colSpan={2}>{hidden().has(id) ? "Hidden in Studio" : "Catalog only"}</td>
                       <td class="ms-col-hide-sm" />

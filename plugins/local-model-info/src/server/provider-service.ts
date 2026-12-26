@@ -1,7 +1,8 @@
-import { cappedLimits, readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
+import { applyCatalogLimits, cappedLimits, overrideLimits, readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
+import { createCliStatusReader } from "./cli-provider.js";
 import { createHash } from "node:crypto";
 import { reconcileInventory, type ModelInventory } from "./inventory-reconciliation.js";
-import { isEndpointMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
+import { cliEndpointPackage, isCliEndpointMode, isEndpointMode, packageCliMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -173,7 +174,9 @@ export function createProviderService(
   options: PluginOptionsSnapshot,
   store: StudioStore,
   emitEvent?: (name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>) => void,
+  cliHookAvailable = false,
 ) {
+  const readCliStatus = createCliStatusReader();
   const inventory = new Map<string, InventoryEntry>();
   const metadataCache = new Map<string, CachedProviderMeta>();
   const inventoryCachePath = path.join(
@@ -265,9 +268,11 @@ export function createProviderService(
   // provider/config mutation bypass or clear it.
   const catalogCache = new Map<string, { readonly time: number; readonly result: CatalogResponse | CompactCatalogResponse }>();
   const CATALOG_CACHE_TTL = 5_000;
+  let catalogRevision = 0;
   let providersCache: { readonly time: number; readonly result: ProvidersListResponse } | undefined;
   const PROVIDERS_CACHE_TTL = 3_000;
   function invalidateCatalogCache(): void {
+    catalogRevision++;
     catalogCache.clear();
   }
   function invalidateProvidersCache(): void {
@@ -286,6 +291,7 @@ export function createProviderService(
   let cachedUniversalEfforts = true;
   let cachedDisplayStyle: "slug" | "name" = options.displayStyle;
   let cachedDiscoverOverrides: Record<string, boolean> = {};
+  let cachedLimitOverrides: Record<string, import("../shared/types.js").TokenLimits> = {};
   let cachedModelEndpoints: Record<string, ModelEndpointMode> = {};
   const configuredLimits = new Map<string, ModelLimits>();
   const configuredModelPackages = new Map<string, string>();
@@ -298,12 +304,16 @@ export function createProviderService(
     const hint = entry?.source === candidates.get(model.providerID)?.source ?
       entry?.models.find(item => item.id === model.id)?.endpoint : undefined;
     const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
+    const selectedCli = packageCliMode(model.package);
+    const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
     return {
       mode,
-      effective: packageProtocol(model.package ?? providerPackage) ?? null,
+      effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
       detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
-      editable: packageProtocol(providerPackage) !== undefined && packageProtocol(model.package ?? providerPackage) !== undefined,
+      editable: packageProtocol(providerPackage) !== undefined && packageProtocol(originalPackage) !== undefined,
+      supportsCli: cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
+        (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text")),
     };
   }
 
@@ -323,10 +333,11 @@ export function createProviderService(
         const override = cachedModelEndpoints[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
         const info = endpointInfo({ providerID: input.providerID, id: input.modelID }, provider.package, configured);
         const effective = override === "auto" ? (configured ? packageProtocol(configured) : info.detected ?? info.effective)
-          : override === "provider-default" ? info.effective : override;
-        return { ...info, effective: effective ?? null };
+          : override === "provider-default" ? info.effective : isCliEndpointMode(override) ? null : override;
+        return { ...info, supportsCli: false, effective: effective ?? null };
       }
-      return endpointInfo(model, provider.package);
+      const info = endpointInfo(model, provider.package);
+      return info.supportsCli ? { ...info, cli: await readCliStatus() } : info;
     } catch {
       return fallback;
     }
@@ -343,7 +354,12 @@ export function createProviderService(
       ]);
       const model = models.find((item: RawModelLike) => item.providerID === input.providerID && item.id === input.modelID);
       const provider = providers.find((item: any) => item.id === input.providerID);
-      if (!model || !provider || !endpointInfo(model, provider.package).editable || !host.model?.reload) {
+      const info = model && provider ? endpointInfo(model, provider.package) : undefined;
+      if (isCliEndpointMode(input.mode) && !info?.supportsCli) {
+        return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
+      }
+      const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
+      if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {
         return { ok: false, message: "Endpoint switching is available for configured OpenAI-compatible text models only." };
       }
       if (input.mode === "anthropic-messages") {
@@ -367,10 +383,13 @@ export function createProviderService(
     readonly universalReasoningEfforts: boolean;
     readonly displayStyle: "slug" | "name";
     readonly providerDiscoverOverrides: Record<string, boolean>;
+    readonly limitOverrides?: Record<string, import("../shared/types.js").TokenLimits>;
   }) {
     cachedUniversalEfforts = settings.universalReasoningEfforts;
     cachedDisplayStyle = settings.displayStyle;
     cachedDiscoverOverrides = settings.providerDiscoverOverrides;
+    if (JSON.stringify(cachedLimitOverrides) !== JSON.stringify(settings.limitOverrides ?? {})) invalidateCatalogCache();
+    cachedLimitOverrides = settings.limitOverrides ?? {};
   }
 
   function effectiveDiscoverOption(id: string): boolean | undefined {
@@ -596,8 +615,23 @@ export function createProviderService(
         if (tier) editor.update(model.providerID, model.id, (draft: any) => {
           draft.limit = cappedLimits(tier, configuredLimits.get(ref) ?? {}, readLimits(draft));
         });
+        const providerLimitOverride = cachedLimitOverrides[JSON.stringify([model.providerID])];
+        const modelLimitOverride = cachedLimitOverrides[ref];
+        if (providerLimitOverride || modelLimitOverride) editor.update(model.providerID, model.id, (draft: any) => {
+          const effective = overrideLimits(readLimits(draft), providerLimitOverride, modelLimitOverride, tier);
+          draft.limit = { ...draft.limit, ...effective };
+        });
         if (typeof configuredPackage === "string") configuredModelPackages.set(JSON.stringify([model.providerID, model.id]), configuredPackage);
         const info = endpointInfo(model, providerPackage, configuredPackage);
+        if (isCliEndpointMode(info.mode)) {
+          // A saved CLI preference must never silently fall back to HTTP after a host downgrade.
+          const cliPackage = cliEndpointPackage(info.mode);
+          editor.update(model.providerID, model.id, (draft: any) => {
+            if (info.supportsCli) draft.package = cliPackage;
+            else draft.enabled = false;
+          });
+          continue;
+        }
         if (!info.editable) continue;
         const protocol = info.mode === "responses" || info.mode === "chat-completions" ? info.mode :
           info.mode === "auto" && !configuredPackage ? info.detected : null;
@@ -680,6 +714,7 @@ export function createProviderService(
       checkpoint(signal);
       await host.model?.reload?.();
       checkpoint(signal);
+      invalidateCatalogCache();
     });
   }
 
@@ -2150,9 +2185,11 @@ export function createProviderService(
           secretList,
           { skipSelectionKey: input.compact, configured: configuredLimits.get(ref) },
         );
+        const tier = tierBudget(model.modelID ?? model.id, model.providerID, providerByID.get(model.providerID)?.settings?.baseURL);
+        const limited = applyCatalogLimits(row, cachedLimitOverrides, tier);
         return withdrawn.has(ref) ||
           missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id))
-          ? { ...row, missingFromProvider: true } : row;
+          ? { ...limited, missingFromProvider: true } : limited;
       });
 
     let usage: unknown = null;
@@ -2204,8 +2241,9 @@ export function createProviderService(
         const cacheKey = input.compact ? "compact" : "full";
         const cached = catalogCache.get(cacheKey);
         if (cached && Date.now() - cached.time < CATALOG_CACHE_TTL) return Promise.resolve(cached.result);
+        const revision = catalogRevision;
         return buildCatalog(input, callerSignal).then((result) => {
-          catalogCache.set(cacheKey, { time: Date.now(), result });
+          if (revision === catalogRevision) catalogCache.set(cacheKey, { time: Date.now(), result });
           return result;
         });
       }

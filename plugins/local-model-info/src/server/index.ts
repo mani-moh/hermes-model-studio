@@ -1,8 +1,12 @@
 import type { ConfigScope, ProviderApiMode, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
 import { StudioRpc, rpc } from "../shared/rpc.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
+import { ERROR_LABELS } from "../shared/quick-test.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
 import { createProviderService } from "./provider-service.js";
+import { createCliLanguageModel } from "./cli-provider.js";
+import { packageCliMode } from "../shared/endpoints.js";
+import type { Plugin } from "@opencode/plugin";
 import { limitHttpHistory, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
@@ -81,12 +85,7 @@ const ERROR_DETAILS: Record<string, string> = {
   unsupported_parameter: "Unsupported parameter in the generation request. Check the provider's supported settings.",
 };
 
-const SAFE_ERROR_LABELS = new Set([
-  "Error", "TypeError", "AbortError", "TimeoutError", "ClientError", "AIError",
-  "ModelNotFoundError", "ProviderNotFoundError", "UnsupportedModelError",
-  "Generate.ModelNotFoundError", "Generate.ProviderNotFoundError", "Generate.UnsupportedModelError",
-  "InvalidRequest", "Transport", "provider",
-]);
+const SAFE_ERROR_LABELS = new Set(ERROR_LABELS);
 
 function httpStatus(value: unknown): number | undefined {
   if (typeof value !== "number" && !(typeof value === "string" && /^\d{3}$/.test(value))) return undefined;
@@ -196,9 +195,16 @@ const plugin = {
 
     let emitRpcEvent: ((name: "catalogUpdated" | "providersUpdated" | "verificationUpdated" | "settingsUpdated" | "modelEndpointUpdated", data: Record<string, unknown>) => void) | undefined;
 
+    const aisdk = (ctx as Partial<Plugin.Context>).aisdk;
+    const cliHook = await aisdk?.hook("sdk", (event) => {
+      const mode = packageCliMode(event.model.package) ?? packageCliMode(event.package);
+      if (!mode) return;
+      const languageModel = (id?: string) => createCliLanguageModel(mode, id ?? event.model.modelID ?? event.model.id, lifetime.signal);
+      event.sdk = Object.assign(languageModel, { languageModel });
+    });
     const service = createProviderService(ctx, options, store, (name, data) => {
       emitRpcEvent?.(name, data);
-    });
+    }, Boolean(aisdk));
 
     const initialSettings = await store.getSettings();
     service.syncSettingsCache(initialSettings);
@@ -482,7 +488,8 @@ const plugin = {
         if (
           prev.universalReasoningEfforts !== next.universalReasoningEfforts ||
           prev.displayStyle !== next.displayStyle ||
-          JSON.stringify(prev.providerDiscoverOverrides) !== JSON.stringify(next.providerDiscoverOverrides)
+          JSON.stringify(prev.providerDiscoverOverrides) !== JSON.stringify(next.providerDiscoverOverrides) ||
+          JSON.stringify(prev.limitOverrides ?? {}) !== JSON.stringify(next.limitOverrides ?? {})
         ) {
           await service.reloadHost();
           emitRpcEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
@@ -505,6 +512,7 @@ const plugin = {
 
     return async () => {
       lifetime.abort();
+      await cliHook?.dispose?.();
       await service.dispose();
     };
   },

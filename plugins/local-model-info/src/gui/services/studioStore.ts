@@ -543,6 +543,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         JSON.stringify(patch.providerDiscoverOverrides) !== JSON.stringify(prev.providerDiscoverOverrides))
     ) {
       void loadCatalog(false, false, true);
+    } else if (patch.limitOverride && JSON.stringify(res?.limitOverrides ?? {}) !== JSON.stringify(prev.limitOverrides ?? {})) {
+      await loadCatalog(false, true, true);
     }
     return res ?? settings();
   }
@@ -1135,6 +1137,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       unsubs.push(client.events.on("verificationUpdated", () => void loadVerifications()));
       unsubs.push(client.events.on("settingsUpdated", () => {
         const previousOverrides = JSON.stringify(settings().providerDiscoverOverrides);
+        const previousLimits = JSON.stringify(settings().limitOverrides ?? {});
         const localUpdate = settingsUpdatesInFlight > 0;
         void loadSettings(true).then(() => {
           if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
@@ -1143,6 +1146,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
             // Providers tab keeps stale explicit/auto labels after an
             // external override change (e.g. bulk-enable via RPC).
             void loadProviders(true);
+          } else if (!localUpdate && JSON.stringify(settings().limitOverrides ?? {}) !== previousLimits) {
+            void loadCatalog(false, true, true);
           }
         });
       }));

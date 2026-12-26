@@ -1,4 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { ERROR_HINTS, ERROR_LABELS } from "./quick-test.js";
 
 // Legacy 4-method RPC contract preserved unchanged for external consumers and contract tests.
 export const rpc = {
@@ -89,7 +90,7 @@ export const StudioRpc = Rpc.define({
         properties: {
           providerID: { type: "string", minLength: 1, maxLength: 128 },
           modelID: { type: "string", minLength: 1, maxLength: 1024 },
-          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages"] },
+          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"] },
         },
         required: ["providerID", "modelID", "mode"],
         additionalProperties: false,
@@ -382,6 +383,19 @@ export const StudioRpc = Rpc.define({
           estimated: { type: "boolean" },
           httpStatus: { type: "number" },
           timeout: { type: "boolean" },
+          diagnostic: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              hint: { type: "string", enum: ERROR_HINTS },
+              tag: { type: "string", enum: ERROR_LABELS },
+              name: { type: "string", enum: ERROR_LABELS },
+              reason: { type: "string", enum: ERROR_LABELS },
+              causeName: { type: "string", enum: ERROR_LABELS },
+              causeStatus: { type: "integer", minimum: 100, maximum: 599 },
+              elapsedMs: { type: "integer", minimum: 0, maximum: 86400000 },
+            },
+          },
         },
         required: ["providerID", "modelID", "status"],
         additionalProperties: false,
@@ -401,6 +415,24 @@ export const StudioRpc = Rpc.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          limitOverride: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              limits: {
+                type: "object",
+                properties: {
+                  context: { type: "integer", minimum: 1, maximum: 100000000 },
+                  input: { type: "integer", minimum: 1, maximum: 100000000 },
+                  output: { type: "integer", minimum: 1, maximum: 100000000 },
+                },
+                additionalProperties: false,
+              },
+            },
+            required: ["providerID", "limits"],
+            additionalProperties: false,
+          },
           providerVisibility: {
             type: "object",
             properties: {

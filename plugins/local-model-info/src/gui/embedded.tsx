@@ -60,8 +60,10 @@ function decodeCompactCatalog(payload: any): any {
       },
       limit: {
         context: columns.limitContext?.[index] ?? null,
+        input: columns.limitInput?.[index] ?? null,
         output: columns.limitOutput?.[index] ?? null,
         contextSource: limitSources[columns.contextSource?.[index]] || "",
+        inputSource: limitSources[columns.inputSource?.[index]] || "",
         outputSource: limitSources[columns.outputSource?.[index]] || "",
       },
       variants: Array.isArray(variants[columns.variants?.[index]]) ? variants[columns.variants[index]] : [],
@@ -381,4 +383,3 @@ if (initialHost) {
 }).catch(() => {
   document.body.textContent = "Model Studio could not connect to OpenCode.";
 });
-

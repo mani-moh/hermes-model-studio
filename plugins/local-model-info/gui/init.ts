@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import { EMBED_SCRIPT } from "./embed.js";
+import { summarizeQuickTest } from "../src/shared/quick-test.js";
 import { DEFAULT_BENCHMARK, buildAAIndex, matchAnalysis, metrics, modelRef, toCSV } from "../src/shared/explorer.js";
 import { extractFailureReason, runVerificationCheck } from "../src/gui/services/detector.js";
 import { runCcfpCheck } from "../src/gui/services/ccfpDetector.js";
@@ -14,6 +15,7 @@ declare const module: { exports: unknown };
 type AnyRecord = Record<string, any>;
 
 type CatalogModel = {
+  missingFromProvider?: boolean;
   providerID: string;
   id: string;
   name?: string;
@@ -107,6 +109,7 @@ function normalizeModel(raw: any): CatalogModel | null {
   const name = typeof raw?.name === "string" ? raw.name : undefined;
   const provider = typeof raw?.provider === "string" ? raw.provider : typeof raw?.providerName === "string" ? raw.providerName : undefined;
   const normalized: CatalogModel = {
+    ...(raw.missingFromProvider === true ? { missingFromProvider: true } : {}),
     providerID,
     id,
     ...(name ? { name } : {}),
@@ -165,12 +168,15 @@ function decodeCompactCatalog(payload: any): AnyRecord {
     };
     const limit = {
       context: columns.limitContext?.[index] ?? null,
+      input: columns.limitInput?.[index] ?? null,
       output: columns.limitOutput?.[index] ?? null,
       contextSource: limitSources[columns.contextSource?.[index]] || "",
+      inputSource: limitSources[columns.inputSource?.[index]] || "",
       outputSource: limitSources[columns.outputSource?.[index]] || "",
     };
     const metadata = metadataRows ? metadataRows[index] ?? null : null;
     const model: CatalogModel = {
+      ...(columns.missingFromProvider?.[index] === true ? { missingFromProvider: true } : {}),
       providerID,
       id,
       name,
@@ -239,6 +245,11 @@ module.exports = plugin.defineWindow((ctx) => {
   let recentRefs: string[] = [];
   let quickTestRef = "";
   let quickTestMessage = "";
+  const quickSummaries = new Map<string, string>();
+  function quickLabel(row: AnyRecord): string {
+    if (row.status === "error") return row.httpStatus ? `HTTP ${row.httpStatus}` : "Failed";
+    return typeof row.tokensPerSecond === "number" ? `${row.estimated ? "~" : ""}${Math.round(row.tokensPerSecond)} t/s` : "OK";
+  }
   let modelRowActionVersion = 0;
   let providerScope = "global";
   let providerMode = "auto";
@@ -484,6 +495,12 @@ module.exports = plugin.defineWindow((ctx) => {
     return Array.isArray(rows) ? rows.map(normalizeModel).filter(Boolean) as CatalogModel[] : [];
   }
 
+  function visibleRows(rows: CatalogModel[]): CatalogModel[] {
+    const providers = new Set(state.settings?.hiddenProviderIDs || []);
+    const refs = new Set(state.settings?.hiddenModelRefs || []);
+    return rows.filter(row => !row.missingFromProvider && !providers.has(row.providerID) && (!refs.size || !refs.has(modelRef(row))));
+  }
+
   function catalogModels(): CatalogModel[] {
     const remoteRows = Array.isArray(state.catalog?.models) ? state.catalog.models : null;
     const hostRows = remoteRows ? null : typeof Models?.List === "function" ? Models.List() : [];
@@ -492,7 +509,7 @@ module.exports = plugin.defineWindow((ctx) => {
       : `host:${hostCatalogVersion}:${Array.isArray(hostRows) ? hostRows.length : 0}`;
     if (key === normalizedCatalogKey) return normalizedCatalog;
     const rows = remoteRows ?? hostRows;
-    normalizedCatalog = Array.isArray(rows) ? rows.map(normalizeModel).filter(Boolean) as CatalogModel[] : [];
+    normalizedCatalog = Array.isArray(rows) ? visibleRows(rows.map(normalizeModel).filter(Boolean) as CatalogModel[]) : [];
     const analysisRows = Array.isArray(state.analysis?.models) ? state.analysis.models : [];
     if (analysisRows.length && normalizedCatalog.length) {
       const index = buildAAIndex(analysisRows as any);
@@ -600,7 +617,8 @@ module.exports = plugin.defineWindow((ctx) => {
         if (compact) {
           // The compact payload is already normalized and search-indexed; adopt
           // it directly instead of materializing a second copy of every row.
-          normalizedCatalog = catalog.models;
+          normalizedCatalog = visibleRows(catalog.models);
+          normalizedCatalogNameSorted = [...normalizedCatalog].sort((a, b) => cmpStr(a.name || a.id, b.name || b.id));
           normalizedCatalogIndex = new Map(normalizedCatalog.map((model) => [`${model.providerID}\0${model.id}`, model]));
            normalizedCatalogKey = `rpc:${state.catalogVersion}:aa:${state.analysisVersion}`;
           filteredCatalogKey = "";
@@ -706,6 +724,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!serverAvailable()) return;
     try {
       state.settings = await rpc("settingsGet", {}, directory);
+      normalizedCatalogKey = "";
+      filteredCatalogKey = "";
+      modelRowActionVersion++;
+      changed.Fire();
       if (state.settings?.defaultProviderScope === "project" || state.settings?.defaultProviderScope === "global") providerScope = state.settings.defaultProviderScope;
     } catch (error) {
       state.error = errorText(error);
@@ -714,6 +736,13 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function loadVerifications(directory: string): Promise<void> {
+    if (serverAvailable()) void rpc("quickTestList", {}, directory).then(result => {
+      for (const [ref, row] of Object.entries(result?.records || {})) {
+        if (!quickSummaries.has(ref) && row) quickSummaries.set(ref, quickLabel(row as AnyRecord));
+      }
+      modelRowActionVersion++;
+      changed.Fire();
+    }).catch(() => {});
     if (!serverAvailable()) return;
     try {
       const [response, bank] = await Promise.all([
@@ -911,19 +940,24 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function quickTestModel(model: CatalogModel, directory: string): Promise<void> {
-    if (quickTestRef) return;
+    if (quickTestRef || model.missingFromProvider) return;
     quickTestRef = modelRef(model);
     quickTestMessage = "Testing…";
     changed.Fire();
+    const started = Date.now();
+    const result = await rpc("generateText", { prompt: "Reply with exactly OK.", maxOutputTokens: 12, model: { providerID: model.providerID, id: model.id } }, directory).catch(() => null);
+    const summary = summarizeQuickTest({ providerID: model.providerID, modelID: model.id }, result, started);
+    let label = quickLabel(summary);
     try {
-      const result = await rpc("generateText", { prompt: "Reply with exactly OK.", maxOutputTokens: 12, model: { providerID: model.providerID, id: model.id } }, directory);
-      quickTestMessage = result?.ok === false
-        ? `Quick test failed: ${result?.error?.detail || result?.error?.message || "provider did not respond"}`
-        : `Quick test complete${typeof result?.text === "string" ? ` · ${result.text.slice(0, 80)}` : ""}.`;
-    } catch (error) {
-      quickTestMessage = `Quick test failed: ${errorText(error)}`;
+      const saved = await rpc("quickTestSave", summary, directory);
+      if (!saved?.record) label += " (not saved)";
+    } catch {
+      label += " (not saved)";
     } finally {
+      quickSummaries.set(quickTestRef, label);
+      quickTestMessage = `Quick test ${summary.status === "error" ? "failed" : "complete"}: ${label}`;
       quickTestRef = "";
+      modelRowActionVersion++;
       changed.Fire();
     }
   }
@@ -1158,6 +1192,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.button({ text: isCompared ? "Compared" : "Compare", variant: isCompared ? "neutral" : "ghost", disabled: !isCompared && comparedRefs.size >= 4, onPress: () => toggleCompare(model) }),
       ui.button({ text: "Details", variant: "ghost", onPress: () => focusModel(model) }),
       ui.button({ text: quickTestRef === ref ? "Testing…" : "Test", variant: "ghost", loading: quickTestRef === ref, disabled: Boolean(quickTestRef), onPress: () => void quickTestModel(model, directory) }),
+      quickSummaries.has(ref) ? ui.text(quickSummaries.get(ref)!, { size: 11, color: "text-weak" }) : null,
       ui.button({ text: "Check", variant: "ghost", disabled: state.checking, onPress: () => void verifySelected(directory, model) }),
       ui.button({
         text: isSelected ? "Selected" : "Use model",
@@ -1297,12 +1332,18 @@ module.exports = plugin.defineWindow((ctx) => {
         endpoint ? ui.row({ gap: 8, align: "center" }, [
           ui.select({
             value: endpoint.mode || "auto",
-            disabled: !endpoint.editable,
+            disabled: !endpoint.editable && !endpoint.supportsCli && endpoint.mode !== "codex-cli" && endpoint.mode !== "claude-cli",
             options: [
-              { value: "provider-default", label: "Provider default" },
               { value: "auto", label: "Automatic (metadata)" },
-              { value: "responses", label: "Responses API" },
-              { value: "chat-completions", label: "Chat Completions" },
+              ...(endpoint.editable ? [
+                { value: "provider-default", label: "Provider default" },
+                { value: "responses", label: "Responses API" },
+                { value: "chat-completions", label: "Chat Completions" },
+              ] : []),
+              ...(endpoint.supportsCli ? [
+                { value: "codex-cli", label: "Codex CLI (host, text only)" },
+                { value: "claude-cli", label: "Claude Code CLI (host, text only)" },
+              ] : []),
             ],
              onChange: (event: any) => { if (inspected && event.value) void setModelEndpoint(inspected, event.value, directoryFor(props)); },
           }),

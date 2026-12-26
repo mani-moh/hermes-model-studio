@@ -1,10 +1,10 @@
+import { describeFailure, failureOf, FAILURE_LIMIT, summarizeQuickTest } from "../../shared/quick-test.js";
 import { createStore, reconcile } from "solid-js/store";
 import { modelRef } from "../../shared/explorer.js";
-import type { CatalogModel, QuickTestRecord } from "../../shared/types.js";
+import type { CatalogModel, QuickTestInput, QuickTestRecord } from "../../shared/types.js";
 
 // Allow the bridge's 240s provider deadline plus startup and transport overhead.
 const QUICK_TEST_TIMEOUT_MS = 270_000;
-type Summary = Omit<QuickTestRecord, "checkedAt">;
 type Result = {
   status: "running" | "success" | "error";
   text?: string;
@@ -12,10 +12,13 @@ type Result = {
   tokensPerSecond?: number;
   httpStatus?: number;
   unsaved?: boolean;
+  failures?: readonly ReturnType<typeof describeFailure>[];
 };
 
 function display(record: QuickTestRecord): Result {
   const { status, checkedAt, tokensPerSecond, httpStatus } = record;
+  const history = record.failures?.length ? record.failures : status === "error" ? [failureOf(record)] : [];
+  const failures = history.slice(0, FAILURE_LIMIT).map(describeFailure);
   let text: string;
   if (status === "success") {
     text = [record.completionTokens != null && `${record.completionTokens} ${record.estimated ? "estimated " : ""}tokens`,
@@ -23,11 +26,9 @@ function display(record: QuickTestRecord): Result {
   } else if (record.timeout) {
     text = `Timed out after ${QUICK_TEST_TIMEOUT_MS / 1000}s. No fallback model was tried.`;
   } else {
-    const detail = httpStatus === 401 || httpStatus === 403 ? "Provider authentication failed. Check its local credentials."
-      : httpStatus === 429 ? "Rate limit reached." : "The selected model did not complete the quick test.";
-    text = (httpStatus ? `HTTP ${httpStatus}: ` : "") + detail;
+    text = (httpStatus ? `HTTP ${httpStatus}: ` : "") + failures[0].detail;
   }
-  return { status, text, checkedAt, tokensPerSecond, httpStatus };
+  return { status, text, checkedAt, tokensPerSecond, httpStatus, failures };
 }
 
 export function createQuickTests(client: any, directory: string, lifetime: AbortSignal) {
@@ -50,31 +51,23 @@ export function createQuickTests(client: any, directory: string, lifetime: Abort
   async function runQuickTest(model: CatalogModel) {
     const ref = modelRef(model);
     if (model.missingFromProvider || lifetime.aborted || quickTestResults[ref]?.status === "running") return;
-    setResults(ref, reconcile({ status: "running" } as Result));
+    const earlier = [...(quickTestResults[ref]?.failures ?? [])];
+    setResults(ref, { status: "running", failures: earlier });
     const target = { providerID: model.providerID, modelID: model.id };
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), QUICK_TEST_TIMEOUT_MS);
     const started = Date.now();
-    let summary: Summary;
+    let summary: QuickTestInput;
     try {
       const response = await client.generateText({
         prompt: "Reply with exactly OK.", maxOutputTokens: 12,
         model: { providerID: model.providerID, id: model.id },
       }, { ...options, signal: AbortSignal.any([timeout.signal, lifetime]) });
-      if (response?.ok === true && typeof response.text === "string" && response.text.trim()) {
-        const metrics = response.metrics;
-        const counted = Number.isSafeInteger(metrics?.completionTokens) && metrics.completionTokens >= 0;
-        const completionTokens = counted ? metrics.completionTokens : Math.max(1, Math.ceil(response.text.length / 4));
-        const tokensPerSecond = Number.isFinite(metrics?.tokensPerSecond) && metrics.tokensPerSecond >= 0
-          ? metrics.tokensPerSecond : completionTokens * 1000 / Math.max(1, Date.now() - started);
-        summary = { ...target, status: "success", completionTokens, tokensPerSecond,
-          estimated: !counted || metrics?.tokenCountSource === "estimated" };
-      } else {
-        const code = response?.error?.status;
-        summary = { ...target, status: "error", ...(Number.isInteger(code) && code >= 100 && code <= 599 ? { httpStatus: code } : {}) };
-      }
+      summary = summarizeQuickTest(target, response, started);
     } catch {
-      summary = { ...target, status: "error", timeout: timeout.signal.aborted };
+      const timedOut = timeout.signal.aborted || Date.now() - started >= QUICK_TEST_TIMEOUT_MS;
+      summary = { ...target, status: "error", timeout: timedOut,
+        diagnostic: { hint: timedOut ? "timeout" : "transport", elapsedMs: Math.max(0, Date.now() - started) } };
     } finally {
       clearTimeout(timer);
     }
@@ -84,7 +77,10 @@ export function createQuickTests(client: any, directory: string, lifetime: Abort
       if (!record?.checkedAt) throw new Error("Save failed");
       setResults(ref, reconcile(display(record)));
     } catch {
-      setResults(ref, reconcile({ ...display({ ...summary, checkedAt: Date.now() }), unsaved: true }));
+      const local = { ...summary, checkedAt: Date.now() };
+      const latest = summary.status === "error" ? [failureOf(local, summary.diagnostic)] : [];
+      const result = display({ ...local, failures: latest });
+      setResults(ref, reconcile({ ...result, failures: [...(result.failures ?? []), ...earlier].slice(0, FAILURE_LIMIT), unsaved: true }));
     }
   }
   return { quickTestResults, loadQuickTests, runQuickTest };

@@ -3,12 +3,13 @@ import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gu
 import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, formatBenchmarkLabel, metrics, modelRef } from "../../shared/explorer.js";
 import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
-import type { ModelEndpointMode } from "../../shared/endpoints.js";
+import { isCliEndpointMode, type ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
 import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 import { CcfpBadge, StyleBadge, VerificationBadge } from "./VerificationBadge.js";
+import { LimitEditor } from "./LimitEditor.js";
 
 export function ModelInspector(props: {
   readonly ctx: Context;
@@ -44,7 +45,7 @@ export function ModelInspector(props: {
   });
   const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
     props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
-  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : "Unknown";
+  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
 
   const ref = () => modelRef(props.model);
   const hidden = () => props.store.settings().hiddenModelRefs?.includes(ref()) ?? false;
@@ -403,17 +404,60 @@ export function ModelInspector(props: {
               </button>
             </Show>
           </div>
-          <Show when={props.store.quickTestResults[ref()]}>
-            {(result) => (
-              <div style={{ "overflow-wrap": "anywhere" }}>
-                <strong>Quick test: {result().status === "running" ? "Running…" : result().status === "success" ? "Passed" : "Failed"}</strong>
-                <div>{result().text}</div>
-                <Show when={result().checkedAt}>
-                  {(time) => <div class="ms-muted">Last checked: {new Date(time()).toLocaleString()}</div>}
-                </Show>
-                <Show when={result().unsaved}><div class="ms-muted">Result not saved.</div></Show>
-              </div>
-            )}
+          <Show when={props.store.quickTestResults[ref()]} keyed>
+            {(result) => {
+              const failures = createMemo(() => result.failures?.slice(0, 5) ?? []);
+              const [copyStatus, setCopyStatus] = createSignal("");
+              async function copyLog() {
+                // Only include the store's diagnostic fields, never the raw response.
+                const line = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ").trim();
+                const log = [
+                  `Quick test error log: ${line(props.model.providerID)}/${line(props.model.id)}`,
+                  ...failures().map((entry) => [
+                    `${new Date(entry.checkedAt).toLocaleString()} — ${line(entry.title)}`,
+                    line(entry.detail),
+                    ...entry.facts.map(line),
+                    `Next step: ${line(entry.action)}`,
+                  ].join("\n")),
+                ].join("\n\n");
+                try {
+                  const copied: unknown = await props.ctx.system.copy(log);
+                  setCopyStatus(copied === false ? "Copy failed." : "Error log copied.");
+                } catch {
+                  setCopyStatus("Copy failed.");
+                }
+              }
+              return (
+                <section class="ms-quick-test-panel" aria-label="Quick test">
+                  <strong>Quick test: {result.status === "running" ? "Running…" : result.status === "success" ? "Passed" : "Failed"}</strong>
+                  <Show when={result.status !== "error" || !failures().length}>
+                    <div>{result.text}</div>
+                    <Show when={result.checkedAt}>
+                      {(time) => <div class="ms-muted">Last checked: {new Date(time()).toLocaleString()}</div>}
+                    </Show>
+                  </Show>
+                  <Show when={result.unsaved}><div class="ms-muted">Result not saved.</div></Show>
+                  <Show when={failures().length > 0}>
+                    <div class="ms-test-log-header">
+                      <strong>{result.status === "error" ? "Error log" : "Previous failures"} ({failures().length})</strong>
+                      <button type="button" class="ms-btn ms-btn-sm" onClick={copyLog}>Copy error log</button>
+                    </div>
+                    <div role="status" class="ms-muted">{copyStatus()}</div>
+                    <For each={failures()}>{(entry, index) => (
+                      <details class="ms-test-failure" open={index() === 0 && result.status === "error"}>
+                        <summary>
+                          {entry.title}
+                          <span>{new Date(entry.checkedAt).toLocaleString()}</span>
+                        </summary>
+                        <p>{entry.detail}</p>
+                        <ul><For each={entry.facts}>{(fact) => <li>{fact}</li>}</For></ul>
+                        <p><strong>Next step:</strong> {entry.action}</p>
+                      </details>
+                    )}</For>
+                  </Show>
+                </section>
+              );
+            }}
           </Show>
           <Show when={(managedProvider()?.apiKeys?.length ?? 0) > 1}>
             <label class="ms-field-label" style={{ "margin-top": "4px" }}>
@@ -444,18 +488,24 @@ export function ModelInspector(props: {
             <select
               class="ms-select"
               aria-label={`API endpoint for ${props.model.name}`}
-              disabled={savingEndpoint() || !endpoint()?.editable}
+              disabled={savingEndpoint() || !(endpoint()?.editable || endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode))}
               value={endpoint()?.mode ?? "auto"}
               onChange={(e) => void handleEndpointChange(e.currentTarget.value as ModelEndpointMode)}
               title="Changes only this model. Automatic uses an explicit model/provider protocol before existing discovery metadata; no extra requests are sent."
             >
               <option value="auto">Automatic (configuration + metadata)</option>
-              <option value="responses">Responses (/responses)</option>
-              <option value="chat-completions">Chat Completions (/chat/completions)</option>
-              <Show when={endpoint()?.supportsAnthropic}>
-                <option value="anthropic-messages">Claude Code / Anthropic Messages (/messages)</option>
+              <Show when={endpoint()?.editable}>
+                <option value="responses">Responses (/responses)</option>
+                <option value="chat-completions">Chat Completions (/chat/completions)</option>
               </Show>
-              <option value="provider-default">Provider default</option>
+              <Show when={endpoint()?.supportsAnthropic}>
+                <option value="anthropic-messages">Anthropic Messages (/messages)</option>
+              </Show>
+              <Show when={endpoint()?.editable}><option value="provider-default">Provider default</option></Show>
+              <Show when={endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode)}>
+                <option value="codex-cli" disabled={!endpoint()?.supportsCli}>Codex CLI (host)</option>
+                <option value="claude-cli" disabled={!endpoint()?.supportsCli}>Claude Code CLI (host)</option>
+              </Show>
             </select>
           </label>
           <div class="ms-muted" role="status" aria-live="polite">
@@ -466,8 +516,15 @@ export function ModelInspector(props: {
               ? endpoint()?.detected
                 ? `Metadata reports ${endpointName(endpoint()?.detected)}. No extra requests or generated tokens for detection.`
                 : "Protocol unknown in discovery metadata. Automatic preserves your configuration. No extra requests or generated tokens for detection."
-              : "Endpoint switching is available for OpenAI-compatible text providers. This provider keeps its own protocol."}
+              : "Automatic keeps this provider’s own protocol."}
           </div>
+          <Show when={endpoint()?.supportsCli}>
+            <div class="ms-muted">CLI routes use the host’s official CLI, account and quota. They support text only, without OpenCode tools or attachments. Provider pricing and token caps do not apply to CLI requests.</div>
+            <For each={["codex-cli", "claude-cli"] as const}>{(mode) => {
+              const status = () => endpoint()?.cli?.[mode]?.status;
+              return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? "Signed in" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Sign in on the host" : "Sign-in status unknown"}</div>;
+            }}</For>
+          </Show>
           <Show when={endpointError()}><div class="ms-alert ms-alert-danger" role="alert">{endpointError()}</div></Show>
         </div>
 
@@ -655,9 +712,14 @@ export function ModelInspector(props: {
             <span class="ms-kv-v">{formatCount(props.model.limit.context)}</span>
           </div>
           <div class="ms-kv">
+            <span class="ms-kv-k">Max input tokens</span>
+            <span class="ms-kv-v">{formatCount(props.model.limit.input ?? null)}</span>
+          </div>
+          <div class="ms-kv">
             <span class="ms-kv-k">Max output tokens</span>
             <span class="ms-kv-v">{formatCount(props.model.limit.output)}</span>
           </div>
+          <LimitEditor store={props.store} providerID={props.model.providerID} modelID={props.model.id} label={`${props.model.providerID}/${props.model.id}`} />
           <div class="ms-kv">
             <span class="ms-kv-k">Capabilities</span>
             <span class="ms-kv-v">

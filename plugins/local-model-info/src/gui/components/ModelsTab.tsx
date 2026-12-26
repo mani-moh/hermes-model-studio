@@ -113,8 +113,7 @@ export function ModelsTab(props: {
   const currency = () => filters().currency || "USD";
   const benchmark = () => filters().benchmark || DEFAULT_BENCHMARK;
   const groupedMode = () => Boolean(filters().groupByModel);
-  // The OpenCode server exposes the same bounded generation RPC as Hermes.
-  // Keep the quick test available for both server types when that client exists.
+  // The host controls whether a requested output limit is supported.
   const quickTestAvailable = () => typeof props.session.server.client?.rpc === "function";
 
   const benchmarkLabel = () => formatBenchmarkLabel(benchmark());
@@ -846,6 +845,7 @@ export function ModelsTab(props: {
               <select
                 class="ms-select"
                 aria-label="AA index version"
+                disabled={external()}
                 value={filters().version ?? ""}
                 onChange={(e) => patchFilter({ version: e.currentTarget.value })}
               >
@@ -857,15 +857,15 @@ export function ModelsTab(props: {
               <span>Coverage</span>
               <select
                 class="ms-select"
-                aria-label="Benchmark coverage and AA matches"
+                aria-label={external() ? "Imported benchmark coverage" : "AA coverage"}
                 value={filters().matched ?? ""}
                 onChange={(e) => patchFilter({ matched: e.currentTarget.value as ExplorerFilters["matched"] })}
               >
                 <option value="">All</option>
-                <option value="yes">AA matched</option>
+                <option value="yes">{external() ? "In imported dataset" : "AA matched"}</option>
                 <option value="scored">Has score</option>
                 <option value="unscored">No score</option>
-                <option value="no">AA unmatched</option>
+                <option value="no">{external() ? "Not in imported dataset" : "AA unmatched"}</option>
               </select>
             </label>
           </div>
@@ -1077,8 +1077,8 @@ export function ModelsTab(props: {
             Showing <strong>{displayModels().length.toLocaleString()}</strong>
             {groupedMode() ? ` unique (${models().length.toLocaleString()} routes)` : ""} of{" "}
             {props.store.visibleModels().length.toLocaleString()} models ·{" "}
-            {scoredCount().toLocaleString()} with {benchmarkLabel()} score ·{" "}
-            {aaMatchedCount().toLocaleString()} AA matched
+            {aaMatchedCount().toLocaleString()} AA matched ·{" "}
+            {scoredCount().toLocaleString()} with {benchmarkLabel()} score
           </span>
           <Show when={props.store.catalogError()} fallback={<span>{props.store.catalogStatus()}</span>}>
             <span style={{ display: "flex", "align-items": "center", "flex-wrap": "wrap", gap: "8px", "white-space": "normal" }}>
@@ -1345,7 +1345,7 @@ export function ModelsTab(props: {
                                 type="button"
                                 class="ms-btn ms-btn-ghost ms-btn-sm"
                                 aria-label={`Quick test ${model.name}`}
-                                title="Send one tiny, output-capped request to this exact model"
+                                title="Ask this model for a short reply. Provider usage may apply."
                                 disabled={result()?.status === "running"}
                                 onClick={() => void props.store.runQuickTest(model)}
                               >

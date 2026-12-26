@@ -21,6 +21,12 @@ Enable the plugin in `~/.config/opencode/opencode.jsonc` using the package or an
 
 OpenCode watches configuration changes. On Desktop, enable the plugin in **Settings → Extensions → Plugins** when prompted. It requests `server-rpc` for provider/model operations, `network` for public verification data, and `embeds` so the complete Solid Model Studio surface can run inside the Rune panel while still using the OpenCode server/client boundary.
 
+## Route a text model through a CLI
+
+Install the official `codex` or `claude` executable on the **OpenCode server**, not just the device displaying Studio. Sign in there with `codex login` or `claude auth login`. On Windows the host needs a native executable on PATH, not a `.cmd` shim. Use a model ID that the account and CLI support.
+
+Select **Models → model inspector → API endpoint → Codex CLI** or **Claude Code CLI**. The CLI receives the conversation as text over stdin, uses its own authentication and quota, and runs in an isolated temporary directory. Studio does not forward the catalog provider's URL, headers or saved key. This is headless CLI traffic, not an emulated interactive client. Attachments, OpenCode tool calls, structured output and API generation limits are not supported on these routes. Select **Automatic** to restore the configured route. The Hermes host supports HTTP protocols only.
+
 ## Import providers
 
 The importer reads `~/.hermes/config.yaml`, preserves unrelated OpenCode config and pre-existing provider fields, maps explicit Responses providers to the Responses runtime, and carries saved model IDs, limits, and capabilities. It converts literal API keys into private files under `~/.config/opencode/secrets/`; environment references remain environment references. Existing configured keys take precedence.

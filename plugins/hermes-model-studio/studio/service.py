@@ -315,6 +315,8 @@ class StudioService:
             provenance = self._provenance(entries, model["providerID"], model["id"], model.get("variant"), workspace, self.host.store().read_keys(("studio:model-endpoints:v1",)))
             return {"ok": True, "provenance": provenance}
         if method == "modelEndpointSet":
+            if input["mode"] in ("codex-cli", "claude-cli"):
+                raise StudioError("invalid", "Codex CLI and Claude Code routes are available on OpenCode hosts only.")
             entries = self.host.providers(session_id=session_id, workspace=workspace)
             source = entries.get(input["providerID"])
             known = source is not None and input["modelID"] in models_dict(source["entry"])
