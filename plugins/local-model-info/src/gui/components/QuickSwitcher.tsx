@@ -3,6 +3,7 @@ import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gu
 import { modelRef } from "../../shared/explorer.js";
 import type { EnrichedModel } from "../../shared/types.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
+import { stringArray } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatPrice, type StudioClientState } from "../services/studioStore.js";
 
@@ -34,7 +35,7 @@ export function QuickSwitcher(props: {
   });
 
   const items = createMemo<QuickItem[]>(() => {
-    const all = props.store.rankedModels();
+    const all = props.store.selectableModels();
     const byRef = new Map(all.map((m) => [modelRef(m), m]));
     const q = query().trim().toLowerCase();
     if (q) {
@@ -71,24 +72,26 @@ export function QuickSwitcher(props: {
   });
 
   const focusedItem = createMemo(() => items()[cursor()] ?? null);
+  const focusedVariants = createMemo(() => stringArray(focusedItem()?.model.variants));
 
   createEffect(() => {
     const cur = focusedItem();
     if (!cur) return;
     const saved = props.store.getModelEffort(cur.ref);
-    setEffort(saved && cur.model.variants.includes(saved) ? saved : "");
+    setEffort(saved && focusedVariants().includes(saved) ? saved : "");
   });
 
   async function applyItem(item: QuickItem) {
     if (applying()) return;
     setApplyingRef(item.ref);
     try {
-      const idx = effort() ? item.model.variants.indexOf(effort()) : -1;
+      const variants = stringArray(item.model.variants);
+      const idx = effort() ? variants.indexOf(effort()) : -1;
       const ok = await selectModelInComposer({
         ctx: props.ctx,
         session: props.session,
         screen: props.screen,
-        model: item.model,
+        model: { ...item.model, variants },
         variantIndex: idx >= 0 ? idx : "",
         store: props.store,
         beforeSelect: () => setSuspendedForHostConfirm(true),
@@ -146,7 +149,7 @@ export function QuickSwitcher(props: {
             value={query()}
             onInput={(e) => { setQuery(e.currentTarget.value); setCursor(0); }}
           />
-          <Show when={(focusedItem()?.model.variants.length ?? 0) > 0}>
+          <Show when={focusedVariants().length > 0}>
             <select
               class="ms-select"
               style={{ width: "auto", "font-size": "11.5px" }}
@@ -155,7 +158,7 @@ export function QuickSwitcher(props: {
               onChange={(e) => setEffort(e.currentTarget.value)}
             >
               <option value="">Default effort</option>
-              <For each={focusedItem()?.model.variants ?? []}>
+              <For each={focusedVariants()}>
                 {(v) => <option value={v}>{v}</option>}
               </For>
             </select>

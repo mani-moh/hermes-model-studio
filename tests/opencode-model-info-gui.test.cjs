@@ -1079,9 +1079,9 @@ test('failed checks are recorded with attempts and are not retried immediately',
   h.commands[0]().run();
   await flush();
   nodes(h.root).find(node => node.props?.children === 'Check').onClick();
-  let db;
-  for (let i = 0; i < 100; i++) { await flush(); db = JSON.parse(harness.saved.get(VERIFY_DB_KEY) ?? '{}'); if (db[JSON.stringify(['p', 'x'])]) break; }
-  const entry = db[JSON.stringify(['p', 'x'])];
+  const saved = await waitForSaved(VERIFY_DB_KEY);
+  assert.ok(saved, 'failed check should be recorded');
+  const entry = JSON.parse(saved)[JSON.stringify(['p', 'x'])];
   assert.equal(entry?.decision, 'failed');
   assert.equal(entry?.attempts, 1);
   assert.equal(entry?.errorStage, 'model');

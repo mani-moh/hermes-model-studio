@@ -481,7 +481,8 @@ test("ModelsTab inputs carry mobile input modes (F6, F14)", () => {
   assert.ok(numericInputs >= 8, "expected at least the 8 numeric filters");
   assert.match(src, /type="search"[^>]*enterkeyhint="search"/);
   assert.match(src, /const OVERSCAN = 12;/);
-  assert.match(src, /createSignal\(typeof window === "undefined" \|\| !window\.matchMedia\?\.\("\(max-width: 640px\)"\)\.matches\)/);
+  // Docking depends on the Studio pane, not the host window's media query.
+  assert.match(src, /observer\.observe\(layoutEl\)/);
   // Rail close affordance wired to the existing toggle
   assert.match(src, /class="ms-btn ms-btn-ghost ms-btn-icon ms-filter-close"[^>]*aria-label="Close filters"[^>]*onClick=\{\(\) => setRailOpen\(false\)\}/s);
   assert.match(src, /class="ms-compare-remove"/);
@@ -757,7 +758,7 @@ test("Hermes model switches close plugin overlays before host context confirmati
   assert.match(selection, /beforeSelect\?: \(\) => void/);
   const beforeSelect = selection.indexOf("beforeSelect();");
   assert.ok(beforeSelect >= 0 && beforeSelect < selection.indexOf("screen.composer.setModel"));
-  assert.match(modelsTab, /QUICK_TEST_TIMEOUT_MS = 270_000/);
+  assert.match(fs.readFileSync('plugins/local-model-info/src/gui/services/quickTests.ts', 'utf8'), /QUICK_TEST_TIMEOUT_MS = 270_000/);
   assert.match(modelsTab, /beforeSelect: props\.onBeforeSelect \?\? props\.onUsed/);
   assert.match(modelsTab, /onSelectFailed: props\.onSelectFailed/);
   assert.match(quickSwitcher, /beforeSelect: \(\) => setSuspendedForHostConfirm\(true\)/);

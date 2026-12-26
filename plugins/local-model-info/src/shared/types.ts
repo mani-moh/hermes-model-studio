@@ -8,12 +8,21 @@ export interface ModelPrice {
 
 export interface ModelLimit {
   readonly context: number | null;
+  readonly input?: number | null;
   readonly output: number | null;
   readonly contextSource: string;
+  readonly inputSource?: string;
   readonly outputSource: string;
 }
 
+export interface TokenLimits {
+  readonly context?: number;
+  readonly input?: number;
+  readonly output?: number;
+}
+
 export interface CatalogModel {
+  readonly missingFromProvider?: boolean;
   readonly endpoint?: import("./endpoints.js").ModelEndpointInfo;
   readonly id: string;
   readonly providerID: string;
@@ -48,6 +57,46 @@ export interface CatalogProvider {
 export interface CatalogResponse {
   readonly models: CatalogModel[];
   readonly providers: CatalogProvider[];
+  readonly updatedAt: string;
+  readonly usage: unknown;
+}
+
+/**
+ * Column-oriented catalog payload used by the native OpenCode window.
+ * Shared dictionary strings and compact columns keep large imported catalogs
+ * (thousands of models) small enough to transfer and parse without blocking
+ * the GUI, while preserving the same sanitized model data as CatalogResponse.
+ */
+export interface CompactCatalogResponse {
+  readonly compact: 1;
+  readonly dictionaries: {
+    readonly providers: readonly string[];
+    readonly providerNames: readonly string[];
+    readonly variants: readonly (readonly string[])[];
+    readonly priceSources: readonly string[];
+    readonly limitSources: readonly string[];
+  };
+  readonly columns: {
+    readonly missingFromProvider?: boolean[];
+    readonly provider: readonly number[];
+    readonly providerName: readonly number[];
+    readonly id: readonly string[];
+    readonly name: readonly string[];
+    readonly priceInput: readonly (number | null)[];
+    readonly priceOutput: readonly (number | null)[];
+    readonly priceCurrency: readonly (string | null)[];
+    readonly priceSource: readonly number[];
+    readonly limitContext: readonly (number | null)[];
+    readonly limitInput?: readonly (number | null)[];
+    readonly limitOutput: readonly (number | null)[];
+    readonly contextSource: readonly number[];
+    readonly inputSource?: readonly number[];
+    readonly outputSource: readonly number[];
+    readonly capabilities: readonly number[];
+    readonly variants: readonly number[];
+  };
+  readonly metadata: readonly (Record<string, unknown> | null)[] | null;
+  readonly providers: readonly CatalogProvider[];
   readonly updatedAt: string;
   readonly usage: unknown;
 }
@@ -103,6 +152,7 @@ export interface AAMatchResult {
 export type TaskPreset = "" | "coding" | "reasoning" | "fast" | "budget";
 
 export interface EnrichedModel extends CatalogModel {
+  readonly externalBenchmark?: { readonly id: string; readonly scores: Readonly<Record<string, number>> };
   readonly analysis?: AAModelRecord;
   readonly matchMethod?: string;
   readonly matchConfidence?: number;
@@ -367,7 +417,40 @@ export interface VerificationRecord {
   readonly history?: VerificationHistoryEntry[];
 }
 
+export interface QuickTestDiagnostic {
+  readonly hint?: string;
+  readonly elapsedMs?: number;
+  readonly tag?: string;
+  readonly name?: string;
+  readonly reason?: string;
+  readonly causeName?: string;
+  readonly causeStatus?: number;
+}
+
+export interface QuickTestFailure extends QuickTestDiagnostic {
+  readonly checkedAt: number;
+  readonly httpStatus?: number;
+  readonly timeout?: boolean;
+}
+
+export interface QuickTestRecord {
+  readonly providerID: string;
+  readonly modelID: string;
+  readonly status: "success" | "error";
+  readonly completionTokens?: number;
+  readonly tokensPerSecond?: number;
+  readonly estimated?: boolean;
+  readonly httpStatus?: number;
+  readonly timeout?: boolean;
+  readonly failures?: readonly QuickTestFailure[];
+  readonly checkedAt: number;
+}
+export type QuickTestInput = Omit<QuickTestRecord, "checkedAt" | "failures"> & { diagnostic?: QuickTestDiagnostic };
+
 export interface StudioSettings {
+  readonly limitOverrides?: Record<string, TokenLimits>;
+  readonly hiddenProviderIDs?: string[];
+  readonly hiddenModelRefs?: string[];
   readonly aaUsePro: boolean;
   readonly universalReasoningEfforts: boolean;
   readonly defaultProviderScope: ConfigScope;
@@ -384,7 +467,10 @@ export interface AAMatchPatch {
   readonly id: string;
 }
 
-export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches">> & {
+export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches" | "hiddenProviderIDs" | "hiddenModelRefs" | "limitOverrides">> & {
+  readonly limitOverride?: { readonly providerID: string; readonly modelID?: string; readonly limits: TokenLimits };
+  readonly providerVisibility?: { readonly providerID: string; readonly hidden: boolean };
+  readonly modelVisibility?: { readonly providerID: string; readonly modelID: string; readonly hidden: boolean };
   readonly aaMatch?: AAMatchPatch;
   readonly aaMatchBatch?: readonly AAMatchPatch[];
 };

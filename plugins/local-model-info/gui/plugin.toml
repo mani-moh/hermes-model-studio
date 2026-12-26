@@ -4,4 +4,5 @@ name = "Model Studio"
 version = "1.1.0"
 contract = "1.22"
 entry = "init.js"
-description = "Browse the OpenCode model catalog and inspect the routed session model."
+description = "Explore models, manage providers and endpoints, and run manual model checks."
+capabilities = ["server-rpc", "server-write", "network", "embeds"]

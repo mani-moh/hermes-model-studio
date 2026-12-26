@@ -28,6 +28,72 @@ class ServiceTests(unittest.TestCase):
         self.service = StudioService(host=self.host)
         self.addCleanup(self.service.close)
 
+    def test_complete_discovery_marks_only_missing_history_and_restores_returning_models(self):
+        from studio.errors import StudioError
+        from studio.host import HermesHost
+        from studio.service import StudioService
+
+        def refresh(*ids, **flags):
+            self.host.merge_discovery('custom:mixed', {'nativeModels': [{'id': mid} for mid in ids], **flags})
+
+        def missing(service):
+            rows, _ = service._catalog(session_id=None, workspace=None)
+            self.assertEqual({row['id'] for row in rows}, {'one', 'two', 'three'})
+            return {row['id'] for row in rows if row.get('missingFromProvider')}
+
+        refresh('two', 'three', complete=True)
+        refresh('three', complete=False)
+        refresh('three')
+        with self.assertRaises(StudioError):
+            refresh(complete=True)
+        self.assertEqual(missing(self.service), set())
+        refresh('three', complete=True)
+        self.assertEqual(missing(self.service), {'two'})
+        refresh('three', complete=False)
+        reopened = StudioService(host=HermesHost(backend=self.backend, home=lambda: self.directory, data_dir=lambda: self.directory / 'data'))
+        self.addCleanup(reopened.close)
+        self.assertEqual(missing(reopened), {'two'})
+        refresh('two', complete=False)
+        self.assertEqual(missing(reopened), set())
+        refresh('two', complete=True)
+        self.assertEqual(missing(reopened), {'three'})
+        self.assertEqual(self.backend.doc['providers']['mixed']['models']['one'], {'transport': 'responses'})
+        self.backend.doc['providers']['mixed']['api'] = 'https://other.test/v1'
+        refresh('two', complete=True)
+        self.assertEqual(missing(reopened), set())
+
+    def test_discovery_keeps_numeric_limit_evidence_and_configured_overrides(self):
+        entry = self.backend.doc['providers']['mixed']
+        entry['models']['one']['limits'] = {'contextWindow': 64000, 'private': 'drop'}
+        self.host.cache_discovery('custom:mixed', entry, {'rawById': {'one': {
+            'top_provider': {'limit': {'context': 32000, 'extra': 'drop'}, 'max_completion_tokens': 2048},
+            'model_info': {'max_model_len': '131072', 'private': 'drop'},
+            'capabilities': {'limits': {'maxContextTokens': 8000}},
+        }}})
+        rows, _ = self.service._catalog(session_id=None, workspace=None)
+        self.assertEqual(rows[0]['configuredLimits'], {'limits': {'contextWindow': 64000}})
+        self.assertEqual(rows[0]['metadata'], {
+            'top_provider': {'limit': {'context': 32000}, 'max_completion_tokens': 2048},
+            'model_info': {'max_model_len': '131072'},
+            'capabilities': {'limits': {'maxContextTokens': 8000}},
+        })
+
+    def test_cached_endpoint_detection_matches_shared_tokens_and_rejects_ambiguity(self):
+        from studio.routing import detect_endpoint
+        entry = self.backend.doc['providers']['mixed']
+        for metadata, expected in [
+            ({'recommendedApi': ' OpenAI_Responses '}, 'responses'),
+            ({'supportedEndpoints': ['/v1/messages/']}, 'anthropic-messages'),
+            ({'endpointType': 'openai-chat-completions'}, 'chat-completions'),
+            ({'endpoints': {'responses': {'status': 'supported', 'path': '/v1/responses'}, 'chat-completions': {'status': 'unsupported'}}}, 'responses'),
+            ({'endpoints': {'responses': {'status': 'supported', 'path': '/v1/messages'}}}, None),
+            ({'recommended_api': 'https://example.test/v1/responses'}, None),
+            ({'supportedEndpointTypes': ['responses', 'chat-completions']}, None),
+        ]:
+            with self.subTest(metadata=metadata):
+                self.host.cache_discovery('custom:mixed', entry, {'rawById': {'one': metadata}})
+                self.assertEqual(detect_endpoint(self.host.cached_metadata('custom:mixed', 'one')), expected)
+
     def test_real_core_settings_and_preferences_are_profile_scoped(self):
         self.assertNotIn("autoVerifyFree", self.service.call("settingsGet", {}))
         self.assertEqual(self.service.call("preferencesUpdate", {"favorites": ["one", "one", "two"]}), {"favorites": ["one", "two"]})

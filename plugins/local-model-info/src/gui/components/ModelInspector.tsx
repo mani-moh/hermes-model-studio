@@ -1,13 +1,15 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, metrics, modelRef } from "../../shared/explorer.js";
+import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, formatBenchmarkLabel, metrics, modelRef } from "../../shared/explorer.js";
 import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
-import type { ModelEndpointMode } from "../../shared/endpoints.js";
+import { isCliEndpointMode, type ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
+import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 import { CcfpBadge, StyleBadge, VerificationBadge } from "./VerificationBadge.js";
+import { LimitEditor } from "./LimitEditor.js";
 
 export function ModelInspector(props: {
   readonly ctx: Context;
@@ -43,10 +45,27 @@ export function ModelInspector(props: {
   });
   const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
     props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
-  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : "Unknown";
+  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
 
   const ref = () => modelRef(props.model);
+  const hidden = () => props.store.settings().hiddenModelRefs?.includes(ref()) ?? false;
+  const [visibilityBusy, setVisibilityBusy] = createSignal(false);
+  async function toggleVisibility() {
+    if (visibilityBusy() || props.model.missingFromProvider) return;
+    const { providerID, id: modelID } = props.model;
+    setVisibilityBusy(true);
+    try {
+      await props.store.updateSettings({ modelVisibility: { providerID, modelID, hidden: !hidden() } });
+    } catch {
+      props.ctx.toast.show({ variant: "error", title: "Could not save model visibility." });
+    } finally {
+      setVisibilityBusy(false);
+    }
+  }
   const verification = () => props.store.verifications[ref()];
+  const variants = createMemo(() => stringArray(props.model.variants));
+  const matches = createMemo(() => verificationMatches(verification()?.matches));
+  const reasons = createMemo(() => stringArray(verification()?.ccfp?.reasons));
   const progress = () => props.store.activeChecks[ref()];
   const isFav = () => props.store.favorites().includes(ref());
   const isCompared = () => props.store.compared().includes(ref());
@@ -62,11 +81,11 @@ export function ModelInspector(props: {
     lastRef = currentRef;
     const active = props.screen.composer.model();
     if (active?.providerID === m.providerID && active?.modelID === m.id && active.variant) {
-      const idx = m.variants.indexOf(active.variant);
+      const idx = variants().indexOf(active.variant);
       setEffortIndex(idx >= 0 ? String(idx) : "");
     } else {
       const remembered = props.store.getModelEffort(currentRef);
-      const idx = remembered ? m.variants.indexOf(remembered) : -1;
+      const idx = remembered ? variants().indexOf(remembered) : -1;
       setEffortIndex(idx >= 0 ? String(idx) : "");
     }
     setRawOpen(false);
@@ -84,12 +103,12 @@ export function ModelInspector(props: {
   const intel = createMemo(() => metrics(props.model));
   const caps = createMemo(() => capabilities(props.model));
   const subRatings = createMemo(() => benchmarkRatings(props.model));
-  const providerMeta = () => props.store.catalog()?.providers.find((p) => p.id === props.model.providerID);
+  const providerMeta = () => props.store.catalog()?.providers?.find((p) => p.id === props.model.providerID);
   const managedProvider = createMemo(() =>
-    props.store.providersData()?.providers.find((p) => p.id === props.model.providerID) ?? null,
+    props.store.providersData()?.providers?.find((p) => p.id === props.model.providerID) ?? null,
   );
   const providerBridge = createMemo(() =>
-    props.store.bridgeHealth()?.bridges.find((b) => b.providerID === props.model.providerID) ?? null,
+    props.store.bridgeHealth()?.bridges?.find((b) => b.providerID === props.model.providerID) ?? null,
   );
   const providerHealth = createMemo(() => {
     const managed = managedProvider();
@@ -198,7 +217,7 @@ export function ModelInspector(props: {
         ctx: props.ctx,
         session: props.session,
         screen: props.screen,
-        model: props.model,
+        model: { ...props.model, variants: variants() },
         variantIndex: effortIndex() === "" ? "" : Number(effortIndex()),
         store: props.store,
         beforeSelect: props.onBeforeSelect ?? props.onUsed,
@@ -226,7 +245,7 @@ export function ModelInspector(props: {
       const rec = await props.store.verifyModel(
         {
           ...props.model,
-          ...(effortIndex() !== "" ? { variant: props.model.variants[Number(effortIndex())] } : {}),
+          ...(effortIndex() !== "" ? { variant: variants()[Number(effortIndex())] } : {}),
         },
         "manual",
         method,
@@ -324,6 +343,12 @@ export function ModelInspector(props: {
         </Show>
         {/* Action Bar */}
         <div class="ms-card">
+          <Show when={props.model.missingFromProvider}>
+            <div role="status" class="ms-alert ms-alert-warn">
+              <strong>No longer listed.</strong> This model is unavailable until the provider lists it again.
+              {hidden() ? " It will stay hidden until you restore it." : " It will then reappear automatically."}
+            </div>
+          </Show>
           <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
             <label class="ms-field-label" style={{ flex: "1" }}>
               <span>Reasoning effort</span>
@@ -334,7 +359,7 @@ export function ModelInspector(props: {
                 onChange={(e) => setEffortIndex(e.currentTarget.value)}
               >
                 <option value="">Default</option>
-                <For each={props.model.variants}>
+                <For each={variants()}>
                   {(variant, idx) => <option value={String(idx())}>{variant}</option>}
                 </For>
               </select>
@@ -343,7 +368,7 @@ export function ModelInspector(props: {
               type="button"
               class="ms-btn ms-btn-primary"
               style={{ "align-self": "flex-end" }}
-              disabled={selecting()}
+              disabled={selecting() || Boolean(props.model.missingFromProvider)}
               onClick={() => void handleUseModel()}
             >
               {selecting() ? "Applying…" : "Use model"}
@@ -372,7 +397,68 @@ export function ModelInspector(props: {
             >
               Copy ID
             </button>
+            <Show when={!props.model.missingFromProvider}>
+              <button type="button" class="ms-btn ms-btn-sm" disabled={visibilityBusy()} onClick={() => void toggleVisibility()}
+                title={hidden() ? "Show in Studio again" : "Hide in Studio without deleting saved data. Find hidden models in Quick Views."}>
+                {hidden() ? "Restore model" : "Hide model"}
+              </button>
+            </Show>
           </div>
+          <Show when={props.store.quickTestResults[ref()]} keyed>
+            {(result) => {
+              const failures = createMemo(() => result.failures?.slice(0, 5) ?? []);
+              const [copyStatus, setCopyStatus] = createSignal("");
+              async function copyLog() {
+                // Only include the store's diagnostic fields, never the raw response.
+                const line = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ").trim();
+                const log = [
+                  `Quick test error log: ${line(props.model.providerID)}/${line(props.model.id)}`,
+                  ...failures().map((entry) => [
+                    `${new Date(entry.checkedAt).toLocaleString()} — ${line(entry.title)}`,
+                    line(entry.detail),
+                    ...entry.facts.map(line),
+                    `Next step: ${line(entry.action)}`,
+                  ].join("\n")),
+                ].join("\n\n");
+                try {
+                  const copied: unknown = await props.ctx.system.copy(log);
+                  setCopyStatus(copied === false ? "Copy failed." : "Error log copied.");
+                } catch {
+                  setCopyStatus("Copy failed.");
+                }
+              }
+              return (
+                <section class="ms-quick-test-panel" aria-label="Quick test">
+                  <strong>Quick test: {result.status === "running" ? "Running…" : result.status === "success" ? "Passed" : "Failed"}</strong>
+                  <Show when={result.status !== "error" || !failures().length}>
+                    <div>{result.text}</div>
+                    <Show when={result.checkedAt}>
+                      {(time) => <div class="ms-muted">Last checked: {new Date(time()).toLocaleString()}</div>}
+                    </Show>
+                  </Show>
+                  <Show when={result.unsaved}><div class="ms-muted">Result not saved.</div></Show>
+                  <Show when={failures().length > 0}>
+                    <div class="ms-test-log-header">
+                      <strong>{result.status === "error" ? "Error log" : "Previous failures"} ({failures().length})</strong>
+                      <button type="button" class="ms-btn ms-btn-sm" onClick={copyLog}>Copy error log</button>
+                    </div>
+                    <div role="status" class="ms-muted">{copyStatus()}</div>
+                    <For each={failures()}>{(entry, index) => (
+                      <details class="ms-test-failure" open={index() === 0 && result.status === "error"}>
+                        <summary>
+                          {entry.title}
+                          <span>{new Date(entry.checkedAt).toLocaleString()}</span>
+                        </summary>
+                        <p>{entry.detail}</p>
+                        <ul><For each={entry.facts}>{(fact) => <li>{fact}</li>}</For></ul>
+                        <p><strong>Next step:</strong> {entry.action}</p>
+                      </details>
+                    )}</For>
+                  </Show>
+                </section>
+              );
+            }}
+          </Show>
           <Show when={(managedProvider()?.apiKeys?.length ?? 0) > 1}>
             <label class="ms-field-label" style={{ "margin-top": "4px" }}>
               <span>Active API Key ({managedProvider()!.name})</span>
@@ -402,18 +488,24 @@ export function ModelInspector(props: {
             <select
               class="ms-select"
               aria-label={`API endpoint for ${props.model.name}`}
-              disabled={savingEndpoint() || !endpoint()?.editable}
+              disabled={savingEndpoint() || !(endpoint()?.editable || endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode))}
               value={endpoint()?.mode ?? "auto"}
               onChange={(e) => void handleEndpointChange(e.currentTarget.value as ModelEndpointMode)}
               title="Changes only this model. Automatic uses an explicit model/provider protocol before existing discovery metadata; no extra requests are sent."
             >
               <option value="auto">Automatic (configuration + metadata)</option>
-              <option value="responses">Responses (/responses)</option>
-              <option value="chat-completions">Chat Completions (/chat/completions)</option>
-              <Show when={endpoint()?.supportsAnthropic}>
-                <option value="anthropic-messages">Claude Code / Anthropic Messages (/messages)</option>
+              <Show when={endpoint()?.editable}>
+                <option value="responses">Responses (/responses)</option>
+                <option value="chat-completions">Chat Completions (/chat/completions)</option>
               </Show>
-              <option value="provider-default">Provider default</option>
+              <Show when={endpoint()?.supportsAnthropic}>
+                <option value="anthropic-messages">Anthropic Messages (/messages)</option>
+              </Show>
+              <Show when={endpoint()?.editable}><option value="provider-default">Provider default</option></Show>
+              <Show when={endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode)}>
+                <option value="codex-cli" disabled={!endpoint()?.supportsCli}>Codex CLI (host)</option>
+                <option value="claude-cli" disabled={!endpoint()?.supportsCli}>Claude Code CLI (host)</option>
+              </Show>
             </select>
           </label>
           <div class="ms-muted" role="status" aria-live="polite">
@@ -424,8 +516,15 @@ export function ModelInspector(props: {
               ? endpoint()?.detected
                 ? `Metadata reports ${endpointName(endpoint()?.detected)}. No extra requests or generated tokens for detection.`
                 : "Protocol unknown in discovery metadata. Automatic preserves your configuration. No extra requests or generated tokens for detection."
-              : "Endpoint switching is available for OpenAI-compatible text providers. This provider keeps its own protocol."}
+              : "Automatic keeps this provider’s own protocol."}
           </div>
+          <Show when={endpoint()?.supportsCli}>
+            <div class="ms-muted">CLI routes use the host’s official CLI, account and quota. They support text only, without OpenCode tools or attachments. Provider pricing and token caps do not apply to CLI requests.</div>
+            <For each={["codex-cli", "claude-cli"] as const}>{(mode) => {
+              const status = () => endpoint()?.cli?.[mode]?.status;
+              return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? "Signed in" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Sign in on the host" : "Sign-in status unknown"}</div>;
+            }}</For>
+          </Show>
           <Show when={endpointError()}><div class="ms-alert ms-alert-danger" role="alert">{endpointError()}</div></Show>
         </div>
 
@@ -471,8 +570,8 @@ export function ModelInspector(props: {
                 <Show when={cf().errorMessage}>
                   <div style={{ "font-size": "11px", color: "var(--ms-danger-fg)" }}>{cf().errorMessage}</div>
                 </Show>
-                <Show when={!cf().errorMessage && cf().reasons.length > 0}>
-                  <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{cf().reasons.join(" · ")}</div>
+                <Show when={!cf().errorMessage && reasons().length > 0}>
+                  <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{reasons().join(" · ")}</div>
                 </Show>
               </div>
             )}
@@ -505,9 +604,9 @@ export function ModelInspector(props: {
             )}
           </Show>
 
-          <Show when={verification()?.matches?.length}>
+          <Show when={matches().length}>
             <div class="ms-prob-list">
-              <For each={verification()!.matches}>
+              <For each={matches()}>
                 {(m, idx) => {
                   const pct = m.probability != null ? m.probability * 100 : 0;
                   const isMismatchTop = idx() === 0 && verification()?.mismatch === "mismatch";
@@ -546,7 +645,7 @@ export function ModelInspector(props: {
               <button
                 type="button"
                 class="ms-btn ms-btn-sm"
-                disabled={Boolean(progress())}
+                disabled={Boolean(progress()) || Boolean(props.model.missingFromProvider)}
                 onClick={() => void handleVerify("ccfp")}
               >
                 CCFP
@@ -554,7 +653,7 @@ export function ModelInspector(props: {
               <button
                 type="button"
                 class="ms-btn ms-btn-sm"
-                disabled={Boolean(progress())}
+                disabled={Boolean(progress()) || Boolean(props.model.missingFromProvider)}
                 onClick={() => void handleVerify("both")}
               >
                 {progress() ? "Checking…" : verification() ? "Re-check" : "Verify"}
@@ -562,7 +661,7 @@ export function ModelInspector(props: {
               <button
                 type="button"
                 class="ms-btn ms-btn-sm ms-btn-ghost"
-                disabled={Boolean(progress())}
+                disabled={Boolean(progress()) || Boolean(props.model.missingFromProvider)}
                 onClick={() => void handleEnrollStyle()}
                 title="Save this trusted endpoint's style fingerprint to your open-set reference bank"
               >
@@ -595,7 +694,7 @@ export function ModelInspector(props: {
             <span class="ms-kv-v">{formatPrice(val().totalCost, currency())}</span>
           </div>
           <div class="ms-kv">
-            <span class="ms-kv-k">Cost / Intelligence pt</span>
+            <span class="ms-kv-k">Cost / benchmark point</span>
             <span class="ms-kv-v">{formatPrice(val().costPerPoint, currency())}</span>
           </div>
           <Show when={isConfigZeroUnverified(props.model)}>
@@ -613,15 +712,38 @@ export function ModelInspector(props: {
             <span class="ms-kv-v">{formatCount(props.model.limit.context)}</span>
           </div>
           <div class="ms-kv">
+            <span class="ms-kv-k">Max input tokens</span>
+            <span class="ms-kv-v">{formatCount(props.model.limit.input ?? null)}</span>
+          </div>
+          <div class="ms-kv">
             <span class="ms-kv-k">Max output tokens</span>
             <span class="ms-kv-v">{formatCount(props.model.limit.output)}</span>
           </div>
+          <LimitEditor store={props.store} providerID={props.model.providerID} modelID={props.model.id} label={`${props.model.providerID}/${props.model.id}`} />
           <div class="ms-kv">
             <span class="ms-kv-k">Capabilities</span>
             <span class="ms-kv-v">
               {[caps().tools && "Tools", caps().image && "Vision", caps().reasoning && "Reasoning", caps().open && "Open weights"]
                 .filter(Boolean)
                 .join(" · ") || "Text"}
+            </span>
+          </div>
+        </div>
+
+        <div class="ms-card">
+          <div class="ms-card-title">Selected benchmark</div>
+          <div class="ms-kv">
+            <span class="ms-kv-k">{formatBenchmarkLabel(benchmark())}</span>
+            <span class="ms-kv-v" style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+              <span>
+                {formatCount(val().score)}
+                {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
+              </span>
+              <Show when={props.model.ratingTier}>
+                <span class={`ms-badge ${props.model.ratingTier === "S" || props.model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}>
+                  Tier {props.model.ratingTier}{props.model.percentile != null ? ` · P${props.model.percentile}` : ""}
+                </span>
+              </Show>
             </span>
           </div>
         </div>
@@ -642,7 +764,7 @@ export function ModelInspector(props: {
                 <Show when={savedAaId()}>
                   <div class="ms-alert ms-alert-warn">
                     Saved AA ID <strong>{savedAaId()}</strong> is not available in current AA data
-                    {savedAaRecords().length > 1 ? " (ambiguous)" : ""}. No score is shown.
+                    {savedAaRecords().length > 1 ? " (ambiguous)" : ""}. No AA score is shown.
                   </div>
                 </Show>
               </>
@@ -668,20 +790,6 @@ export function ModelInspector(props: {
                 <Show when={intel().score == null}>
                   <div class="ms-muted">Matched, but AA has no Intelligence Index measurement for this config.</div>
                 </Show>
-                <div class="ms-kv">
-                  <span class="ms-kv-k">Selected benchmark</span>
-                  <span class="ms-kv-v" style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                    <span>
-                      {formatCount(val().score)}
-                      {props.model.rank != null ? ` (#${props.model.rank}/${props.model.rankTotal})` : ""}
-                    </span>
-                    <Show when={props.model.ratingTier}>
-                      <span class={`ms-badge ${props.model.ratingTier === "S" || props.model.ratingTier === "A" ? "ms-badge-success" : "ms-badge-info"}`}>
-                        Tier {props.model.ratingTier}{props.model.percentile != null ? ` · P${props.model.percentile}` : ""}
-                      </span>
-                    </Show>
-                  </span>
-                </div>
                 <Show when={subRatings().length > 1}>
                   <div style={{ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin": "4px 0" }}>
                     <For each={subRatings().slice(0, 8)}>

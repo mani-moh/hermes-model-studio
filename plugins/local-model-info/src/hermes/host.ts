@@ -122,7 +122,7 @@ export function createHermesHost(ctx: PluginContext) {
       // Dedupe concurrent identical read-only calls (same method+input, no
       // signal/verification): e.g. catalog+analysis fired on open by both
       // StudioDialog and the store. Mutations and signaled calls pass through.
-      const READONLY = new Set(["catalog", "analysis", "providersList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve", "bridgeHealth"]);
+      const READONLY = new Set(["catalog", "analysis", "providersList", "quickTestList", "verificationList", "styleBankList", "settingsGet", "preferencesGet", "endpointResolve", "bridgeHealth"]);
       const inFlight = new Map<string, Promise<any>>();
       const ownerKey = JSON.stringify([captured.owner.connectionId, captured.owner.profile, route?.targetProfile ?? captured.owner.profile]);
       const cacheCatalogModels = (result: any) => {

@@ -26,6 +26,15 @@ test('Hermes core persists settings while preserving unrelated state and rejects
   ]) await assert.rejects(() => run(job), error => error.code === 'invalid_input');
 });
 
+test('Hermes does not save OpenCode CLI endpoint preferences', async () => {
+  for (const mode of ['codex-cli', 'claude-cli']) {
+    const { result, state } = await run({ method: 'modelEndpointSet', input: { providerID: 'example', modelID: 'gpt-test', mode } });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /OpenCode hosts only/);
+    assert.deepEqual(state, {});
+  }
+});
+
 test('Hermes endpoint choices use explicit metadata, restore configured defaults and issue zero requests', async (t) => {
   const oldFetch = globalThis.fetch;
   globalThis.fetch = () => { throw new Error('endpoint changes cannot call the network'); };

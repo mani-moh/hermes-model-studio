@@ -1,4 +1,3 @@
-import { StudioRpc } from "../../shared/rpc.js";
 import {
   STYLE_PROBES,
   classifyStyleResponses,
@@ -7,7 +6,7 @@ import {
   type StyleTemplate,
 } from "../../shared/style-classifier.js";
 import type { CheckProgress } from "../../shared/types.js";
-import { extractFailureReason, isVariantRejection } from "./detector.js";
+import { extractFailureReason, isVariantRejection, resolveGenerateText } from "./detector.js";
 
 const STYLE_TIMEOUT_MS = 120_000;
 
@@ -53,7 +52,7 @@ export async function runStyleCheck(options: {
     timeoutController.abort();
   }, STYLE_TIMEOUT_MS);
 
-  const rpcClient = session.server.client.rpc(StudioRpc);
+  const generateText = resolveGenerateText(session);
   let useMinimalVariant = !model.variant;
   let doneCount = 0;
 
@@ -63,7 +62,7 @@ export async function runStyleCheck(options: {
       const activeModel = useMinimalVariant
         ? { providerID: model.providerID, id: model.id, variant: "minimal" }
         : model;
-      const res = await rpcClient.generateText(
+      const res = await generateText(
         { prompt, model: activeModel },
         { location: { directory: session.directory }, signal },
       );

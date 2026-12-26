@@ -1,5 +1,8 @@
+import { applyCatalogLimits, cappedLimits, overrideLimits, readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
+import { createCliStatusReader } from "./cli-provider.js";
 import { createHash } from "node:crypto";
-import { isEndpointMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
+import { reconcileInventory, type ModelInventory } from "./inventory-reconciliation.js";
+import { cliEndpointPackage, isCliEndpointMode, isEndpointMode, packageCliMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,6 +10,7 @@ import type {
   AuthSource,
   BridgeHealthResponse,
   CatalogResponse,
+  CompactCatalogResponse,
   ConfigScope,
   DiscoveryMode,
   LoopbackBridgeStatus,
@@ -36,7 +40,7 @@ import {
   fetchEndpointModelsAndMeta,
   type NativeModelSpec,
 } from "./discovery.js";
-import { fetchMetadata, normalizeModel, sanitize, type RawModelLike, type RawRemoteModel } from "./metadata.js";
+import { compactCatalogModels, fetchMetadata, normalizeModel, sanitize, type RawModelLike, type RawRemoteModel } from "./metadata.js";
 import {
   CancelledError,
   SafeError,
@@ -86,17 +90,19 @@ interface ProviderFact {
   readonly settingsKey?: string;
 }
 
-interface InventoryEntry {
+interface InventoryEntry extends ModelInventory {
+  readonly legacyLimits?: boolean;
   readonly source: string;
   credential: string;
   readonly baseURL: string;
-  readonly models: NativeModelSpec[];
+  readonly fingerprint?: string;
   readonly refreshedAt: number;
 }
 
 interface CachedProviderMeta {
   readonly fingerprint: string;
   readonly time: number;
+  readonly history?: { readonly seen: Set<string>; readonly missing: Set<string> };
   readonly result: {
     readonly status: string;
     readonly updatedAt?: string;
@@ -122,6 +128,10 @@ function normalizeBaseURL(raw: string): string {
 
 function sourceOf(baseURL: string, pkg: string | undefined, integrationID: string): string {
   return JSON.stringify([normalizeBaseURL(baseURL), pkg || NATIVE_PACKAGE, integrationID]);
+}
+
+function requestFingerprint(source: string, key?: string, headers: Record<string, string> = {}) {
+  return createHash("sha256").update(JSON.stringify([source, key, Object.entries(headers).sort()])).digest("hex");
 }
 
 function checkpoint(signal: AbortSignal): void {
@@ -164,8 +174,11 @@ export function createProviderService(
   options: PluginOptionsSnapshot,
   store: StudioStore,
   emitEvent?: (name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>) => void,
+  cliHookAvailable = false,
 ) {
+  const readCliStatus = createCliStatusReader();
   const inventory = new Map<string, InventoryEntry>();
+  const metadataCache = new Map<string, CachedProviderMeta>();
   const inventoryCachePath = path.join(
     process.env.XDG_CACHE_HOME || path.join(os.homedir() || os.tmpdir(), ".cache"),
     "opencode-model-studio",
@@ -176,18 +189,28 @@ export function createProviderService(
       const raw = JSON.parse(fs.readFileSync(inventoryCachePath, "utf8")) as Record<string, any>;
       if (isRecord(raw)) {
         for (const [id, item] of Object.entries(raw)) {
+          if (!isRecord(item)) continue;
+          const history = item.history;
+          if (isRecord(history) && typeof history.fingerprint === "string" && Array.isArray(history.seen) && Array.isArray(history.missing)) {
+            metadataCache.set(id, {
+              fingerprint: history.fingerprint, time: 0, result: { status: "API metadata not loaded yet" },
+              history: { seen: new Set(history.seen), missing: new Set(history.missing) },
+            });
+          }
           if (
-            isRecord(item) &&
             typeof item.source === "string" &&
             typeof item.baseURL === "string" &&
             Array.isArray(item.models) &&
-            item.models.length > 0
+            (item.models.length > 0 || (Array.isArray(item.missing) && item.missing.length > 0))
           ) {
             inventory.set(id, {
               source: item.source,
+              legacyLimits: item.limitsVersion !== 2,
               credential: "",
               baseURL: item.baseURL,
               models: item.models as NativeModelSpec[],
+              missing: Array.isArray(item.missing) ? item.missing.filter(m => isRecord(m) && typeof m.id === "string") : [],
+              fingerprint: typeof item.fingerprint === "string" ? item.fingerprint : undefined,
               refreshedAt: typeof item.refreshedAt === "number" ? item.refreshedAt : 0,
             });
           }
@@ -200,15 +223,22 @@ export function createProviderService(
   function saveInventoryCache(): void {
     if (!host.provider?.transform || !host.model?.transform) return;
     try {
-      const snapshot: Record<string, { source: string; baseURL: string; models: NativeModelSpec[]; refreshedAt: number }> = {};
+      const snapshot: Record<string, Record<string, unknown>> = Object.create(null);
       for (const [id, entry] of inventory) {
-        if (entry.models.length === 0) continue;
+        if ((!entry.models.length && !entry.missing?.length) || urlSecrets(entry.baseURL).length) continue;
         snapshot[id] = {
+          limitsVersion: entry.legacyLimits ? undefined : 2,
           source: entry.source,
           baseURL: entry.baseURL,
           models: entry.models,
+          missing: entry.missing,
+          fingerprint: entry.fingerprint,
           refreshedAt: entry.refreshedAt,
         };
+      }
+      for (const [id, { fingerprint, history }] of metadataCache) {
+        if (!history) continue;
+        (snapshot[id] ??= {}).history = { fingerprint, seen: [...history.seen], missing: [...history.missing] };
       }
       fs.mkdirSync(path.dirname(inventoryCachePath), { recursive: true, mode: 0o700 });
       fs.writeFileSync(inventoryCachePath, JSON.stringify(snapshot), { mode: 0o600 });
@@ -217,7 +247,6 @@ export function createProviderService(
     }
   }
   const lastErrors = new Map<string, string>();
-  const metadataCache = new Map<string, CachedProviderMeta>();
   const pending = new Map<string, { readonly baseURL: string; readonly source: string }>();
   const prepared = new Map<string, InventoryEntry>();
   const attempted = new Set<string>();
@@ -234,6 +263,26 @@ export function createProviderService(
   const lifetime = new AbortController();
   let queue: Promise<unknown> = Promise.resolve();
   let catalogQueue: Promise<unknown> = Promise.resolve();
+  // Catalog-only reads are used by the live window and can repeat on host event
+  // bursts. Cache the computed payload briefly; explicit refreshes and every
+  // provider/config mutation bypass or clear it.
+  const catalogCache = new Map<string, { readonly time: number; readonly result: CatalogResponse | CompactCatalogResponse }>();
+  const CATALOG_CACHE_TTL = 5_000;
+  let catalogRevision = 0;
+  let providersCache: { readonly time: number; readonly result: ProvidersListResponse } | undefined;
+  const PROVIDERS_CACHE_TTL = 3_000;
+  function invalidateCatalogCache(): void {
+    catalogRevision++;
+    catalogCache.clear();
+  }
+  function invalidateProvidersCache(): void {
+    providersCache = undefined;
+  }
+  function notifyEvent(name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>): void {
+    invalidateCatalogCache();
+    invalidateProvidersCache();
+    emitEvent?.(name, data);
+  }
   const background = new Set<Promise<unknown>>();
   let flags = { reload: false, discover: false, verify: false, pending: false, ownership: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -242,7 +291,9 @@ export function createProviderService(
   let cachedUniversalEfforts = true;
   let cachedDisplayStyle: "slug" | "name" = options.displayStyle;
   let cachedDiscoverOverrides: Record<string, boolean> = {};
+  let cachedLimitOverrides: Record<string, import("../shared/types.js").TokenLimits> = {};
   let cachedModelEndpoints: Record<string, ModelEndpointMode> = {};
+  const configuredLimits = new Map<string, ModelLimits>();
   const configuredModelPackages = new Map<string, string>();
 
   function endpointInfo(model: RawModelLike, providerPackage: string | undefined, configuredPackage?: string): ModelEndpointInfo {
@@ -250,14 +301,19 @@ export function createProviderService(
     const mode = cachedModelEndpoints[ref] ?? "auto";
     configuredPackage ??= configuredModelPackages.get(ref);
     const entry = inventory.get(model.providerID);
-    const detected = entry?.source === candidates.get(model.providerID)?.source ?
+    const hint = entry?.source === candidates.get(model.providerID)?.source ?
       entry?.models.find(item => item.id === model.id)?.endpoint : undefined;
+    const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
+    const selectedCli = packageCliMode(model.package);
+    const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
     return {
       mode,
-      effective: packageProtocol(model.package ?? providerPackage) ?? null,
-      detected: detected === "responses" || detected === "chat-completions" ? detected : null,
+      effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
+      detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
-      editable: packageProtocol(providerPackage) !== undefined && packageProtocol(model.package ?? providerPackage) !== undefined,
+      editable: packageProtocol(providerPackage) !== undefined && packageProtocol(originalPackage) !== undefined,
+      supportsCli: cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
+        (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text")),
     };
   }
 
@@ -271,8 +327,17 @@ export function createProviderService(
       ]);
       const model = models.find((item: RawModelLike) => item.providerID === input.providerID && item.id === input.modelID);
       const provider = providers.find((item: any) => item.id === input.providerID);
-      if (!model || !provider) return fallback;
-      return endpointInfo(model, provider.package);
+      if (!provider) return fallback;
+      if (!model) {
+        const configured = configuredModelPackages.get(JSON.stringify([input.providerID, input.modelID]));
+        const override = cachedModelEndpoints[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
+        const info = endpointInfo({ providerID: input.providerID, id: input.modelID }, provider.package, configured);
+        const effective = override === "auto" ? (configured ? packageProtocol(configured) : info.detected ?? info.effective)
+          : override === "provider-default" ? info.effective : isCliEndpointMode(override) ? null : override;
+        return { ...info, supportsCli: false, effective: effective ?? null };
+      }
+      const info = endpointInfo(model, provider.package);
+      return info.supportsCli ? { ...info, cli: await readCliStatus() } : info;
     } catch {
       return fallback;
     }
@@ -289,7 +354,12 @@ export function createProviderService(
       ]);
       const model = models.find((item: RawModelLike) => item.providerID === input.providerID && item.id === input.modelID);
       const provider = providers.find((item: any) => item.id === input.providerID);
-      if (!model || !provider || !endpointInfo(model, provider.package).editable || !host.model?.reload) {
+      const info = model && provider ? endpointInfo(model, provider.package) : undefined;
+      if (isCliEndpointMode(input.mode) && !info?.supportsCli) {
+        return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
+      }
+      const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
+      if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {
         return { ok: false, message: "Endpoint switching is available for configured OpenAI-compatible text models only." };
       }
       if (input.mode === "anthropic-messages") {
@@ -313,10 +383,13 @@ export function createProviderService(
     readonly universalReasoningEfforts: boolean;
     readonly displayStyle: "slug" | "name";
     readonly providerDiscoverOverrides: Record<string, boolean>;
+    readonly limitOverrides?: Record<string, import("../shared/types.js").TokenLimits>;
   }) {
     cachedUniversalEfforts = settings.universalReasoningEfforts;
     cachedDisplayStyle = settings.displayStyle;
     cachedDiscoverOverrides = settings.providerDiscoverOverrides;
+    if (JSON.stringify(cachedLimitOverrides) !== JSON.stringify(settings.limitOverrides ?? {})) invalidateCatalogCache();
+    cachedLimitOverrides = settings.limitOverrides ?? {};
   }
 
   function effectiveDiscoverOption(id: string): boolean | undefined {
@@ -402,6 +475,8 @@ export function createProviderService(
 
   function drop(id: string): void {
     inventory.delete(id);
+    metadataCache.delete(id);
+    invalidateCatalogCache();
     lastErrors.delete(id);
     for (const key of [...attempted]) {
       if (key.startsWith(`${id}\n`)) attempted.delete(key);
@@ -421,7 +496,10 @@ export function createProviderService(
         injected = next;
         return;
       }
+      configuredLimits.clear();
       for (const [id, entry] of inventory) {
+        // A persisted cache has not yet been checked against this connection.
+        if (entry.fingerprint && !entry.credential) continue;
         const added = pending.get(id);
         if (added) {
           if (added.source !== entry.source) continue;
@@ -440,7 +518,20 @@ export function createProviderService(
         }
         const ids = new Set<string>();
         for (const model of entry.models) {
-          editor.models.update(id, model.id, (draft: Record<string, unknown>) => applyNativeModel(draft, model));
+          editor.models.update(id, model.id, (draft: Record<string, unknown>) => {
+            const original = draft.limit;
+            const explicit = readLimits({ limit: original });
+            if (original) configuredLimits.set(JSON.stringify([id, model.id]), explicit);
+            applyNativeModel(draft, model);
+            // Pre-versioned inventories have no trustworthy limit provenance. Keep
+            // offline model identities, but defer their limits to the normal refresh.
+            const tier = tierBudget(model.upstreamID ?? model.id, id, entry.baseURL);
+            if (tier) draft.limit = cappedLimits(tier, explicit, entry.legacyLimits ? {} : model.limit);
+            else if (entry.legacyLimits) {
+              if (original) draft.limit = original;
+              else delete draft.limit;
+            }
+          });
           ids.add(model.id);
         }
         next.set(id, ids);
@@ -495,7 +586,7 @@ export function createProviderService(
       for (const candidate of next.values()) {
         if (!attempted.has(attemptKey(candidate))) patch.discover = true;
       }
-      if (external && inventory.size > 0) patch.verify = true;
+      if (inventory.size > 0 && (external || [...next.keys()].some(id => inventory.get(id)?.credential === ""))) patch.verify = true;
       if (external && pending.size > 0) patch.pending = true;
       if (external && needsOwnershipProbe()) {
         ownershipStale = true;
@@ -513,9 +604,34 @@ export function createProviderService(
       for (const model of editor.list()) {
         const record = editor.provider.get(model.providerID);
         const providerPackage = record?.provider?.package;
-        const configuredPackage = record?.models?.get(model.id)?.package ?? model.package;
+        const raw = record?.models?.get(model.id);
+        const configuredPackage = raw?.package ?? (model.package !== providerPackage ? model.package : undefined);
+        const ref = JSON.stringify([model.providerID, model.id]);
+        if (!injected.get(model.providerID)?.has(model.id)) {
+          if (raw?.limit) configuredLimits.set(ref, readLimits(raw));
+          else configuredLimits.delete(ref);
+        }
+        const tier = tierBudget(model.modelID ?? model.id, model.providerID, record?.provider?.settings?.baseURL);
+        if (tier) editor.update(model.providerID, model.id, (draft: any) => {
+          draft.limit = cappedLimits(tier, configuredLimits.get(ref) ?? {}, readLimits(draft));
+        });
+        const providerLimitOverride = cachedLimitOverrides[JSON.stringify([model.providerID])];
+        const modelLimitOverride = cachedLimitOverrides[ref];
+        if (providerLimitOverride || modelLimitOverride) editor.update(model.providerID, model.id, (draft: any) => {
+          const effective = overrideLimits(readLimits(draft), providerLimitOverride, modelLimitOverride, tier);
+          draft.limit = { ...draft.limit, ...effective };
+        });
         if (typeof configuredPackage === "string") configuredModelPackages.set(JSON.stringify([model.providerID, model.id]), configuredPackage);
         const info = endpointInfo(model, providerPackage, configuredPackage);
+        if (isCliEndpointMode(info.mode)) {
+          // A saved CLI preference must never silently fall back to HTTP after a host downgrade.
+          const cliPackage = cliEndpointPackage(info.mode);
+          editor.update(model.providerID, model.id, (draft: any) => {
+            if (info.supportsCli) draft.package = cliPackage;
+            else draft.enabled = false;
+          });
+          continue;
+        }
         if (!info.editable) continue;
         const protocol = info.mode === "responses" || info.mode === "chat-completions" ? info.mode :
           info.mode === "auto" && !configuredPackage ? info.detected : null;
@@ -598,6 +714,7 @@ export function createProviderService(
       checkpoint(signal);
       await host.model?.reload?.();
       checkpoint(signal);
+      invalidateCatalogCache();
     });
   }
 
@@ -745,23 +862,30 @@ export function createProviderService(
   }
 
   async function verifyConnections(signal: AbortSignal): Promise<boolean> {
-    let dropped = false;
+    let changed = false;
     for (const [id, entry] of [...inventory]) {
       const candidate = candidates.get(id);
       if (!candidate) continue;
       let identity: string;
       try {
-        identity = await credentialIdentity(candidate);
+        const resolved = await executionCredential(candidate);
+        if (entry.fingerprint && requestFingerprint(candidate.source, resolved.key) !== entry.fingerprint) identity = "unavailable";
+        else identity = resolved.identity;
       } catch {
         identity = "unavailable";
       }
       checkpoint(signal);
-      if (inventory.get(id) !== entry || entry.credential === "" || identity === entry.credential) continue;
+      if (inventory.get(id) !== entry || identity === entry.credential) continue;
+      if (!entry.credential && identity !== "unavailable") {
+        entry.credential = identity;
+        changed = true;
+        continue;
+      }
       drop(id);
       lastErrors.set(id, `${id}: active connection changed; models discovered with previous connection were removed`);
-      dropped = true;
+      changed = true;
     }
-    return dropped;
+    return changed;
   }
 
   async function credentialIdentity(target: { readonly id: string; readonly integrationID: string; readonly settingsKey?: string }): Promise<string> {
@@ -808,9 +932,7 @@ export function createProviderService(
     fetchedAt: number,
     secrets: readonly string[],
   ): void {
-    const fp = createHash("sha256")
-      .update(JSON.stringify([candidate.baseURL, apiKey, {}, undefined]))
-      .digest("hex");
+    const fp = requestFingerprint(candidate.source, apiKey);
     const sanitizedModels = new Map<string, RawRemoteModel>();
     for (const [id, raw] of rawById) {
       sanitizedModels.set(id, sanitize(raw, secrets));
@@ -838,12 +960,15 @@ export function createProviderService(
   async function discoverCandidate(candidate: Candidate, signal: AbortSignal) {
     const secrets = [candidate.settingsKey, ...urlSecrets(candidate.baseURL)].filter((v): v is string => Boolean(v));
     let identity: string | undefined;
+    let fp: string | undefined;
     try {
       const credential = await executionCredential(candidate);
       identity = credential.identity;
+      fp = requestFingerprint(candidate.source, credential.key);
       if (credential.key) secrets.push(credential.key);
       checkpoint(signal);
       const output = await discoverAndEnrich(candidate.baseURL, {
+        providerID: candidate.id,
         ...(credential.key ? { apiKey: credential.key } : {}),
         signal,
         displayStyle: candidate.displayStyle,
@@ -858,10 +983,11 @@ export function createProviderService(
         output.fetchedAt,
         secrets,
       );
-      return { ok: true as const, candidate, identity, models: output.nativeModels };
+      return { ok: true as const, candidate, identity, models: output.nativeModels,
+        fingerprint: fp, complete: output.complete === true };
     } catch (error) {
       if (signal.aborted) throw new CancelledError();
-      return { ok: false as const, candidate, ...(identity ? { identity } : {}), message: safeMessage(error, secrets) };
+      return { ok: false as const, candidate, fingerprint: fp, ...(identity ? { identity } : {}), message: safeMessage(error, secrets) };
     }
   }
 
@@ -955,6 +1081,7 @@ export function createProviderService(
       const keep =
         previous !== undefined &&
         previous.source === source &&
+        (!previous.fingerprint || previous.fingerprint === outcome.fingerprint) &&
         (previous.credential === "" || (outcome.identity !== undefined && previous.credential === outcome.identity));
       if (previous && !keep && (!outcome.ok || outcome.models.length === 0)) {
         inventory.delete(id);
@@ -983,7 +1110,8 @@ export function createProviderService(
         source,
         credential: outcome.identity,
         baseURL: outcome.candidate.baseURL,
-        models: outcome.models,
+        fingerprint: outcome.fingerprint,
+        ...reconcileInventory(keep && previous.fingerprint ? previous : undefined, outcome.models, outcome.complete),
         refreshedAt: Date.now(),
       });
       updated.push(id);
@@ -994,8 +1122,8 @@ export function createProviderService(
     if (changed) {
       saveInventoryCache();
       await reloadHost(signal);
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
-      emitEvent?.("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: totalModels });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: totalModels });
     }
     return {
       providerCount: selected.length,
@@ -1090,6 +1218,7 @@ export function createProviderService(
       readonly baseURL: string;
       readonly name?: string;
       readonly apiKey?: string;
+      readonly apiMode?: "auto" | "responses" | "chat-completions" | "anthropic-messages";
       readonly scope?: ConfigScope;
       readonly overwrite?: boolean;
       readonly discover?: boolean;
@@ -1104,6 +1233,9 @@ export function createProviderService(
     if (!checked.ok) return { ok: false, code: "invalid", message: checked.message };
     const baseURL = normalizeBaseURL(checked.url.href);
     const targetOrigin = checked.url.origin;
+    if (input.apiMode === "anthropic-messages") {
+      return { ok: false, code: "invalid", message: "Anthropic Messages discovery is not supported by the OpenAI-compatible provider manager." };
+    }
 
     const currentSettings = await store.getSettings();
     const scope: ConfigScope =
@@ -1151,6 +1283,13 @@ export function createProviderService(
     }
 
     const fileEntry = fileProviders[id];
+    const selectedPackage = input.apiMode === "responses"
+      ? NATIVE_RESPONSES_PACKAGE
+      : input.apiMode === "chat-completions" || input.apiMode === "auto"
+        ? NATIVE_PACKAGE
+        : isRecord(fileEntry) && typeof fileEntry.package === "string" && fileEntry.package
+          ? fileEntry.package
+          : NATIVE_PACKAGE;
     const startState = hostState(id);
     const startSource = candidates.get(id)?.source;
     const conflict = (): ProviderSaveResult => ({
@@ -1228,6 +1367,7 @@ export function createProviderService(
     let discovered: Awaited<ReturnType<typeof discoverAndEnrich>>;
     try {
       discovered = await discoverAndEnrich(baseURL, {
+        providerID: id,
         ...(apiKey ? { apiKey } : {}),
         signal,
         displayStyle: effectiveDisplayStyle(id),
@@ -1257,7 +1397,11 @@ export function createProviderService(
       const result = await persistProvider(
         targetConfig,
         id,
-        { name: input.name?.trim() || undefined, package: NATIVE_PACKAGE, baseURL },
+        {
+          name: input.name?.trim() || undefined,
+          package: selectedPackage,
+          baseURL,
+        },
         { overwrite: input.overwrite, signal, expect: { entry: fileEntry } },
       );
       configPath = result.path;
@@ -1278,11 +1422,14 @@ export function createProviderService(
     const savedPkg = isRecord(fileEntry) && typeof fileEntry.package === "string" ? fileEntry.package : NATIVE_PACKAGE;
     const source = sourceOf(baseURL, savedPkg, target.integrationID);
     const savedSource = source;
+    const previous = inventory.get(id);
+    const fp = requestFingerprint(source, apiKey);
     const entry: InventoryEntry = {
       source,
       credential: identity,
       baseURL,
-      models: discovered.nativeModels,
+      fingerprint: fp,
+      ...reconcileInventory(previous?.fingerprint === fp ? previous : undefined, discovered.nativeModels, discovered.complete),
       refreshedAt: discovered.fetchedAt,
     };
 
@@ -1345,11 +1492,16 @@ export function createProviderService(
 
     if (!live) {
       // Force host reload so global/project edit becomes active immediately
+      if (candidates.get(id)?.source === source) {
+        prepared.delete(id);
+        inventory.set(id, entry);
+      }
       await reloadHost(signal);
     }
+    saveInventoryCache();
     scheduleReconcile({ verify: true });
-    emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
-    emitEvent?.("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: discovered.nativeModels.length });
+    notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
+    notifyEvent("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: discovered.nativeModels.length });
 
     return {
       ok: true,
@@ -1367,6 +1519,7 @@ export function createProviderService(
       readonly baseURL: string;
       readonly name?: string;
       readonly apiKey?: string;
+      readonly apiMode?: "auto" | "responses" | "chat-completions" | "anthropic-messages";
       readonly scope?: ConfigScope;
       readonly overwrite?: boolean;
       readonly discover?: boolean;
@@ -1403,10 +1556,10 @@ export function createProviderService(
       pending.delete(id);
       prepared.delete(id);
       drop(id);
-      metadataCache.delete(id);
+      saveInventoryCache();
       await reloadHost(signal);
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
-      emitEvent?.("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: 0 });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("catalogUpdated", { updatedAt: new Date().toISOString(), modelCount: 0 });
       return {
         ok: true,
         message: `Removed '${id}' from ${result.path}${result.cleanedDiscover ? " and cleared its discover override" : ""}. Credentials/env vars were kept.`,
@@ -1454,7 +1607,7 @@ export function createProviderService(
         await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
         metadataCache.delete(input.providerID);
       }
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return {
         ok: true,
         message: `Added API key '${input.label.trim()}' for '${input.providerID}'.`,
@@ -1480,7 +1633,7 @@ export function createProviderService(
       const res = await store.selectProviderKey(input.providerID, input.keyId, existingCred.key);
       await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue });
       metadataCache.delete(input.providerID);
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return {
         ok: true,
         message: `Switched active API key for '${input.providerID}'.`,
@@ -1503,7 +1656,7 @@ export function createProviderService(
         await host.integration?.connect?.key({ integrationID, key: res.nextActiveKeyValue }).catch(() => {});
         metadataCache.delete(input.providerID);
       }
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return {
         ok: true,
         message: `Removed API key from '${input.providerID}'.`,
@@ -1536,7 +1689,7 @@ export function createProviderService(
         await host.integration?.connect?.key({ integrationID, key: res.activeKeyValue }).catch(() => {});
         metadataCache.delete(input.providerID);
       }
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return {
         ok: true,
         message: `Imported ${res.imported} API key(s) for '${input.providerID}'.`,
@@ -1558,7 +1711,7 @@ export function createProviderService(
     if (idError) return { ok: false, message: idError };
     try {
       const res = await store.setProviderKeyPolicy(input.providerID, input.rotation);
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return { ok: true, message: `Rotation policy set to '${res.keyRotation}'.`, ...res };
     } catch (error) {
       return { ok: false, message: safeMessage(error) };
@@ -1580,7 +1733,7 @@ export function createProviderService(
         await host.integration?.connect?.key({ integrationID, key: res.selectedKeyValue }).catch(() => {});
         metadataCache.delete(input.providerID);
       }
-      emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+      notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
       return {
         ok: true,
         message: `Rotated '${input.providerID}' to API key '${res.selectedLabel}'.`,
@@ -1635,7 +1788,7 @@ export function createProviderService(
     );
     const updated = (await store.listProviderKeys())[input.providerID];
     const okCount = results.filter((r) => r.ok).length;
-    emitEvent?.("providersUpdated", { updatedAt: new Date().toISOString() });
+    notifyEvent("providersUpdated", { updatedAt: new Date().toISOString() });
     return {
       ok: true,
       message: `Tested ${results.length} key(s): ${okCount} healthy.`,
@@ -1688,7 +1841,10 @@ export function createProviderService(
     return { checkedAt: Date.now(), bridges };
   }
 
-  async function listManagedProviders(): Promise<ProvidersListResponse> {
+  async function listManagedProviders(refresh = false): Promise<ProvidersListResponse> {
+    if (refresh) invalidateProvidersCache();
+    const cached = providersCache;
+    if (cached && Date.now() - cached.time < PROVIDERS_CACHE_TTL) return cached.result;
     const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings, savedKeys] = await Promise.all([
       host.provider?.list() ?? Promise.resolve({ data: [] }),
       host.model?.list() ?? Promise.resolve({ data: [] }),
@@ -1764,6 +1920,7 @@ export function createProviderService(
           meta?.result.status ??
           (inv ? `Discovered ${inv.models.length} model(s)` : discoveryMode === "explicit" ? "Configured / static" : "Ready");
 
+        const apiMode = packageProtocol(pkg);
         return {
           id,
           name,
@@ -1773,6 +1930,7 @@ export function createProviderService(
           inGlobalConfig,
           inProjectConfig,
           authSource,
+          ...(apiMode ? { apiMode } : {}),
           discoveryMode,
           ...(discoverOverride !== undefined ? { discoverOverride } : {}),
           modelCount: modelCounts.get(id) ?? 0,
@@ -1790,18 +1948,20 @@ export function createProviderService(
       }),
     );
 
-    return {
+    const result = {
       providers: list,
       globalConfigPath: cfg.globalPath ?? "",
       projectConfigPath: cfg.projectPath,
       defaultModel: cfg.defaultModel,
     };
+    providersCache = { time: Date.now(), result };
+    return result;
   }
 
   async function buildCatalog(
-    input: { readonly refresh?: boolean; readonly catalogOnly?: boolean },
+    input: { readonly refresh?: boolean; readonly catalogOnly?: boolean; readonly compact?: boolean },
     callerSignal?: AbortSignal,
-  ): Promise<CatalogResponse> {
+  ): Promise<CatalogResponse | CompactCatalogResponse> {
     const signal = link(callerSignal);
     signal.throwIfAborted();
     const [{ data: models }, { data: providers }] = await Promise.all([
@@ -1831,11 +1991,17 @@ export function createProviderService(
     }
     for (const provider of providers) collect(provider.settings);
 
+    const modelsByProvider = new Map<string, RawModelLike[]>();
+    for (const model of models) {
+      const group = modelsByProvider.get(model.providerID);
+      if (group) group.push(model);
+      else modelsByProvider.set(model.providerID, [model]);
+    }
     const targets = await Promise.all(
       providers
-        .filter((p: any) => models.some((m: any) => m.providerID === p.id))
+        .filter((p: any) => modelsByProvider.has(p.id) || inventory.get(p.id)?.missing?.length)
         .map(async (provider: any) => {
-          const model = models.find((m: any) => m.providerID === provider.id);
+          const model = modelsByProvider.get(provider.id)?.[0];
           const target: {
             provider: any;
             baseURL: string | undefined;
@@ -1872,6 +2038,10 @@ export function createProviderService(
 
     const secretList = [...secrets];
     const results = new Map<string, CachedProviderMeta["result"]>();
+    const matchingInventory = new Map<string, InventoryEntry>();
+    const missingConfigured = new Map<string, Set<string>>();
+    let inventoryChanged = false;
+    let historyChanged = false;
     let cursor = 0;
 
     await Promise.all(
@@ -1880,14 +2050,17 @@ export function createProviderService(
           signal.throwIfAborted();
           const target = targets[cursor++];
           const id = target.provider.id as string;
-          const fp = createHash("sha256")
-            .update(JSON.stringify([target.baseURL, target.apiKey, target.headers, target.skip]))
-            .digest("hex");
           const previous = metadataCache.get(id);
           if (target.skip) {
             results.set(id, { status: target.skip });
             continue;
           }
+          const source = sourceOf(target.baseURL!, target.provider.package, target.provider.integrationID ?? id);
+          const fp = requestFingerprint(source, target.apiKey, target.headers);
+          const entry = inventory.get(id);
+          if (entry?.fingerprint === fp) matchingInventory.set(id, entry);
+          let history = previous?.fingerprint === fp ? previous.history : undefined;
+          if (history?.missing.size) missingConfigured.set(id, history.missing);
           if (!input.refresh && previous?.fingerprint === fp && Date.now() - previous.time < METADATA_CACHE_TTL) {
             results.set(id, previous.result);
             continue;
@@ -1899,6 +2072,43 @@ export function createProviderService(
           let result: CachedProviderMeta["result"];
           try {
             const raw = await fetchMetadata({ baseURL: target.baseURL!, headers: target.headers, apiKey: target.apiKey }, signal);
+            signal.throwIfAborted();
+            if (metadataCache.get(id) !== previous || inventory.get(id) !== entry) continue;
+            const listed = new Set(raw.models.map(model => model.id));
+            const complete = raw.complete === true && listed.size > 0;
+            if (entry?.fingerprint === fp) {
+              // A metadata refresh can also retire or restore previously discovered
+              // routes, but must never register a new, unenriched model.
+              const known = entry.models.concat(entry.missing ?? []);
+              const active = known.filter(model => listed.has(model.upstreamID ?? model.id));
+              const next = reconcileInventory(entry, active, complete);
+              if (next.models.length !== entry.models.length || next.models.some((model, i) => model !== entry.models[i])) {
+                const updated = { ...entry, ...next };
+                inventory.set(id, updated);
+                matchingInventory.set(id, updated);
+                inventoryChanged = true;
+              }
+            }
+            // Explicit configuration isn't evidence that an endpoint ever listed
+            // the model. Remember only hashes of previously confirmed upstream IDs.
+            const seen = new Set<string>();
+            const missing = new Set<string>();
+            for (const model of modelsByProvider.get(id) ?? []) {
+              if (injected.get(id)?.has(model.id)) continue;
+              const upstream = model.modelID ?? model.id;
+              const key = fingerprint(upstream);
+              if (listed.has(upstream)) seen.add(key);
+              else if (history?.seen.has(key)) {
+                seen.add(key);
+                if (complete || history.missing.has(key)) missing.add(key);
+              }
+            }
+            if (seen.size || history) {
+              history = { seen, missing };
+              if (missing.size) missingConfigured.set(id, missing);
+              else missingConfigured.delete(id);
+              historyChanged = true;
+            }
             const limits = sanitize(
               Object.fromEntries(
                 Object.entries(raw.extra).filter(([key]) => /quota|rate.?limit|allowance|remaining|reset|budget|credit|^limits$/.test(key)),
@@ -1915,6 +2125,7 @@ export function createProviderService(
             };
           } catch (error) {
             signal.throwIfAborted();
+            if (metadataCache.get(id) !== previous || inventory.get(id) !== entry) continue;
             const message = error instanceof Error ? error.message : "";
             const status = /^HTTP \d+$|^Model response exceeds 8 MiB$|^Unrecognized model response$/.test(message)
               ? message
@@ -1926,7 +2137,7 @@ export function createProviderService(
               result = { status };
             }
           }
-          metadataCache.set(id, { fingerprint: fp, time: Date.now(), result });
+          metadataCache.set(id, { fingerprint: fp, time: Date.now(), result, history });
           results.set(id, result);
         }
       }),
@@ -1936,17 +2147,49 @@ export function createProviderService(
       if (!targets.some((t) => t.provider.id === id)) metadataCache.delete(id);
     }
 
+    if (inventoryChanged || historyChanged) {
+      saveInventoryCache();
+      invalidateCatalogCache();
+    }
+    if (inventoryChanged) {
+      invalidateProvidersCache();
+      await reloadHost(signal);
+    }
+
     const providerByID = new Map(providers.map((p: any) => [p.id as string, p]));
     const registry = cachedRegistryLinks();
     // Per-row endpoint info is resolved lazily by the inspector (endpointResolve);
     // shipping it for every row cost ~110B × N on every catalog fetch.
-    const rows = models
+    const catalogModels: RawModelLike[] = [...(inventoryChanged && host.model ? (await host.model.list()).data : models)];
+    const withdrawn = new Set<string>();
+    for (const [providerID, entry] of matchingInventory) {
+      if (!entry.missing?.length || entry !== inventory.get(providerID)) continue;
+      const hostIDs = new Set(catalogModels.filter(m => m.providerID === providerID).map(m => m.id));
+      for (const model of entry.missing) {
+        const ref = JSON.stringify([providerID, model.id]);
+        withdrawn.add(ref);
+        if (!hostIDs.has(model.id)) catalogModels.push({ ...model, providerID, modelID: model.upstreamID });
+      }
+    }
+    const rows = catalogModels
       .filter((m: RawModelLike) => m.enabled !== false)
       .map((model: RawModelLike) => {
         const remote = results.get(model.providerID)?.models?.get(model.id);
         const linked = registry?.get(`${model.providerID}/${model.id}`);
         const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
-        return normalizeModel(model, (providerByID.get(model.providerID) ?? {}) as { name?: string }, metadata, secretList);
+        const ref = JSON.stringify([model.providerID, model.id]);
+        const row = normalizeModel(
+          model,
+          (providerByID.get(model.providerID) ?? {}) as { name?: string },
+          metadata,
+          secretList,
+          { skipSelectionKey: input.compact, configured: configuredLimits.get(ref) },
+        );
+        const tier = tierBudget(model.modelID ?? model.id, model.providerID, providerByID.get(model.providerID)?.settings?.baseURL);
+        const limited = applyCatalogLimits(row, cachedLimitOverrides, tier);
+        return withdrawn.has(ref) ||
+          missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id))
+          ? { ...limited, missingFromProvider: true } : limited;
       });
 
     let usage: unknown = null;
@@ -1956,32 +2199,56 @@ export function createProviderService(
       usage = null;
     }
 
+    const providerRows = targets.map(({ provider }) => {
+      const result = results.get(provider.id);
+      return sanitize(
+        {
+          id: provider.id,
+          name: provider.name ?? provider.id,
+          status: result?.status,
+          updatedAt: result?.updatedAt ?? null,
+          limits: result?.limits ?? null,
+          metadata: result?.metadata ?? null,
+        },
+        secretList,
+      );
+    });
+    const updatedAt = new Date().toISOString();
+    if (input.compact) {
+      return {
+        compact: 1,
+        ...compactCatalogModels(rows),
+        providers: providerRows,
+        updatedAt,
+        usage,
+      };
+    }
+
     return {
       models: rows,
-      providers: targets.map(({ provider }) => {
-        const result = results.get(provider.id);
-        return sanitize(
-          {
-            id: provider.id,
-            name: provider.name ?? provider.id,
-            status: result?.status,
-            updatedAt: result?.updatedAt ?? null,
-            limits: result?.limits ?? null,
-            metadata: result?.metadata ?? null,
-          },
-          secretList,
-        );
-      }),
-      updatedAt: new Date().toISOString(),
+      providers: providerRows,
+      updatedAt,
       usage,
     };
   }
 
   function getCatalog(
-    input: { readonly refresh?: boolean; readonly catalogOnly?: boolean } = {},
+    input: { readonly refresh?: boolean; readonly catalogOnly?: boolean; readonly compact?: boolean } = {},
     callerSignal?: AbortSignal,
-  ): Promise<CatalogResponse> {
-    if (input.catalogOnly) return buildCatalog(input, callerSignal);
+  ): Promise<CatalogResponse | CompactCatalogResponse> {
+    if (input.catalogOnly) {
+      if (!input.refresh) {
+        const cacheKey = input.compact ? "compact" : "full";
+        const cached = catalogCache.get(cacheKey);
+        if (cached && Date.now() - cached.time < CATALOG_CACHE_TTL) return Promise.resolve(cached.result);
+        const revision = catalogRevision;
+        return buildCatalog(input, callerSignal).then((result) => {
+          if (revision === catalogRevision) catalogCache.set(cacheKey, { time: Date.now(), result });
+          return result;
+        });
+      }
+      return buildCatalog(input, callerSignal);
+    }
     const run = () => buildCatalog(input, callerSignal);
     const result = catalogQueue.then(run, run);
     catalogQueue = result.catch(() => {});
@@ -1989,6 +2256,8 @@ export function createProviderService(
   }
 
   function configChanged(): void {
+    invalidateCatalogCache();
+    invalidateProvidersCache();
     const recheck = () => {
       if (lifetime.signal.aborted) return;
       if (needsOwnershipProbe()) ownershipStale = true;
@@ -2010,6 +2279,8 @@ export function createProviderService(
         for await (const event of subscribe.call(host.event, { signal: lifetime.signal })) {
           if (lifetime.signal.aborted) break;
           if (event.type === "credential.updated" || event.type === "credential.switched") {
+            invalidateCatalogCache();
+            invalidateProvidersCache();
             scheduleReconcile({ verify: true });
           }
           if (event.type === "config.updated") {

@@ -33,7 +33,7 @@ export function SidePanel(props: {
 
   const miniModels = () => {
     const q = query().toLowerCase().trim();
-    const list = store.rankedModels();
+    const list = store.selectableModels();
     const matched = q
       ? list.filter((m) => `${m.name} ${m.id} ${m.providerID} ${m.provider}`.toLowerCase().includes(q))
       : list;

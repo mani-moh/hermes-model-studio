@@ -229,6 +229,7 @@ function createCatalogHarness() {
   const source = fs.readFileSync(entry, 'utf8');
   vm.runInNewContext(`(function (require, module, exports) {\n${source}\n})(require, module, module.exports);`, { require: localRequire, module, console }, { filename: entry });
   const ctx = {
+    CreateSignal() { return { Fire() {}, Version: () => 0 }; },
     CreateEditor(initial = '') {
       let value = initial, version = 0;
       const editor = { Text: () => value, SetText: next => { value = next; version++; }, Version: () => version, Focus() {} };
@@ -273,9 +274,19 @@ function createCatalogHarness() {
     Handler: handler => handler,
   };
   const render = () => panel.render(view, props);
-  const useButton = tree => flatten(tree).find(node => node.kind === 'button' && node.args[0].text === 'Use model').args[0];
+  const useButton = tree => {
+    let found = flatten(tree).find(node => node.kind === 'button' && node.args[0].text === 'Use model');
+    if (!found) {
+      const list = flatten(tree).find(node => node.kind === 'virtualList');
+      for (let index = 0; !found && list && index < list.args[0].count; index++) {
+        found = flatten(list.args[0].renderRow(index)).find(node => node.kind === 'button' && node.args[0].text === 'Use model');
+      }
+    }
+    assert.ok(found, 'model list must expose a Use model action');
+    return found.args[0];
+  };
   return {
-    render, useButton, routeA, sessions, setModelCalls, modelInfoCalls, props,
+    render, useButton, flatten, routeA, sessions, setModelCalls, modelInfoCalls, props,
     setPanelState: next => { panelState = next; },
     setModelInfo: next => { modelInfo = next; },
     setComposerActive: next => { composerActive = next; },
@@ -289,6 +300,21 @@ function createCatalogHarness() {
   };
 }
 
+test('native model catalog gives the list its own growing virtual viewport and bounded row actions', () => {
+  const harness = createCatalogHarness();
+  const tree = harness.render();
+  const nodes = harness.flatten(tree);
+  const list = nodes.find(node => node.kind === 'virtualList');
+  assert.ok(list, 'models must use a virtual list');
+  assert.equal(list.args[0].grow, 1);
+  assert.equal(list.args[0].minH, 0);
+  assert.equal(list.args[0].scrollY, true);
+  assert.equal(list.args[0].count, 2);
+  const row = list.args[0].renderRow(0);
+  const rowButtons = harness.flatten(row).filter(node => node.kind === 'button').map(node => node.args[0].text);
+  for (const action of ['☆', 'Compare', 'Details', 'Test', 'Check', 'Selected']) assert.ok(rowButtons.includes(action), `row should expose ${action}`);
+});
+
 test('native model catalog honors the default variant of an authoritative composer model', () => {
   const harness = createCatalogHarness();
   const defaultVariantText = JSON.stringify(harness.render());
@@ -301,9 +327,10 @@ test('native model catalog honors the default variant of an authoritative compos
 test('native model catalog invalidates cached content when host context changes', () => {
   const harness = createCatalogHarness();
   const { render, useButton } = harness;
+  const listOf = tree => harness.flatten(tree).find(node => node.kind === 'virtualList');
   let tree = render();
-  const unchangedButton = useButton(tree);
-  assert.equal(useButton(render()), unchangedButton, 'unchanged context should reuse the memo');
+  const unchangedList = listOf(tree);
+  assert.equal(listOf(render()), unchangedList, 'unchanged context should reuse the memo');
   harness.setComposerActive(false);
   tree = render();
   assert.equal(useButton(tree).disabled, true, 'memoized content must reflect an inactive composer');

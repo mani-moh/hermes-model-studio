@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import type { MountedSession } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, metrics, modelRef, toCSV } from "../../shared/explorer.js";
+import { DEFAULT_BENCHMARK, formatBenchmarkLabel, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import { StudioRpc } from "../../shared/rpc.js";
 import type { EnrichedModel } from "../../shared/types.js";
 import { formatCount, formatPrice, type StudioClientState } from "../services/studioStore.js";
@@ -74,7 +74,7 @@ export function CompareModal(props: {
     return nums.length ? Math.max(...nums) : null;
   };
   const bestIntel = () => {
-    const nums = props.models.map((m) => metrics(m).score).filter((v): v is number => v != null);
+    const nums = props.models.map((m) => metrics(m, undefined, benchmark()).score).filter((v): v is number => v != null);
     return nums.length ? Math.max(...nums) : null;
   };
   const bestSpeed = () => {
@@ -134,9 +134,9 @@ export function CompareModal(props: {
       ),
     },
     {
-      label: "AA Intelligence Index",
+      get label() { return formatBenchmarkLabel(benchmark()); },
       render: (m) => {
-        const s = metrics(m).score;
+        const s = metrics(m, undefined, benchmark()).score;
         return (
           <span style={{ color: s != null && s === bestIntel() ? "var(--ms-success-fg)" : undefined, "font-weight": s != null && s === bestIntel() ? 600 : undefined }}>
             {formatCount(s)}
@@ -164,11 +164,7 @@ export function CompareModal(props: {
         ),
     },
     {
-      label: "Selected AA Score",
-      render: (m) => formatCount(metrics(m, { ...workload(), currency: currency() }, benchmark()).score),
-    },
-    {
-      label: "Reference Speed",
+      label: "AA reference speed",
       render: (m) => (
         <span style={{ color: m.analysis?.speed != null && m.analysis.speed === bestSpeed() ? "var(--ms-success-fg)" : undefined }}>
           {m.analysis?.speed != null ? `${formatCount(m.analysis.speed)} tok/s` : "—"}
@@ -176,7 +172,7 @@ export function CompareModal(props: {
       ),
     },
     {
-      label: "Reference TTFT",
+      label: "AA reference TTFT",
       render: (m) => (m.analysis?.latency != null ? `${formatCount(m.analysis.latency)}s` : "—"),
     },
     {
