@@ -152,6 +152,7 @@ function createStudioHarness(options = {}) {
     providersList: async () => ({ providers: [] }),
     settingsGet: async () => settings,
     verificationList: async () => ({ records: {} }),
+    quickTestList: async () => ({ records: {} }),
     styleBankList: async () => ({ templates: [] }),
     connectAnalysis: async () => ({ connected: true }),
     endpointResolve: async ({ providerID, modelID }) => {
