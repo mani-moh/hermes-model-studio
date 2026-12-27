@@ -10,8 +10,19 @@ const bundle = await build({
   entryPoints: [fileURLToPath(new URL('src/gui/services/leaderboards.ts', root))],
   bundle: true, write: false, platform: 'browser', format: 'esm',
 });
-const { parseLeaderboard, validateLeaderboard } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
+const { parseLeaderboard, validateLeaderboard, sha256Hex } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
 const parse = (text, name = 'Community.csv') => parseLeaderboard(new File([text], name));
+
+test('SHA-256 verification falls back when Web Crypto is unavailable', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  try {
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+    assert.equal(await sha256Hex(new TextEncoder().encode('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    assert.equal(await sha256Hex(new Uint8Array()), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', descriptor);
+  }
+});
 
 test('CSV preserves signed scores, zero and quoted fields, excluding missing scores and ambiguous IDs', async () => {
   const board = await parse('\ufeffmodel,math,writing,Flagged\r\n"A,B",0,-1.2e1,false\r\nb,,4,0\r\nC,1,2,TRUE\r\nd,4,5,\r\nD,1,2,\r\ne, ,NaN,');

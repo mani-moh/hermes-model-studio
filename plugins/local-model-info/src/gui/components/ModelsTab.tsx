@@ -128,8 +128,9 @@ export function ModelsTab(props: {
     try {
       if (file) await props.store.importBenchmarks(file);
       else await props.store.clearBenchmarks();
-    } catch {
-      setBenchmarkNotice(file ? "Could not import the file. Check its format and score columns." : "Could not clear benchmarks.");
+    } catch (error) {
+      const reason = error instanceof Error && error.message && error.message.length <= 180 && !/[\r\n]/u.test(error.message) ? error.message : "";
+      setBenchmarkNotice(reason || (file ? "Could not import the file. Check its format and score columns." : "Could not clear benchmarks."));
     } finally {
       setBenchmarkBusy(false);
     }
