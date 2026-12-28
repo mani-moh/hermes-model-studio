@@ -2,6 +2,18 @@
 
 Model Studio's OpenCode integration targets the Rune GUI contract bundled with OpenCode Desktop 2.6.7. The GUI and server plugin are separate halves: Desktop loads `gui/plugin.toml`, and OpenCode's server loads the package entry point in `index.js`.
 
+## Web tasks for personal web allowances
+
+In the embedded Studio panel, open **Web tasks**. Ask an agent to “use `web-task` to prepare a Gemini review of this public example, including constraints and expected output” or select **New task**. Other agents in this directory can continue working. Use **Refresh tasks** to see new drafts.
+
+1. Review the complete prompt and remove anything you cannot share. Use **Copy prompt** and open the official site. For an unlisted service choose **Other site** and open it yourself.
+2. Check your account, applicable terms, free allowance and billing in the site. Submit the prompt yourself. Studio does not sign in, submit requests, track quota, retrieve web replies or fall back to an API.
+3. Paste the response into the matching task and choose **Share reply**. Use **Copy instruction for agent** in the conversation that needs it. Agents can list summaries and read returned answers by ID. Review external content before acting on it. Regular OpenCode model calls can still cost money.
+
+Task text persists in OpenCode plugin storage by workspace and directory. Anyone with corresponding Studio access can see it. Delete finished tasks when no longer needed. Deleting a task does not erase copies in chat history, on the clipboard or at a service. Limits: 40 tasks, 64,000 characters per prompt or answer, 800,000 serialized bytes total. Unsaved edits are lost when leaving the tab.
+
+The destinations are [Gemini Apps](https://support.google.com/gemini/answer/16275805?hl=en), [Meta Muse](https://www.meta.com/en-gb/help/subscriptions/1021145227643680), [AI Studio web](https://ai.google.dev/gemini-api/terms) and [ChatGPT Free](https://help.openai.com/en/articles/9275245-chatgpt-free-tier-faq). Keep sensitive, confidential and personal information out of unpaid AI Studio. Check regional and professional-use restrictions. The [Gemini custom app](https://support.google.com/gemini/answer/17209137?hl=en) and [Muse connector](https://www.meta.com/help/superintelligence/1687253048996149) options require separate eligibility and security review. No external connector is enabled.
+
 ## Build
 
 ```sh

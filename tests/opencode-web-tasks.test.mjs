@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import plugin from '../plugins/local-model-info/index.js';
+import { createWebTasks } from '../plugins/local-model-info/dist/server/web-tasks.js';
 
 async function fixture(t, data = new Map(), directory = '/alpha') {
   let tool, rpc;
@@ -20,6 +21,32 @@ async function fixture(t, data = new Map(), directory = '/alpha') {
 }
 
 const draft = { action: 'create', site: 'muse', title: 'Check edge cases', prompt: 'Review public example A.' };
+
+test('queue bounds reject overflow and leave existing replies available', async () => {
+  let data;
+  const { rpc, tool } = createWebTasks({
+    async get() { return structuredClone(data); },
+    async set(_, value) { data = value; },
+  }, '/fixture');
+  const { id } = JSON.parse((await tool.execute(draft)).content);
+  await rpc({ action: 'answer', id, answer: 'sample' });
+  await assert.rejects(rpc({ action: 'answer', id, answer: 'replacement' }));
+  await assert.rejects(tool.execute({ action: 'delete', id }));
+  for (let i = 1; i < 40; i++) await rpc(draft);
+  await assert.rejects(rpc(draft), /40 maximum/);
+  assert.equal(JSON.parse((await tool.execute({ action: 'list' })).content).tasks.length, 40);
+  assert.equal(JSON.parse((await tool.execute({ action: 'read', id })).content).answer, 'sample');
+  await rpc({ action: 'delete', id });
+  await assert.rejects(rpc({ action: 'delete', id }));
+  for (const input of [null, { ...draft, site: 'url' }, { ...draft, url: 'test' }]) await assert.rejects(rpc(input));
+  data = [];
+  const large = { ...draft, prompt: 'a'.repeat(64000) };
+  for (let i = 0; i < 12; i++) await rpc(large);
+  await assert.rejects(rpc(large), /storage full/);
+  assert.equal((await rpc({ action: 'list' })).tasks.length, 12);
+  data = [{}];
+  await assert.rejects(rpc(draft));
+});
 
 test('agents share drafts within a directory and can read only manually returned answers', async t => {
   const data = new Map();

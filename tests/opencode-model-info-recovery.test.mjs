@@ -49,6 +49,37 @@ async function studio(catalog, records = {}, chunked = false, globals = {}) {
   return { body, calls, results, press: label => click(button(body, label)) };
 }
 
+test('Web tasks keeps the prompt on the server until copy and shares only the selected reply', async () => {
+  const { body, calls, results, press } = await studio(compact, {}, true);
+  results.webTasks = { tasks: [] };
+  await press('Web tasks');
+  const fields = tag => elements(body).filter(e => e.localName === tag);
+  await harness.input(fields('select')[0], 'aistudio');
+  assert.match(body.textContent, /Check billing/);
+  const task = { id: 'task1', title: 'Review', prompt: 'Public sample', site: 'aistudio' };
+  await harness.input(fields('input')[0], task.title);
+  await harness.input(fields('textarea')[0], task.prompt);
+  results.webTasks = { tasks: [task] };
+  await press('Save draft');
+  assert.equal(calls.at(-1).input.input.prompt, task.prompt);
+  assert.equal(calls.at(-1).input.directory, '/fixture');
+  assert.ok(!calls.some(c => c.method === 'openWebApp' || c.method === 'copy'));
+  await press('Copy prompt');
+  assert.equal(calls.at(-1).input.text, task.prompt);
+  await press('Open Google AI Studio web ↗');
+  assert.equal(JSON.stringify(calls.at(-1).input), '{"site":"aistudio"}');
+  const answer = '<script>untrusted</script>';
+  await harness.input(fields('textarea')[1], answer);
+  results.webTasks = { tasks: [{ ...task, answer }] };
+  await press('Share reply');
+  assert.equal(calls.at(-1).input.input.id, task.id);
+  assert.equal(calls.at(-1).input.input.answer, answer);
+  assert.equal(fields('script').length, 0);
+  await press('Copy instruction for agent');
+  assert.match(calls.at(-1).input.text, /task1/);
+  assert.ok(!calls.at(-1).input.text.includes(answer));
+});
+
 test('filter rail docks only in wide panes and respects manual toggles within each mode', async () => {
   let resize;
   class ResizeObserver {
