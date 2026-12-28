@@ -64,10 +64,6 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
         },
         Message: { Connect(listener) { messageListener = listener; return { Disconnect() {} }; } },
       };
-      if (name === "Contracts") return { Use(contract) {
-        if (contract !== "browser") return undefined;
-        return { Get: () => ({ canOpen: ref => allowed && ref.key === `${session.serverId}\n${session.id}`, open: (ref, url) => inApp.push([ref.id, url]) }) };
-      } };
       if (name === "Server") return {
         RpcAsync: async (_id, method, input, options) => {
           rpcCalls.push({ method, input, options });
@@ -102,16 +98,27 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
     await messageListener('embed-1', { type: 'studio-request', id: 'open', method: 'openWebApp', input: { site, prompt: 'private' } });
   }
   assert.deepEqual(opened, ['https://gemini.google.com/app', 'https://muse.ai/', 'https://aistudio.google.com/', 'https://chatgpt.com/']);
-  const pane = site => messageListener('embed-1', { type: 'studio-request', id: 'pane', method: 'openWebPane', input: { site, prompt: 'private' } });
+  const pane = (site, embed = 'embed-1') => messageListener(embed, { type: 'studio-request', id: 'pane', method: 'openWebPane', input: { site, sessionId: 's', prompt: 'private' } });
+  const sendTask = (directory = '/workspace') => messageListener('embed-1', { type: 'studio-request', id: 'task', method: 'rpc', input: { method: 'webTasks', input: { action: 'list' }, directory, server: 'server' } });
+  await sendTask();
+  assert.equal(rpcCalls.at(-1).method, 'webTasks');
+  await sendTask('/another');
   await pane('gemini');
+  await pane('muse', 'closed-panel');
   await pane('other');
   await pane('https://example.com');
   session.serverId = 'different';
   await pane('muse');
+  await sendTask();
   session.serverId = 'server';
+  session.directory = '/another';
+  await pane('muse');
+  await sendTask();
+  session.directory = '/workspace';
   allowed = false;
   await pane('chatgpt');
-  assert.deepEqual(inApp, [['s', 'https://gemini.google.com/app'], ['s', 'https://muse.ai/']]);
+  assert.deepEqual(inApp, [['s', 'https://gemini.google.com/app']]);
+  assert.equal(rpcCalls.filter(c => c.method === 'webTasks').length, 1);
   assert.equal(opened.length, 4, 'never silently open an external browser');
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });

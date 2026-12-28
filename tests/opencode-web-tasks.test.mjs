@@ -42,6 +42,19 @@ test('project context is formatted once, checked before storage and shared only 
   assert.equal((await rpc({ action: 'list' })).tasks.length, 1);
 });
 
+test('context requires relative shareable paths and rejects unexpected fields and quoted credentials', async t => {
+  const { agent, rpc } = await fixture(t);
+  const excerpt = { path: 'src\\demo.ts', text: 'Example' };
+  await rpc({ ...draft, context: { excerpts: [excerpt] } });
+  for (const path of ['C:\\Users\\me\\demo.ts', '\\\\server\\share', '\\root', 'src/\nfile', 'credentials.json', '.ssh/id_rsa', '.env/file', '  ']) {
+    await assert.rejects(agent({ ...draft, context: { excerpts: [{ ...excerpt, path }] } }), undefined, path);
+  }
+  for (const context of [{extra: true}, {excerpts: [{ ...excerpt, extra: true }]}, {summary: '{"apiKey":"fixture"}'}, {excerpts: [{ ...excerpt, text: '"password": "fixture"' }]}]) {
+    await assert.rejects(rpc({ ...draft, context }));
+  }
+  assert.equal((await rpc({action: 'list'})).tasks.length, 1);
+});
+
 test('queue bounds reject overflow and leave existing replies available', async () => {
   let data;
   const { rpc, tool } = createWebTasks({

@@ -108,11 +108,50 @@ test('Web tasks displays receiver state and reviews the selected connector propo
   assert.doesNotMatch(body.textContent, /failed to render/);
 });
 
+test('Web tasks count the formatted context, clear it on New task and save only enabled excerpts', async () => {
+  const { body, calls, results, press } = await studio(compact, {}, true);
+  results.webTasks = { tasks: [] };
+  await press('Web tasks');
+  const fields = tag => elements(body).filter(n => n.localName === tag);
+  async function enable(value) {
+    const box = fields('input')[1];
+    box.checked = value;
+    await harness.fire(box, 'change');
+  }
+  await enable(true);
+  await harness.input(fields('textarea')[1], 'Previous draft');
+  await press('New task');
+  await enable(true);
+  assert.equal(fields('textarea')[1].value, '');
+  await harness.input(fields('input')[0], 'Demo');
+  await harness.input(fields('textarea')[0], 'Check');
+  await harness.input(fields('textarea')[1], 'a'.repeat(63995));
+  assert.ok(button(body, 'Save draft').disabled);
+  await enable(false);
+  assert.match(body.textContent, /5 \/ 64000/);
+  assert.ok(!button(body, 'Save draft').disabled);
+  await enable(true);
+  await harness.input(fields('textarea')[1], 'Demo');
+  await harness.input(fields('input')[2], 'src/main.ts');
+  assert.ok(button(body, 'Save draft').disabled);
+  await harness.input(fields('textarea')[4], 'sample');
+  const prompt = 'Check\n\nProject summary:\nDemo\n\nSelected public excerpts:\n--- src/main.ts ---\nsample';
+  assert.ok(body.textContent.includes(`${prompt.length} / 64000`));
+  results.webTasks = { tasks: [{ id: 'demo', title: 'Demo', site: 'gemini', prompt }] };
+  await press('Save draft');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).input.input.context)), { summary: 'Demo', excerpts: [{ path: 'src/main.ts', text: 'sample' }] });
+  assert.equal(fields('textarea')[0].value, prompt);
+});
+
 test('Web tasks can revise a draft before sending it to a different app', async () => {
   const { body, calls, results, press } = await studio(compact, {}, true);
   const task = { id: 'sample', site: 'gemini', title: 'Review', prompt: 'Example A' };
   results.webTasks = { tasks: [task] };
   await press('Web tasks');
+  const box = elements(body).filter(n => n.localName === 'input')[1];
+  box.checked = true;
+  await harness.fire(box, 'change');
+  await harness.input(elements(body).filter(n => n.localName === 'textarea')[1], 'Unrelated work');
   await click(elements(body).find(n => n.localName === 'button' && n.textContent.includes(task.title)));
   await press('Edit as new task');
   const field = tag => elements(body).find(n => n.localName === tag);
@@ -123,6 +162,7 @@ test('Web tasks can revise a draft before sending it to a different app', async 
   await press('Save draft');
   assert.equal(calls.at(-1).input.input.action, 'create');
   assert.equal(calls.at(-1).input.input.prompt, 'Example B');
+  assert.equal(calls.at(-1).input.input.context, undefined);
   assert.equal(calls.at(-1).input.input.site, 'muse');
   assert.ok(!calls.some(c => c.method === 'openWebPane' || c.method === 'copy'));
 });
