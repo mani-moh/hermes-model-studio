@@ -22,6 +22,26 @@ async function fixture(t, data = new Map(), directory = '/alpha') {
 
 const draft = { action: 'create', site: 'muse', title: 'Check edge cases', prompt: 'Review public example A.' };
 
+test('project context is formatted once, checked before storage and shared only in the reviewed prompt', async t => {
+  const { agent, rpc } = await fixture(t);
+  const context = { summary: 'Public demo', constraints: 'Offline', expectedOutput: 'List of findings', excerpts: [{ path: 'src/demo.ts', text: 'const x = 1;' }] };
+  const { id } = await agent({ ...draft, context });
+  const task = (await rpc({ action: 'list' })).tasks[0];
+  assert.equal(task.id, id);
+  for (const part of [draft.prompt, context.summary, context.constraints, context.expectedOutput, 'src/demo.ts', 'const x = 1;']) assert.ok(task.prompt.includes(part));
+  assert.equal(task.context, undefined);
+  for (const path of ['.env.local', 'src/../token.ts', '/private/file', 'creds.pem', '.git/config', 'secrets/data.txt']) {
+    await assert.rejects(agent({ ...draft, context: { excerpts: [{ path, text: 'demo' }] } }));
+  }
+  for (const prompt of ['Authorization: Bearer fixture-example-1234', '-----BEGIN PRIVATE KEY-----', 'API_KEY=example-1234567']) {
+    await assert.rejects(agent({ ...draft, prompt }), /credential/i);
+    await assert.rejects(rpc({ ...draft, title: prompt }), /credential/i);
+    await assert.rejects(agent({ ...draft, context: { summary: prompt } }), /credential/i);
+  }
+  await assert.rejects(agent({ ...draft, context: { summary: 'a'.repeat(64000) } }));
+  assert.equal((await rpc({ action: 'list' })).tasks.length, 1);
+});
+
 test('queue bounds reject overflow and leave existing replies available', async () => {
   let data;
   const { rpc, tool } = createWebTasks({

@@ -66,6 +66,9 @@ test('Web tasks keeps the prompt on the server until copy and shares only the se
   assert.ok(!calls.some(c => c.method === 'openWebApp' || c.method === 'copy'));
   await press('Copy prompt');
   assert.equal(calls.at(-1).input.text, task.prompt);
+  await press('Open in OpenCode');
+  assert.equal(calls.at(-1).method, 'openWebPane');
+  assert.equal(JSON.stringify(calls.at(-1).input), '{"site":"aistudio","sessionId":"s"}');
   await press('Open Google AI Studio web ↗');
   assert.equal(JSON.stringify(calls.at(-1).input), '{"site":"aistudio"}');
   const answer = '<script>untrusted</script>';
@@ -103,6 +106,25 @@ test('Web tasks displays receiver state and reviews the selected connector propo
   assert.equal(calls.at(-1).input.input.proposalID, 'first');
   assert.match(body.textContent, /Answered/);
   assert.doesNotMatch(body.textContent, /failed to render/);
+});
+
+test('Web tasks can revise a draft before sending it to a different app', async () => {
+  const { body, calls, results, press } = await studio(compact, {}, true);
+  const task = { id: 'sample', site: 'gemini', title: 'Review', prompt: 'Example A' };
+  results.webTasks = { tasks: [task] };
+  await press('Web tasks');
+  await click(elements(body).find(n => n.localName === 'button' && n.textContent.includes(task.title)));
+  await press('Edit as new task');
+  const field = tag => elements(body).find(n => n.localName === tag);
+  assert.equal(field('textarea').value, task.prompt);
+  await harness.input(field('textarea'), 'Example B');
+  await harness.input(field('select'), 'muse');
+  results.webTasks = { tasks: [{ ...task, id: 'copy', site: 'muse', prompt: 'Example B' }, task] };
+  await press('Save draft');
+  assert.equal(calls.at(-1).input.input.action, 'create');
+  assert.equal(calls.at(-1).input.input.prompt, 'Example B');
+  assert.equal(calls.at(-1).input.input.site, 'muse');
+  assert.ok(!calls.some(c => c.method === 'openWebPane' || c.method === 'copy'));
 });
 
 test('filter rail docks only in wide panes and respects manual toggles within each mode', async () => {

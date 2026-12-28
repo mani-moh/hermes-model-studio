@@ -431,6 +431,7 @@ dialog.ms-studio-dialog::backdrop {
 .ms-web-detail .ms-input { width: 100%; min-width: 0; }
 .ms-web-detail textarea.ms-input { resize: vertical; height: auto; white-space: pre-wrap; font: 13px/1.5 var(--ms-font-mono); }
 .ms-web-detail .ms-btn { white-space: normal; }
+.ms-web-toggle { display: flex; align-items: center; gap: 8px; grid-template-columns: none; }
 .ms-web-warning { color: var(--ms-warn-fg); }
 @media (max-width: 640px) {
   .ms-web-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }

@@ -37,6 +37,8 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   let serverEventListener;
   const setModelCalls = [];
   const opened = [];
+  const inApp = [];
+  let allowed = true;
   const rpcCalls = [];
   const ctx = {
     CreateSignal() {
@@ -47,6 +49,10 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
     },
     CreateEditor(initial = "") { const editor = { Text: () => initial, Version: () => 0, SetText() {} }; editors.push(editor); return editor; },
     GetService(name) {
+      if (name === 'Contracts') return { Use: contract => contract === 'browser' ? { Get: () => ({
+        canOpen: ref => allowed && ref.key === `${session.serverId}\n${session.id}`,
+        open: (ref, url) => inApp.push([ref.id, url]),
+      }) } : undefined };
       if (name === "Embeds") return {
         Available: () => true,
         async CreateAsync(options) { posted.push({ kind: "created", options }); return "embed-1"; },
@@ -58,6 +64,10 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
         },
         Message: { Connect(listener) { messageListener = listener; return { Disconnect() {} }; } },
       };
+      if (name === "Contracts") return { Use(contract) {
+        if (contract !== "browser") return undefined;
+        return { Get: () => ({ canOpen: ref => allowed && ref.key === `${session.serverId}\n${session.id}`, open: (ref, url) => inApp.push([ref.id, url]) }) };
+      } };
       if (name === "Server") return {
         RpcAsync: async (_id, method, input, options) => {
           rpcCalls.push({ method, input, options });
@@ -92,6 +102,17 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
     await messageListener('embed-1', { type: 'studio-request', id: 'open', method: 'openWebApp', input: { site, prompt: 'private' } });
   }
   assert.deepEqual(opened, ['https://gemini.google.com/app', 'https://muse.ai/', 'https://aistudio.google.com/', 'https://chatgpt.com/']);
+  const pane = site => messageListener('embed-1', { type: 'studio-request', id: 'pane', method: 'openWebPane', input: { site, prompt: 'private' } });
+  await pane('gemini');
+  await pane('other');
+  await pane('https://example.com');
+  session.serverId = 'different';
+  await pane('muse');
+  session.serverId = 'server';
+  allowed = false;
+  await pane('chatgpt');
+  assert.deepEqual(inApp, [['s', 'https://gemini.google.com/app'], ['s', 'https://muse.ai/']]);
+  assert.equal(opened.length, 4, 'never silently open an external browser');
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));

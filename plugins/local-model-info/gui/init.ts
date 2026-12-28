@@ -217,6 +217,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Server = safeService(ctx, "Server");
   const Embeds = safeService(ctx, "Embeds");
   const Dialog = safeService(ctx, "Dialog");
+  const Contracts = safeService(ctx, "Contracts");
   const changed = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : { Fire() {}, Version: () => 0 };
   const searchEditor = ctx.CreateEditor("");
   const maxInputEditor = ctx.CreateEditor("");
@@ -392,6 +393,16 @@ module.exports = plugin.defineWindow((ctx) => {
         const system = safeService(ctx, "System");
         if (!url || typeof system?.OpenExternal !== "function") throw new Error("Open the official site manually.");
         system.OpenExternal(url);
+        result = true;
+      } else if (method === "openWebPane") {
+        const url = webApps.find(app => app.site === message.input?.site)?.url;
+        const routed = Sessions?.Routed?.();
+        const sessionId = String(message.input?.sessionId || routed?.id || "");
+        const serverId = String(message.input?.serverId || routed?.serverId || Servers?.Current?.() || "");
+        const session = { id: sessionId, server: serverId, key: `${serverId}\n${sessionId}` };
+        const browser = Contracts?.Use?.("browser")?.Get?.();
+        if (!url || !session.id || !browser?.canOpen?.(session)) throw new Error("OpenCode cannot open an in-app browser pane for this session.");
+        browser.open(session, url);
         result = true;
       } else if (method === "copy") {
         const system = safeService(ctx, "System");

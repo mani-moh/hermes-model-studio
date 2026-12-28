@@ -314,7 +314,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
         </Show>
         <Show when={activeTab() === "web tasks"}>
           <StudioBoundary area="Web tasks" copy={ctx.system.copy}>
-            <WebTasksTab rpc={session.server.client.rpc().webTasks} request={io.request} directory={host.directory} />
+            <WebTasksTab rpc={session.server.client.rpc().webTasks} request={io.request} directory={host.directory} sessionId={host.sessionId} />
           </StudioBoundary>
         </Show>
         <Show when={activeTab() === "settings"}>

@@ -16,12 +16,32 @@ export type WebTask = {
   proposal?: { id: string; text: string };
 };
 
+export type WebTaskContext = {
+  summary?: string;
+  constraints?: string;
+  expectedOutput?: string;
+  excerpts?: Array<{ path: string; text: string }>;
+};
+
 export function supportsConnector(site: string): site is 'gemini' | 'muse' {
   return site === 'gemini' || site === 'muse';
 }
 
 export const textLimit = 64_000;
 const body = { type: 'string', maxLength: textLimit, minLength: 1 };
+const context = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: body,
+    constraints: body,
+    expectedOutput: body,
+    excerpts: {
+      type: 'array', maxItems: 20,
+      items: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', maxLength: 256, minLength: 1 }, text: body }, required: ['path', 'text'] },
+    },
+  },
+};
 const fields = {
   site: { type: 'string', enum: webApps.map(app => app.site) },
   title: { type: 'string', maxLength: 120, minLength: 1 },
@@ -32,11 +52,11 @@ export const webTaskInput = {
   type: 'object',
   properties: {
     action: { type: 'string', enum: ['list', 'create', 'answer', 'delete', 'approve', 'revoke', 'accept', 'discard'] },
-    ...fields, answer: body, proposalID: fields.id,
+    ...fields, answer: body, proposalID: fields.id, context,
   },
   required: ['action'], additionalProperties: false,
 };
 export const agentTaskInput = {
   ...webTaskInput,
-  properties: { action: { type: 'string', enum: ['list', 'create', 'read'] }, ...fields },
+  properties: { action: { type: 'string', enum: ['list', 'create', 'read'] }, ...fields, context },
 };

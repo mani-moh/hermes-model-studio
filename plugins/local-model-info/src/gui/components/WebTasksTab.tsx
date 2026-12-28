@@ -5,6 +5,7 @@ type Props = {
   rpc(input: Record<string, string>): Promise<{ tasks: WebTask[]; receiver?: { sites: string[]; port: number } }>;
   request(method: string, input: Record<string, unknown>): Promise<unknown>;
   directory: string;
+  sessionId: string;
 };
 
 export function WebTasksTab(props: Props) {
@@ -15,6 +16,12 @@ export function WebTasksTab(props: Props) {
   const [title, setTitle] = createSignal('');
   const [prompt, setPrompt] = createSignal('');
   const [answers, setAnswers] = createSignal<Record<string, string>>({});
+  const [contextEnabled, setContextEnabled] = createSignal(false);
+  const [contextSummary, setContextSummary] = createSignal('');
+  const [contextConstraints, setContextConstraints] = createSignal('');
+  const [contextExpected, setContextExpected] = createSignal('');
+  const [contextExcerptPath, setContextExcerptPath] = createSignal('');
+  const [contextExcerpt, setContextExcerpt] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal('');
   const current = () => tasks().find(task => task.id === selected());
@@ -29,7 +36,7 @@ export function WebTasksTab(props: Props) {
     finally { setBusy(false); }
   }
 
-  const update = (action: string, fields: Record<string, string> = {}) => perform(async () => {
+  const update = (action: string, fields: Record<string, unknown> = {}) => perform(async () => {
     if (action === 'delete' && !await props.request('confirm', { title: 'Delete this task and its reply?', destructive: true })) return '';
     if (action === 'approve' && !await props.request('confirm', {
       title: `Share this task with the local ${app(current()!.site)?.label} connector?`,
@@ -43,6 +50,12 @@ export function WebTasksTab(props: Props) {
       select(result.tasks[0].id);
       setTitle('');
       setPrompt('');
+      setContextEnabled(false);
+      setContextSummary('');
+      setContextConstraints('');
+      setContextExpected('');
+      setContextExcerptPath('');
+      setContextExcerpt('');
       return 'Saved on the server. Review the prompt before copying.';
     }
     if (fields.id && ['answer', 'accept', 'delete'].includes(action)) setAnswers(old => { const next = { ...old }; delete next[fields.id]; return next; });
@@ -60,7 +73,7 @@ export function WebTasksTab(props: Props) {
     <div class="ms-web-actions">
       <strong>Web tasks · {tasks().filter(task => !task.answer).length} pending</strong>
       <button class="ms-btn" disabled={busy()} onClick={() => update('list')}>Refresh tasks</button>
-      <button class="ms-btn" disabled={busy()} onClick={() => { select(''); setNotice(''); }}>New task</button>
+      <button class="ms-btn" disabled={busy()} onClick={() => { select(''); setSite('gemini'); setTitle(''); setPrompt(''); setContextEnabled(false); setNotice(''); }}>New task</button>
     </div>
     <p>Studio saves tasks in <strong>{props.directory}</strong> on this server. Check your free allowance on the official site before submitting. Agents can read replies you share.</p>
     <div class="ms-web-grid">
@@ -83,16 +96,38 @@ export function WebTasksTab(props: Props) {
           <label>Task title<input class="ms-input" maxlength={120} value={title()} disabled={busy()} onInput={e => setTitle(e.currentTarget.value)} /></label>
           <label>Prompt and shareable context<textarea rows={9} class="ms-input" disabled={busy()} placeholder="Include the task, relevant excerpts, constraints and desired output. Omit secrets and private files." value={prompt()} onInput={e => setPrompt(e.currentTarget.value)} /></label>
           <div class="ms-web-actions">
-            <button class="ms-btn ms-btn-primary" disabled={busy() || !prompt().trim() || !title().trim() || prompt().length > textLimit} onClick={() => update('create', { site: site(), title: title(), prompt: prompt() })}>Save draft</button>
-            <small>{prompt().length} / {textLimit}</small>
+            <label class="ms-web-toggle"><input type="checkbox" checked={contextEnabled()} disabled={busy()} onChange={e => setContextEnabled(e.currentTarget.checked)} /> Add selected project context (review before sharing)</label>
+            <Show when={contextEnabled()}>
+              <p>Only the text and relative paths you enter below are included. Nothing reads project files automatically. Private paths and credential-like content are rejected.</p>
+              <label>Project summary<textarea rows={3} class="ms-input" disabled={busy()} value={contextSummary()} onInput={e => setContextSummary(e.currentTarget.value)} /></label>
+              <label>Constraints<textarea rows={3} class="ms-input" disabled={busy()} value={contextConstraints()} onInput={e => setContextConstraints(e.currentTarget.value)} /></label>
+              <label>Expected output<textarea rows={3} class="ms-input" disabled={busy()} value={contextExpected()} onInput={e => setContextExpected(e.currentTarget.value)} /></label>
+              <label>Relative excerpt path<input class="ms-input" disabled={busy()} placeholder="src/example.ts" value={contextExcerptPath()} onInput={e => setContextExcerptPath(e.currentTarget.value)} /></label>
+              <label>Excerpt text<textarea rows={7} class="ms-input" disabled={busy()} value={contextExcerpt()} onInput={e => setContextExcerpt(e.currentTarget.value)} /></label>
+            </Show>
+            <button class="ms-btn ms-btn-primary" disabled={busy() || !prompt().trim() || !title().trim() || prompt().length > textLimit} onClick={() => update('create', {
+              site: site(), title: title(), prompt: prompt(),
+              ...(contextEnabled() ? { context: {
+                ...(contextSummary().trim() ? { summary: contextSummary() } : {}),
+                ...(contextConstraints().trim() ? { constraints: contextConstraints() } : {}),
+                ...(contextExpected().trim() ? { expectedOutput: contextExpected() } : {}),
+                ...(contextExcerptPath().trim() || contextExcerpt().trim() ? { excerpts: [{ path: contextExcerptPath(), text: contextExcerpt() }] } : {}),
+              } } : {}),
+            })}>Save draft</button>
+            <small>{prompt().length + contextSummary().length + contextConstraints().length + contextExpected().length + contextExcerptPath().length + contextExcerpt().length} / {textLimit}</small>
           </div>
         </>}>{task => <>
           <strong>{app(task().site)?.label} · {task().title}</strong>
           <small>ID: {task().id}</small>
           <label>Review before sharing<textarea class="ms-input" rows={7} readOnly value={task().prompt} /></label>
           <div class="ms-web-actions">
+            <button class="ms-btn" disabled={busy()} onClick={() => { const source = task(); select(''); setSite(source.site); setTitle(`${source.title} (copy)`); setPrompt(source.prompt); setNotice('Edit this copy, then save it as a new task.'); }}>Edit as new task</button>
             <button class="ms-btn" disabled={busy()} onClick={() => copy(task().prompt)}>Copy prompt</button>
             <Show when={app(task().site)?.url}>
+              <button class="ms-btn" disabled={busy()} onClick={() => perform(async () => {
+                await props.request('openWebPane', { site: task().site, sessionId: props.sessionId });
+                return 'Opened in the OpenCode browser pane. Nothing was submitted automatically.';
+              })}>Open in OpenCode</button>
               <button class="ms-btn" disabled={busy()} onClick={() => perform(async () => {
                 await props.request('openWebApp', { site: task().site });
                 return 'Paste the reviewed prompt in the official app. Nothing was sent automatically.';

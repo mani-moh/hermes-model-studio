@@ -1,9 +1,44 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { agentTaskInput, supportsConnector, textLimit, webApps, type WebTask } from '../shared/web-tasks.js';
+import { agentTaskInput, supportsConnector, textLimit, webApps, type WebTask, type WebTaskContext } from '../shared/web-tasks.js';
 import type { StorageBackendLike } from './storage.js';
 
 function validText(value: unknown, max = textLimit): value is string {
   return typeof value === 'string' && value.length <= max && value.trim().length > 0;
+}
+
+function sensitive(value: string): boolean {
+  return /(?:bearer\s+[a-z0-9._~+/=-]{8,}|(?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*\S+|-----begin [^-]+ key-----)/i.test(value);
+}
+
+function safeExcerptPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && !value.startsWith('/')
+    && !value.includes('..') && !/(?:^|[\\/])(?:\.env(?:\.|$)|\.git(?:[\\/]|$)|secrets?(?:[\\/]|$)|credentials?(?:[\\/]|$)|private(?:[\\/]|$))/i.test(value)
+    && !/(?:^|[\\/])[^\\/]+\.(?:pem|p12|pfx|key)$/i.test(value);
+}
+
+function preparePrompt(prompt: unknown, raw: unknown): string {
+  if (!validText(prompt) || sensitive(prompt)) throw new Error('Prompt contains invalid or credential-like text.');
+  if (raw === undefined) return prompt;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid project context.');
+  const context = raw as WebTaskContext;
+  const parts = [prompt];
+  for (const [label, value] of [['Project summary', context.summary], ['Constraints', context.constraints], ['Expected output', context.expectedOutput]] as const) {
+    if (value !== undefined) {
+      if (!validText(value) || sensitive(value)) throw new Error('Project context contains invalid or credential-like text.');
+      parts.push(`${label}:\n${value}`);
+    }
+  }
+  if (context.excerpts !== undefined) {
+    if (!Array.isArray(context.excerpts) || context.excerpts.length > 20) throw new Error('Too many project excerpts.');
+    const excerpts = context.excerpts.map(excerpt => {
+      if (!safeExcerptPath(excerpt?.path) || !validText(excerpt.text) || sensitive(excerpt.text)) throw new Error('Project excerpt path or text is not shareable.');
+      return `--- ${excerpt.path} ---\n${excerpt.text}`;
+    });
+    if (excerpts.length) parts.push(`Selected public excerpts:\n${excerpts.join('\n')}`);
+  }
+  const result = parts.join('\n\n');
+  if (result.length > textLimit || sensitive(result)) throw new Error('Prepared prompt is too large or contains credential-like text.');
+  return result;
 }
 
 function isTask(value: unknown): value is WebTask {
@@ -41,15 +76,16 @@ export function createWebTasks(storage: StorageBackendLike | undefined, director
 
   async function run(input: unknown, agent: boolean, enabledSites: readonly string[] = []) {
     if (!input || typeof input !== 'object') throw new Error('Missing web task input.');
-    const { action, id, site, title, prompt, answer, proposalID } = input as Record<string, unknown>;
-    const keys = action === 'create' ? ['site', 'title', 'prompt'] : action === 'list' ? [] : action === 'answer' ? ['id', 'answer']
+    const { action, id, site, title, prompt, answer, proposalID, context } = input as Record<string, unknown>;
+    const keys = action === 'create' ? ['site', 'title', 'prompt', 'context'] : action === 'list' ? [] : action === 'answer' ? ['id', 'answer']
       : action === 'accept' || action === 'discard' ? ['id', 'proposalID'] : ['id'];
     if (Object.keys(input).some(k => k !== 'action' && !keys.includes(k))) throw new Error('Unexpected web task fields.');
     const tasks = await load();
     if (action === 'list') return { tasks: agent ? tasks.map(summary) : tasks };
     let created: WebTask | undefined;
     if (action === 'create') {
-      const draft = { id: randomUUID(), site, title, prompt };
+      if (!validText(title) || sensitive(title)) throw new Error('Task title contains invalid or credential-like text.');
+      const draft = { id: randomUUID(), site, title, prompt: preparePrompt(prompt, context) };
       if (!isTask(draft)) throw new Error('Choose a web app and supply a title and prompt within the limits.');
       if (tasks.length >= 40) throw new Error('Remove a task before adding another (40 maximum).');
       created = draft;

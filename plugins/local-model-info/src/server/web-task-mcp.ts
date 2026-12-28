@@ -60,7 +60,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, tokens: AppToke
   if (now >= token.reset) { token.reset = now + 60_000; token.calls = 0; }
   if (++token.calls > 60) { res.setHeader('Retry-After', '60'); return end(429); }
   if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) return end(415);
-  if (Number(req.headers['content-length']) > 400_000) return end(413);
+  const contentLength = req.headers['content-length'];
+  if (contentLength !== undefined && (!/^\d+$/.test(contentLength) || Number(contentLength) > 400_000)) return end(413);
   const chunks: Buffer[] = [];
   let bytes = 0;
   try {
