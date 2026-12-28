@@ -297,6 +297,30 @@ export function createProviderService(
   const registryLimits = new Set<string>();
   const remoteSources = new Map<string, string>();
   const configuredLimits = new Map<string, ModelLimits>();
+  // Host drafts can already include 200k/32k defaults. Read only explicit limit fields
+  // from the source config so synthesized values never mask real model metadata.
+  const fileLimits = new Map<string, ModelLimits>();
+  async function loadConfiguredLimits() {
+    const { globalProviders, projectProviders } = await readAllConfiguredProviders();
+    fileLimits.clear();
+    for (const providers of [globalProviders, projectProviders]) {
+      for (const [id, provider] of Object.entries(providers)) {
+        if (!isRecord(provider?.models)) continue;
+        for (const [modelID, model] of Object.entries(provider.models)) {
+          const ref = JSON.stringify([id, modelID]);
+          fileLimits.set(ref, { ...fileLimits.get(ref), ...readLimits(model) });
+        }
+      }
+    }
+  }
+
+  function explicitLimits(ref: string, raw: unknown): ModelLimits {
+    const explicit = fileLimits.get(ref);
+    if (explicit) return explicit;
+    const parsed = readLimits(raw);
+    if (parsed.context === 200000 && parsed.output === 32000) return parsed.input ? { input: parsed.input } : {};
+    return parsed;
+  }
   const configuredModelPackages = new Map<string, string>();
 
   function endpointInfo(model: RawModelLike, providerPackage: string | undefined, configuredPackage?: string): ModelEndpointInfo {
@@ -528,7 +552,7 @@ export function createProviderService(
         for (const model of entry.models) {
           editor.models.update(id, model.id, (draft: Record<string, unknown>) => {
             const original = draft.limit;
-            const explicit = readLimits({ limit: original });
+            const explicit = explicitLimits(JSON.stringify([id, model.id]), { limit: original });
             if (original) configuredLimits.set(JSON.stringify([id, model.id]), explicit);
             applyNativeModel(draft, model);
             // Pre-versioned inventories have no trustworthy limit provenance. Keep
@@ -619,7 +643,7 @@ export function createProviderService(
         const configuredPackage = raw?.package ?? (model.package !== providerPackage ? model.package : undefined);
         const ref = JSON.stringify([model.providerID, model.id]);
         if (!injected.get(model.providerID)?.has(model.id)) {
-          if (raw?.limit) configuredLimits.set(ref, readLimits(raw));
+          if (raw?.limit || fileLimits.has(ref)) configuredLimits.set(ref, explicitLimits(ref, raw));
           else configuredLimits.delete(ref);
         }
         if (packageProtocol(providerPackage)) {
@@ -2331,6 +2355,7 @@ export function createProviderService(
   function configChanged(): void {
     invalidateCatalogCache();
     invalidateProvidersCache();
+    void track(loadConfiguredLimits().then(() => reloadHost(lifetime.signal))).catch(() => {});
     const recheck = () => {
       if (lifetime.signal.aborted) return;
       if (needsOwnershipProbe()) ownershipStale = true;
@@ -2367,6 +2392,7 @@ export function createProviderService(
   }
 
   return {
+    loadConfiguredLimits,
     transformProviders,
     transformIntegrations,
     transformModels,

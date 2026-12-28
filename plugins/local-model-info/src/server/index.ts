@@ -235,7 +235,7 @@ const plugin = {
       emitRpcEvent?.(name, data);
     }, Boolean(aisdk));
 
-    const initialSettings = await store.getSettings();
+    const [initialSettings] = await Promise.all([store.getSettings(), service.loadConfiguredLimits()]);
     service.syncSettingsCache(initialSettings);
     service.syncModelEndpoints(await store.getModelEndpoints());
 

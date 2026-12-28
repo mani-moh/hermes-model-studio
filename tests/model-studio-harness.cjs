@@ -133,7 +133,11 @@ function field(root, label) {
 async function fire(node, type, init) { assert.ok(node, `Missing event target: ${type}`); node.dispatchEvent(event(type, init)); await flush(); }
 async function click(node) { assert.ok(!node.disabled, `Cannot click disabled button: ${node.textContent}`); await fire(node, 'click'); }
 async function input(node, value, type = node.localName === 'select' ? 'change' : 'input') { assert.ok(!node.disabled, 'Cannot edit disabled input'); node.value = value; await fire(node, type); }
-async function until(predicate, message = 'GUI did not settle') { for (let i = 0; i < 100; i++) { if (predicate()) return; await flush(); } assert.ok(predicate(), message); }
+async function until(predicate, message = 'GUI did not settle') {
+  const deadline = Date.now() + 3000;
+  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(predicate(), message);
+}
 
 function createStudioHarness(options = {}) {
   const document = createDocument();
