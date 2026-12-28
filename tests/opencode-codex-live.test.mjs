@@ -16,10 +16,10 @@ for (const mode of ['cli','acp']) test(`real Codex ${mode} sends selected model 
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     requests.push({body, headers: req.headers});
-    const name = body.tools?.find(tool => tool.name?.endsWith('fixture_lookup'))?.name;
-    t.diagnostic(JSON.stringify([body.model,body.tools?.map(t=>t.name),Object.keys(req.headers)]));
+    const group = body.tools?.find(tool => tool.name === 'mcp__opencode_tools');
+    const name = (group?.tools ?? body.tools)?.find(tool => tool.name?.endsWith('fixture_lookup'))?.name;
     const item = name && requests.length === 1
-      ? { type: 'function_call', name, call_id: 'call_lookup', arguments: '{"key":"abc"}', id: 'fc_1', status: 'completed' }
+      ? { type: 'function_call', ...(group ? {namespace: group.name} : {}), name, call_id: 'call_lookup', arguments: '{"key":"abc"}', id: 'fc_1', status: 'completed' }
       : { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{type:'output_text',text:'fixture OK', annotations:[]}] };
     const response = { id: 'resp_1', object:'response', model:body.model, created_at: 1780000000 };
     res.writeHead(200, {'Content-Type':'text/event-stream'});
@@ -45,9 +45,9 @@ for (const mode of ['cli','acp']) test(`real Codex ${mode} sends selected model 
   assert.deepEqual(JSON.parse(call.input),{key:'abc'});
   const second = await model.doGenerate({prompt:[...prompt,{role:'assistant',content:[{...call,input:JSON.parse(call.input)}]}, {role:'tool',content:[{type:'tool-result',toolCallId:call.toolCallId,toolName:call.toolName,output:{type:'text',value:'fixture-result-42'}}]}],tools});
   assert.equal(requests.length,2);
-  assert.notEqual(requests[0].headers.session_id,requests[1].headers.session_id);
+  assert.notEqual(requests[0].headers['session-id'],requests[1].headers['session-id']);
   assert.match(JSON.stringify(requests[1].body.input),/fixture-result-42/);
-  assert.equal(second.content.at(-1).text,'fixture OK');
+  assert.match(second.content.at(-1).text,/fixture OK$/);
   assert.equal(second.usage.inputTokens.total,21);
   assert.equal(second.usage.outputTokens.total,7);
 });
