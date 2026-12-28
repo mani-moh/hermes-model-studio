@@ -90,3 +90,40 @@ test('Chat Completions keeps structured tool pairs, developer instructions and t
   assert.match(wire.messages[1].content, /EARLIER TRANSCRIPT/);
   assert.deepEqual(wire.messages.slice(2), messages.slice(-81));
 });
+
+
+test('omni: 205 rounds stay below both session and submitted-history caps', async t => {
+  const send = await setup(t);
+  const counts = new Map();
+  for (let i = 0; i < 205; i++) {
+    const sessionID = 'ses_original';
+    const headers = { session_id: sessionID, 'X-Session-ID': sessionID, Authorization: 'Bearer unchanged' };
+    const event = await send('model.request', 'omni', { sessionID, headers });
+    const req = request({ input: [...turns(i), { role: 'user', content: `next ${i}` }] });
+    for (const [k,v] of Object.entries(event.headers)) req.headers.set(k, v);
+    const { request: sent } = await send('http.request', 'omni', { sessionID, request: req });
+    const key = sent.headers.get('session_id');
+    assert.equal(sent.headers.get('x-session-id'), key);
+    assert.equal(sent.headers.get('authorization'), 'Bearer unchanged');
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    const body = await sent.json();
+    assert.equal(body.input.at(-1).content, `next ${i}`);
+    assert.ok(body.input.filter(item => item.role === 'assistant').length < 100, 'submitted history reached the cap');
+    assert.ok(counts.get(key) <= 100, 'session_turn_limit_exceeded');
+  }
+  assert.ok(counts.size >= 3);
+});
+
+test('socket handshakes rotate for capped routes, delta continuations and other providers stay intact', async t => {
+  const send = await setup(t);
+  const ids = new Set();
+  for (let i = 0; i < 120; i++) {
+    const { headers } = await send('experimental.ws.handshake', 'omni', { sessionID: 'ses_ws', headers: { session_id: 'ses_ws' } });
+    ids.add(headers.session_id);
+  }
+  assert.ok(ids.size >= 2);
+  const frame = JSON.stringify({ previous_response_id: 'resp_private', input: [{ role: 'user', content: 'next' }] });
+  assert.equal((await send('experimental.ws.send', 'omni', { frame })).frame, frame);
+  const req = request({ input: turns(120) });
+  assert.equal((await send('http.request', 'unrelated', { request: req, sessionID: 'ses_ws' })).request, req);
+});
