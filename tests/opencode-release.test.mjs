@@ -17,12 +17,12 @@ function fixture(t) {
     fs.writeFileSync(path.join(root, name), value);
   };
   write("plugins/local-model-info/package.json", JSON.stringify({ name: "local-model-info", version: "1.0.0" }));
-  for (const file of ["index.js", "gui-experimental.cjs", "dist/server/plugin.mjs", "dist/server/codex-acp.mjs", "dist/shared/rpc.js"]) {
+  for (const file of ["index.js", "gui-experimental.cjs", "gui/plugin.toml", "gui/init.js", "dist/server/plugin.mjs", "dist/server/codex-acp.mjs", "dist/shared/rpc.js"]) {
     write(`plugins/local-model-info/${file}`, `fixture ${file}`);
   }
   for (const file of [
     "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "SECURITY.md", "CONTRIBUTING.md", "LICENSES/fixture.txt",
-    "docs/INSTALL.md", "docs/SCORER_PROVENANCE.md", "docs/TRANSPORT_COMPATIBILITY.md",
+    "docs/INSTALL.md", "docs/OPENCODE.md", "docs/SCORER_PROVENANCE.md", "docs/TRANSPORT_COMPATIBILITY.md",
     "docs/ENDPOINT_VERIFICATION.md", "docs/ERROR_REDACTION_VERIFICATION.md", "docs/BASELINE_VERIFICATION.md",
     "docs/IMPROVEMENT_PLAN.md", "docs/fingerprinting-research-2026-12-11.md", "docs/DEPENDENCY_AUDIT.md", "docs/RELEASE_1.0.0.md",
   ]) write(file);
@@ -48,6 +48,7 @@ test("release archive contains the versioned runnable plugin, checksums and noti
   const manifest = JSON.parse(fs.readFileSync(path.join(extracted, "release.json"), "utf8"));
   assert.equal(manifest.version, "1.0.0");
   assert.equal(manifest.revision, revision);
+  for (const name of ['gui/init.js', 'gui/plugin.toml', 'docs/OPENCODE.md']) assert.ok(manifest.files[name], name);
   for (const [file, hash] of Object.entries(manifest.files)) {
     assert.equal(hash, createHash("sha256").update(fs.readFileSync(path.join(extracted, file))).digest("hex"), file);
   }
@@ -72,6 +73,12 @@ test("built release imports both server and RPC entrypoints without a dependency
   t.after(() => fs.rmSync(output, { recursive: true, force: true }));
   const archive = packageRelease(root, output, "a".repeat(40));
   execFileSync("tar", ["-xzf", path.basename(archive)], { cwd: output });
+  const extracted = path.join(output, 'opencode-model-studio');
+  const pkg = JSON.parse(fs.readFileSync(path.join(extracted, 'package.json'), 'utf8'));
+  const manifest = fs.readFileSync(path.join(extracted, pkg.exports['./gui-experimental']), 'utf8');
+  assert.match(manifest, /^entry = "init.js"$/m);
+  assert.match(fs.readFileSync(path.join(extracted, 'gui/init.js'), 'utf8'), /Open in OpenCode/);
+  assert.ok(fs.existsSync(path.join(extracted, 'LICENSES/Web-task-MCP.txt')));
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import assert from 'node:assert/strict';
     await import('node:fs').then(fs => fs.accessSync('./dist/server/codex-acp.mjs'));
@@ -80,5 +87,6 @@ test("built release imports both server and RPC entrypoints without a dependency
     assert.ok(server.default);
     assert.equal(contract.StudioRpc.id, 'local-model-info');
     assert.ok(contract.StudioRpc.methods.modelEndpointSet);
+    assert.ok(contract.StudioRpc.methods.webTasks);
   `], { cwd: path.join(output, "opencode-model-studio"), encoding: "utf8" });
 });
