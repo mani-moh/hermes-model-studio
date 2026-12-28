@@ -80,6 +80,31 @@ test('Web tasks keeps the prompt on the server until copy and shares only the se
   assert.ok(!calls.at(-1).input.text.includes(answer));
 });
 
+test('Web tasks displays receiver state and reviews the selected connector proposal', async () => {
+  const { body, calls, results, press } = await studio(compact, {}, true);
+  const task = { id: 'check', site: 'gemini', title: 'Example', prompt: 'Demo' };
+  results.webTasks = { tasks: [task] };
+  await press('Web tasks');
+  await click(elements(body).find(n => n.localName === 'button' && n.textContent.includes(task.title)));
+  assert.match(body.textContent, /Local connector off/);
+  assert.doesNotMatch(body.textContent, /Approve for 1 hour/);
+  results.webTasks.receiver = { sites: ['gemini'], port: 43210 };
+  await press('Refresh tasks');
+  results.webTasks.tasks = [{ ...task, approval: { assignment: 'review', expires: Date.now() + 3600000 } }];
+  await press('Approve for 1 hour');
+  assert.equal(calls.at(-1).input.input.action, 'approve');
+  assert.ok(button(body, 'Revoke approval'));
+  results.webTasks.tasks = [{ ...task, proposal: { id: 'first', text: '<script>demo</script>' } }];
+  await press('Refresh tasks');
+  assert.match(body.textContent, /Needs review/);
+  assert.ok(!elements(body).some(n => n.localName === 'script'));
+  results.webTasks.tasks = [{ ...task, answer: 'Reviewed' }];
+  await press('Accept and share with agents');
+  assert.equal(calls.at(-1).input.input.proposalID, 'first');
+  assert.match(body.textContent, /Answered/);
+  assert.doesNotMatch(body.textContent, /failed to render/);
+});
+
 test('filter rail docks only in wide panes and respects manual toggles within each mode', async () => {
   let resize;
   class ResizeObserver {

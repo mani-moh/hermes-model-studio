@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
+import plugin from '../plugins/local-model-info/index.js';
 import { createWebTasks } from '../plugins/local-model-info/dist/server/web-tasks.js';
+import { startWebTaskMcp } from '../plugins/local-model-info/dist/server/web-task-mcp.js';
 
 function fixture() {
   let data;
@@ -70,14 +73,17 @@ test('external answers are single-use, untrusted and private until reviewed in S
 });
 
 test('loopback MCP discovery, scoped tool calls and reply submission reach the Studio queue', async t => {
-  const { startConnector } = await import('../integrations/web-task-connector/server.mjs');
   const { rpc, connector, draft } = fixture();
   const id = await draft('gemini');
   await rpc({ action: 'approve', id });
   const gemini = randomBytes(32).toString('hex');
   const muse = randomBytes(32).toString('hex');
-  await assert.rejects(startConnector({ gemini, muse: gemini, port: 0 }, connector));
-  const service = await startConnector({ gemini, muse, port: 0 }, connector);
+  await assert.rejects(startWebTaskMcp(connector, { MODEL_STUDIO_GEMINI_MCP_TOKEN: gemini, MODEL_STUDIO_MUSE_MCP_TOKEN: gemini }));
+  await assert.rejects(startWebTaskMcp(connector, { MODEL_STUDIO_GEMINI_MCP_TOKEN: 'short' }));
+  assert.equal(await startWebTaskMcp(connector, {}), undefined);
+  const service = await startWebTaskMcp(connector, {
+    MODEL_STUDIO_GEMINI_MCP_TOKEN: gemini, MODEL_STUDIO_MUSE_MCP_TOKEN: muse, MODEL_STUDIO_MCP_PORT: '0',
+  });
   t.after(() => service.close());
   const endpoint = `http://127.0.0.1:${service.port}/mcp/v1`;
   const send = (method, params, key = gemini, headers = {}) => fetch(endpoint, {
@@ -98,4 +104,60 @@ test('loopback MCP discovery, scoped tool calls and reply submission reach the S
   assert.equal((await call('submit_reply', { assignment, answer: 'Reviewed' })).isError, undefined);
   assert.equal((await rpc({ action: 'list' })).tasks[0].proposal.text, 'Reviewed');
   assert.equal((await call('get_task', { assignment })).isError, true);
+});
+
+test('bundled plugin limits the receiver to the configured project and app, and keeps manual tasks available', async t => {
+  const require = createRequire(new URL('../plugins/local-model-info/package.json', import.meta.url));
+  const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const token = randomBytes(32).toString('hex');
+  const before = process.env;
+  process.env = { ...before, MODEL_STUDIO_MCP_DIRECTORY: process.cwd(), MODEL_STUDIO_MCP_PORT: '0', MODEL_STUDIO_GEMINI_MCP_TOKEN: token };
+  delete process.env.MODEL_STUDIO_MUSE_MCP_TOKEN;
+  delete process.env.MODEL_STUDIO_MCP_WORKSPACE_ID;
+  const disposers = [];
+  t.after(async () => { process.env = before; for (const dispose of disposers.reverse()) await dispose(); });
+  async function setup(directory, workspaceID) {
+    const data = new Map();
+    let rpc, tool;
+    const dispose = await plugin.setup({
+      location: { directory, workspaceID }, storage: { async get(k) { return structuredClone(data.get(k)); }, async set(k,v) { data.set(k, structuredClone(v)); } },
+      rpc: { register(_, handlers) { rpc = handlers.webTasks; } },
+      tool: { transform(fn) { fn({ add(def) { if (def.name === 'web-task') tool = def; } }); } },
+    });
+    disposers.push(dispose);
+    return { rpc, tool };
+  }
+  const create = { action: 'create', site: 'gemini', title: 'Review', prompt: 'Public example' };
+  for (const [dir, ws] of [[process.cwd() + '-other'], [process.cwd(), 'other']]) {
+    const { rpc } = await setup(dir, ws);
+    const off = await rpc(create);
+    assert.equal(off.receiver, undefined);
+    await assert.rejects(rpc({ action: 'approve', id: off.tasks[0].id }));
+  }
+  const { rpc, tool } = await setup(process.cwd());
+  const { receiver, tasks: [{ id }] } = await rpc(create);
+  assert.deepEqual(receiver.sites, ['gemini']);
+  assert.ok(receiver.port > 0);
+  assert.ok(!JSON.stringify(receiver).includes(token));
+  process.env.MODEL_STUDIO_MCP_PORT = String(receiver.port);
+  const conflict = await setup(process.cwd());
+  assert.equal((await conflict.rpc(create)).receiver, undefined);
+  const muse = (await rpc({ ...create, site: 'muse' })).tasks[0];
+  await assert.rejects(rpc({ action: 'approve', id: muse.id }));
+  await rpc({ action: 'approve', id });
+  const client = new Client({ name: 'local-fixture', version: '1' });
+  disposers.push(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${receiver.port}/mcp/v1`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  }));
+  const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const { tasks: [{ assignment }] } = await call('list_tasks', {});
+  assert.equal((await call('get_task', { assignment })).prompt, create.prompt);
+  assert.equal((await call('submit_reply', { assignment, answer: 'Local review' })).status, 'awaiting_review');
+  const read = async () => JSON.parse((await tool.execute({ action: 'read', id })).content);
+  assert.equal((await read()).answer, undefined);
+  const task = (await rpc({ action: 'list' })).tasks.find(t => t.id === id);
+  await rpc({ action: 'accept', id, proposalID: task.proposal.id });
+  assert.equal((await read()).answer, 'Local review');
 });
