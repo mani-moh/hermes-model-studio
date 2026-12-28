@@ -132,3 +132,58 @@ test('only complete inventories can establish model absence, including passive m
   await assert.rejects(discoverAndEnrich(baseURL), /401/);
   await assert.rejects(fetchMetadata({ baseURL }), /401/);
 });
+
+
+test('publisher metadata fills missing limits and costs even when several relays list the same model', async t => {
+  isolated(t);
+  const id = 'gpt-test';
+  const catalog = { openai: { models: { [id]: {id, limit:{context:850000,output:50000},cost:{input:2,output:7,cache_read:0.5}} } },
+    relay: { models: { [id]: {id,limit:{context:11000},cost:{input:8,output:15}} } } };
+  const data = [{id}, {id:'priced', pricing:{prompt:'0.000002',completion:'0.000009'}},
+    {id:'free', pricing:{input_usd_per_1m:0,output_usd_per_1m:0}}, {id:'partial',input_cost:5},
+    {id:'foreign', pricing:{prompt:'0.000002',completion:'0.000009',currency:'EUR'}}];
+  globalThis.fetch = async url => Response.json(String(url).includes('models.dev') ? catalog : {data});
+  const {nativeModels} = await discoverAndEnrich('https://example.invalid/v1',{providerID:'custom'});
+  assert.deepEqual(nativeModels[0].limit,{context:850000,output:50000});
+  assert.deepEqual(nativeModels.map(m=>m.cost[0]?.input),[2,2,0,undefined,undefined]);
+  assert.equal(nativeModels[1].cost[0].output,9);
+  const draft = {cost:[{input:12,output:13}]};
+  applyNativeModel(draft,nativeModels[0]);
+  assert.equal(draft.cost[0].input,12);
+});
+
+test('configured aliases use cached registry at startup and authenticated provider metadata on refresh', async t => {
+  const dir=isolated(t);
+  fs.mkdirSync(path.join(dir,'opencode-model-studio'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'opencode-model-studio/models-dev.json'), JSON.stringify({timestamp:Date.now(),data:{openai:{models:{'gpt-test':{id:'gpt-test',limit:{context:750000,output:60000},cost:{input:3,output:10}}}}}}));
+  process.env.TEST_STUDIO_METADATA_KEY='fixture-private-value';
+  t.after(()=>delete process.env.TEST_STUDIO_METADATA_KEY);
+  const provider={id:'example',package:'@opencode/ai/providers/openai-compatible/responses',settings:{baseURL:'https://example.invalid/v1',apiKey:'{env:TEST_STUDIO_METADATA_KEY}'}};
+  const record={provider,models:new Map([['alias',{limit:{output:10000}}]])};
+  let model,service,hit=false;
+  const reload=async()=>{
+    model={id:'alias',providerID:provider.id,modelID:'gpt-test',limit:{context:200000,output:10000},cost:[]};
+    service.transformModels({list:()=>[model],update:(_,id,fn)=>fn(model),provider:{get:()=>record,list:()=>[record]}});
+  };
+  const host={model:{list:async()=>({data:[model]}),reload},provider:{list:async()=>({data:[provider]})}};
+  const options=parseOptions({});service=createProviderService(host,options,new StudioStore(undefined,options));
+  t.after(()=>service.dispose());
+  globalThis.fetch=async (url,init)=>{
+    hit=init.headers.Authorization==='Bearer fixture-private-value';
+    return Response.json({data:[{id:'gpt-test',context_length:300000,max_output_tokens:25000,pricing:{prompt:'0.000001',completion:'0.000005'}}]});
+  };
+  await reload();
+  assert.equal(model.limit.context,750000);
+  assert.equal(model.limit.output,10000);
+  assert.equal(model.cost[0].input,3);
+  const first=(await service.getCatalog({catalogOnly:true})).models[0];
+  assert.match(first.price.source,/models.dev/);
+  assert.equal(hit,false);
+  const refreshed=await service.getCatalog({refresh:true});
+  assert.ok(hit);
+  assert.equal(refreshed.models[0].price.input,1);
+  assert.equal(refreshed.models[0].limit.context,300000);
+  assert.equal(model.cost[0].output,5);
+  assert.deepEqual(model.limit,{context:300000,output:10000});
+  assert.ok(!JSON.stringify(refreshed).includes('fixture-private-value'));
+});
