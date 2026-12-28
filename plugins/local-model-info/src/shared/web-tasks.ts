@@ -23,6 +23,20 @@ export type WebTaskContext = {
   excerpts?: Array<{ path: string; text: string }>;
 };
 
+// Keep the draft counter and the exact text reviewed before sharing in sync.
+export function formatWebPrompt(prompt: string, context?: WebTaskContext): string {
+  if (!context) return prompt;
+  const parts = [prompt];
+  if (context.summary) parts.push(`Project summary:\n${context.summary}`);
+  if (context.constraints) parts.push(`Constraints:\n${context.constraints}`);
+  if (context.expectedOutput) parts.push(`Expected output:\n${context.expectedOutput}`);
+  if (context.excerpts?.length) {
+    const excerpts = context.excerpts.map(({ path, text }) => `--- ${path} ---\n${text}`);
+    parts.push(`Selected public excerpts:\n${excerpts.join('\n')}`);
+  }
+  return parts.join('\n\n');
+}
+
 export function supportsConnector(site: string): site is 'gemini' | 'muse' {
   return site === 'gemini' || site === 'muse';
 }

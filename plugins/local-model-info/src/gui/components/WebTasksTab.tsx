@@ -1,8 +1,8 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
-import { supportsConnector, textLimit, webApps, type WebTask } from '../../shared/web-tasks.js';
+import { formatWebPrompt, supportsConnector, textLimit, webApps, type WebTask, type WebTaskContext } from '../../shared/web-tasks.js';
 
 type Props = {
-  rpc(input: Record<string, string>): Promise<{ tasks: WebTask[]; receiver?: { sites: string[]; port: number } }>;
+  rpc(input: Record<string, unknown>): Promise<{ tasks: WebTask[]; receiver?: { sites: string[]; port: number } }>;
   request(method: string, input: Record<string, unknown>): Promise<unknown>;
   directory: string;
   sessionId: string;
@@ -27,6 +27,36 @@ export function WebTasksTab(props: Props) {
   const current = () => tasks().find(task => task.id === selected());
   const app = (name: string) => webApps.find(item => item.site === name);
 
+  function resetDraft(source?: WebTask) {
+    setSite(source?.site ?? 'gemini');
+    setTitle(source ? `${source.title.slice(0, 113)} (copy)` : '');
+    setPrompt(source?.prompt ?? '');
+    setContextEnabled(false);
+    setContextSummary('');
+    setContextConstraints('');
+    setContextExpected('');
+    setContextExcerptPath('');
+    setContextExcerpt('');
+  }
+
+  function startDraft(source?: WebTask) {
+    resetDraft(source);
+    select('');
+    setNotice(source ? 'Edit this copy, then save it as a new task.' : '');
+  }
+
+  function draftContext(): WebTaskContext | undefined {
+    if (!contextEnabled()) return;
+    const context: WebTaskContext = {};
+    if (contextSummary().trim()) context.summary = contextSummary();
+    if (contextConstraints().trim()) context.constraints = contextConstraints();
+    if (contextExpected().trim()) context.expectedOutput = contextExpected();
+    if (contextExcerptPath().trim() || contextExcerpt().trim()) context.excerpts = [{ path: contextExcerptPath(), text: contextExcerpt() }];
+    return context;
+  }
+  const draftLength = () => formatWebPrompt(prompt(), draftContext()).length;
+  const incompleteExcerpt = () => contextEnabled() && Boolean(contextExcerptPath().trim()) !== Boolean(contextExcerpt().trim());
+
   async function perform(fn: () => Promise<string>) {
     if (busy()) return;
     setBusy(true);
@@ -48,17 +78,11 @@ export function WebTasksTab(props: Props) {
     setTasks(result.tasks);
     if (action === 'create') {
       select(result.tasks[0].id);
-      setTitle('');
-      setPrompt('');
-      setContextEnabled(false);
-      setContextSummary('');
-      setContextConstraints('');
-      setContextExpected('');
-      setContextExcerptPath('');
-      setContextExcerpt('');
+      resetDraft();
       return 'Saved on the server. Review the prompt before copying.';
     }
-    if (fields.id && ['answer', 'accept', 'delete'].includes(action)) setAnswers(old => { const next = { ...old }; delete next[fields.id]; return next; });
+    const id = fields.id;
+    if (typeof id === 'string' && ['answer', 'accept', 'delete'].includes(action)) setAnswers(old => { const next = { ...old }; delete next[id]; return next; });
     if (!current()) select('');
     if (action === 'answer' || action === 'accept') return 'Reply shared. Ask your agent to read this task by ID.';
     if (action === 'discard') return 'Reply discarded. The task is pending again.';
@@ -73,7 +97,7 @@ export function WebTasksTab(props: Props) {
     <div class="ms-web-actions">
       <strong>Web tasks · {tasks().filter(task => !task.answer).length} pending</strong>
       <button class="ms-btn" disabled={busy()} onClick={() => update('list')}>Refresh tasks</button>
-      <button class="ms-btn" disabled={busy()} onClick={() => { select(''); setSite('gemini'); setTitle(''); setPrompt(''); setContextEnabled(false); setNotice(''); }}>New task</button>
+      <button class="ms-btn" disabled={busy()} onClick={() => startDraft()}>New task</button>
     </div>
     <p>Studio saves tasks in <strong>{props.directory}</strong> on this server. Check your free allowance on the official site before submitting. Agents can read replies you share.</p>
     <div class="ms-web-grid">
@@ -98,30 +122,25 @@ export function WebTasksTab(props: Props) {
           <div class="ms-web-actions">
             <label class="ms-web-toggle"><input type="checkbox" checked={contextEnabled()} disabled={busy()} onChange={e => setContextEnabled(e.currentTarget.checked)} /> Add selected project context (review before sharing)</label>
             <Show when={contextEnabled()}>
-              <p>Only the text and relative paths you enter below are included. Nothing reads project files automatically. Private paths and credential-like content are rejected.</p>
+              <p>Studio uses only the paths and text you enter. Check for private data before sharing. The filters catch some common secrets and private paths.</p>
               <label>Project summary<textarea rows={3} class="ms-input" disabled={busy()} value={contextSummary()} onInput={e => setContextSummary(e.currentTarget.value)} /></label>
               <label>Constraints<textarea rows={3} class="ms-input" disabled={busy()} value={contextConstraints()} onInput={e => setContextConstraints(e.currentTarget.value)} /></label>
               <label>Expected output<textarea rows={3} class="ms-input" disabled={busy()} value={contextExpected()} onInput={e => setContextExpected(e.currentTarget.value)} /></label>
               <label>Relative excerpt path<input class="ms-input" disabled={busy()} placeholder="src/example.ts" value={contextExcerptPath()} onInput={e => setContextExcerptPath(e.currentTarget.value)} /></label>
               <label>Excerpt text<textarea rows={7} class="ms-input" disabled={busy()} value={contextExcerpt()} onInput={e => setContextExcerpt(e.currentTarget.value)} /></label>
             </Show>
-            <button class="ms-btn ms-btn-primary" disabled={busy() || !prompt().trim() || !title().trim() || prompt().length > textLimit} onClick={() => update('create', {
-              site: site(), title: title(), prompt: prompt(),
-              ...(contextEnabled() ? { context: {
-                ...(contextSummary().trim() ? { summary: contextSummary() } : {}),
-                ...(contextConstraints().trim() ? { constraints: contextConstraints() } : {}),
-                ...(contextExpected().trim() ? { expectedOutput: contextExpected() } : {}),
-                ...(contextExcerptPath().trim() || contextExcerpt().trim() ? { excerpts: [{ path: contextExcerptPath(), text: contextExcerpt() }] } : {}),
-              } } : {}),
+            <Show when={incompleteExcerpt()}><small>Enter both the relative path and excerpt text.</small></Show>
+            <button class="ms-btn ms-btn-primary" disabled={busy() || !prompt().trim() || !title().trim() || incompleteExcerpt() || draftLength() > textLimit} onClick={() => update('create', {
+              site: site(), title: title(), prompt: prompt(), ...(contextEnabled() ? { context: draftContext() } : {}),
             })}>Save draft</button>
-            <small>{prompt().length + contextSummary().length + contextConstraints().length + contextExpected().length + contextExcerptPath().length + contextExcerpt().length} / {textLimit}</small>
+            <small>{draftLength()} / {textLimit}</small>
           </div>
         </>}>{task => <>
           <strong>{app(task().site)?.label} · {task().title}</strong>
           <small>ID: {task().id}</small>
           <label>Review before sharing<textarea class="ms-input" rows={7} readOnly value={task().prompt} /></label>
           <div class="ms-web-actions">
-            <button class="ms-btn" disabled={busy()} onClick={() => { const source = task(); select(''); setSite(source.site); setTitle(`${source.title} (copy)`); setPrompt(source.prompt); setNotice('Edit this copy, then save it as a new task.'); }}>Edit as new task</button>
+            <button class="ms-btn" disabled={busy()} onClick={() => startDraft(task())}>Edit as new task</button>
             <button class="ms-btn" disabled={busy()} onClick={() => copy(task().prompt)}>Copy prompt</button>
             <Show when={app(task().site)?.url}>
               <button class="ms-btn" disabled={busy()} onClick={() => perform(async () => {

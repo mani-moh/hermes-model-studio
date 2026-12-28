@@ -275,6 +275,8 @@ module.exports = plugin.defineWindow((ctx) => {
   let providersRefreshFirstAt = 0;
   let embedID = "";
   let embedDirectory = "";
+  let embedSession = "";
+  let embedServer = "";
   let embedCreating = false;
   const nativeRuntime = typeof ctx.CreateSignal === "function";
   const preferenceKey = (name: string) => `local-model-info:native:${name}:${Servers?.Current?.() || "default"}`;
@@ -377,6 +379,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const method = message.method;
     try {
       let result: any;
+      const taskRpc = method === "rpc" && message.input?.method === "webTasks";
+      if (taskRpc || method === "openWebPane" || method === "openWebApp") {
+        const routed = Sessions?.Routed?.();
+        if (!embedID || embed !== embedID || !routed || routed.id !== embedSession || routed.directory !== embedDirectory
+          || (routed.serverId || Servers?.Current?.()) !== embedServer
+          || (method === "openWebPane" && message.input?.sessionId !== embedSession)
+          || (taskRpc && (message.input.directory !== embedDirectory || message.input.server !== embedServer))) {
+          throw new Error("The active project or session changed. Reopen Model Studio.");
+        }
+      }
       if (method === "hostState") {
         result = currentHostState(String(message.input?.directory || directoryFor()), String(message.input?.sessionId || Sessions?.Routed?.()?.id || ""));
       } else if (method === "modelList") {
@@ -396,13 +408,10 @@ module.exports = plugin.defineWindow((ctx) => {
         result = true;
       } else if (method === "openWebPane") {
         const url = webApps.find(app => app.site === message.input?.site)?.url;
-        const routed = Sessions?.Routed?.();
-        const sessionId = String(message.input?.sessionId || routed?.id || "");
-        const serverId = String(message.input?.serverId || routed?.serverId || Servers?.Current?.() || "");
-        const session = { id: sessionId, server: serverId, key: `${serverId}\n${sessionId}` };
+        const session = { id: embedSession, server: embedServer, key: `${embedServer}\n${embedSession}` };
         const browser = Contracts?.Use?.("browser")?.Get?.();
         if (!url || !session.id || !browser?.canOpen?.(session)) throw new Error("OpenCode cannot open an in-app browser pane for this session.");
-        browser.open(session, url);
+        if (await browser.open(session, url) === false) throw new Error("OpenCode could not open the browser pane.");
         result = true;
       } else if (method === "copy") {
         const system = safeService(ctx, "System");
@@ -454,13 +463,14 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function ensureEmbed(directory: string, sessionId: string): void {
     if (!Embeds?.Available?.() || !directory || !sessionId || embedCreating) return;
-    if (embedID && embedDirectory === directory) return;
+    const host = currentHostState(directory, sessionId);
+    if (embedID && embedDirectory === directory && embedSession === sessionId && embedServer === host.serverId) return;
     if (embedID) {
       try { Embeds.Close?.(embedID); } catch { /* stale embed */ }
       embedID = "";
     }
     embedCreating = true;
-    const initialHost = JSON.stringify(currentHostState(directory, sessionId)).replace(/</g, "\\u003c");
+    const initialHost = JSON.stringify(host).replace(/</g, "\\u003c");
     void Embeds.CreateAsync?.({
       title: "Model Studio",
       width: 1180,
@@ -469,6 +479,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }).then((id: string) => {
       embedID = id;
       embedDirectory = directory;
+      embedSession = sessionId;
+      embedServer = host.serverId;
       changed.Fire();
     }).catch((error: unknown) => {
       state.error = errorText(error);
