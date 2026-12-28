@@ -31,6 +31,8 @@ jobs:
         run: npm run build --prefix plugins/local-model-info
       - name: Build legacy OpenCode plugin
         run: npm run build:legacy --prefix plugins/local-model-info
+      - name: Verify web tasks and local MCP transport
+        run: node --test tests/opencode-web-*.test.mjs
       - name: Typecheck
         run: npm run typecheck --prefix plugins/local-model-info
       - name: Check dashboard UI build (if present)

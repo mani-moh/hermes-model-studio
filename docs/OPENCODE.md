@@ -12,7 +12,25 @@ In the embedded Studio panel, open **Web tasks**. Ask an agent to “use `web-ta
 
 Task text persists in OpenCode plugin storage by workspace and directory. Anyone with corresponding Studio access can see it. Delete finished tasks when no longer needed. Deleting a task does not erase copies in chat history, on the clipboard or at a service. Limits: 40 tasks, 64,000 characters per prompt or answer, 800,000 serialized bytes total. Unsaved edits are lost when leaving the tab.
 
-The destinations are [Gemini Apps](https://support.google.com/gemini/answer/16275805?hl=en), [Meta Muse](https://www.meta.com/en-gb/help/subscriptions/1021145227643680), [AI Studio web](https://ai.google.dev/gemini-api/terms) and [ChatGPT Free](https://help.openai.com/en/articles/9275245-chatgpt-free-tier-faq). Keep sensitive, confidential and personal information out of unpaid AI Studio. Check regional and professional-use restrictions. The [Gemini custom app](https://support.google.com/gemini/answer/17209137?hl=en) and [Muse connector](https://www.meta.com/help/superintelligence/1687253048996149) options require separate eligibility and security review. No external connector is enabled.
+The destinations are [Gemini Apps](https://support.google.com/gemini/answer/16275805?hl=en), [Meta Muse](https://www.meta.com/en-gb/help/subscriptions/1021145227643680), [AI Studio web](https://ai.google.dev/gemini-api/terms) and [ChatGPT Free](https://help.openai.com/en/articles/9275245-chatgpt-free-tier-faq). Keep sensitive, confidential and personal information out of unpaid AI Studio. Check regional and professional-use restrictions. Regular web tasks stay manual. Gemini Apps custom apps and Muse connectors now also have a local MCP receiver. Its implementation follows the documented transport and connector boundaries, but no Google or Meta account has been linked or accepted. The local receiver does not itself give those cloud services a route to Oracle.
+
+### Optional Gemini and Muse MCP receiver (local development)
+
+The OpenCode server must have an exact directory match, a matching workspace ID (if present) and at least one app token. Generate a distinct 256-bit random token for each enabled app and keep it in the private service-manager secret store. Keep secrets out of `opencode.jsonc`, shell history and Model Studio tasks. Use a trusted server: processes that inherit the environment can access the tokens. Anyone with full access to the Studio RPC can approve tasks and view proposals.
+
+| Server environment variable | Value |
+| --- | --- |
+| `MODEL_STUDIO_MCP_DIRECTORY` | Absolute directory as reported by OpenCode. Only this project location may start the receiver. |
+| `MODEL_STUDIO_MCP_WORKSPACE_ID` | Exact workspace ID; omit for the default workspace. |
+| `MODEL_STUDIO_GEMINI_MCP_TOKEN` | 64 lowercase hexadecimal characters. Omit to disable Gemini. |
+| `MODEL_STUDIO_MUSE_MCP_TOKEN` | 64 lowercase hexadecimal characters. Omit to disable Muse. |
+| `MODEL_STUDIO_MCP_PORT` | Default `43179`; use `0` for an OS-assigned test port. |
+
+The local endpoint accepts Streamable HTTP POST at `http://127.0.0.1:43179/mcp/v1` with a bearer token. It rejects requests with an Origin header, enforces a 400,000-byte body limit and allows 60 POSTs per minute per app. A bind error disables the receiver and leaves the manual queue available.
+
+Review a task and choose **Approve for 1 hour**. The app's local client can use `list_tasks` to see approved titles, `get_task` to read a prompt, and `submit_reply` once per assignment. Revoke approval to prevent further reads and submissions. This cannot recall data already retrieved. Use **Refresh tasks** to update expiration and check for replies. A proposal marked **Needs review** stays out of the `web-task` agent tool until you choose **Accept and share with agents**. Discarding a reply requires fresh approval for another attempt.
+
+If no token is set, the connector is off. Restart the OpenCode server after setting environment variables. A local-only listener is **not** reachable from Google or Meta's cloud and is not an external service deployment. This repository does not publish a tunnel, reverse proxy, public DNS, TLS endpoint or OAuth authorization service. Do not expose the listener publicly or enter its local URL as a cloud-connected app. To enable an app, deploy an approved OAuth-protected MCP endpoint on a controlled HTTPS host; follow Google's [Connected Apps OAuth requirements](https://developers.google.com/connected-apps/mcp/oauth) and Meta's [Connector Platform terms](https://platform.muse.ai/terms) and review process first. The local bearer-token receiver is not a substitute for OAuth and has not been approved by either provider.
 
 ## Build
 
@@ -20,6 +38,7 @@ The destinations are [Gemini Apps](https://support.google.com/gemini/answer/1627
 npm ci --prefix plugins/local-model-info
 npm run build:opencode --prefix plugins/local-model-info
 npm run typecheck --prefix plugins/local-model-info
+node --test tests/opencode-web-connector.test.mjs tests/opencode-web-tasks.test.mjs
 ```
 
 Enable the plugin in `~/.config/opencode/opencode.jsonc` using the package or an absolute local package path in `plugins`. The local path is useful during development:

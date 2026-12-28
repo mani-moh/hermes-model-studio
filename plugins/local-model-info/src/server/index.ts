@@ -1,6 +1,7 @@
 import type { ConfigScope, ProviderApiMode, SettingsUpdatePatch, VerificationRecord } from "../shared/types.js";
 import { StudioRpc, rpc } from "../shared/rpc.js";
 import { createWebTasks } from "./web-tasks.js";
+import { receiverForLocation } from "./web-task-mcp.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { ERROR_LABELS } from "../shared/quick-test.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
@@ -193,7 +194,9 @@ const plugin = {
     const lifetime = new AbortController();
     const options = parseOptions(ctx.options);
     const store = new StudioStore(ctx.storage, options);
-    const webTasks = createWebTasks(ctx.storage, ctx.location?.directory ?? ctx.directory, ctx.location?.workspaceID);
+    const directory = ctx.location?.directory ?? ctx.directory;
+    const webTasks = createWebTasks(ctx.storage, directory, ctx.location?.workspaceID);
+    let webTaskMcp: Awaited<ReturnType<typeof receiverForLocation>>;
     const analysis = createAnalysis(ctx);
 
     let emitRpcEvent: ((name: "catalogUpdated" | "providersUpdated" | "verificationUpdated" | "settingsUpdated" | "modelEndpointUpdated", data: Record<string, unknown>) => void) | undefined;
@@ -506,7 +509,10 @@ const plugin = {
         const bank = await store.removeStyleTemplate(input.id);
         return { ok: true, bank };
       },
-      webTasks: webTasks.rpc,
+      async webTasks(input: unknown) {
+        const result = await webTasks.rpc(input, webTaskMcp?.sites ?? []);
+        return webTaskMcp ? { ...result, receiver: { sites: webTaskMcp.sites, port: webTaskMcp.port } } : result;
+      },
       async quickTestList() {
         return { records: await store.listQuickTests() };
       },
@@ -545,8 +551,11 @@ const plugin = {
       service.start();
     }
 
+    if (ctx.storage) webTaskMcp = await receiverForLocation(directory, ctx.location?.workspaceID, webTasks.connector);
+
     return async () => {
       lifetime.abort();
+      await webTaskMcp?.close();
       await cliHook?.dispose?.();
       await service.dispose();
     };

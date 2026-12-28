@@ -12,7 +12,13 @@ export type WebTask = {
   title: string;
   prompt: string;
   answer?: string;
+  approval?: { assignment: string; expires: number };
+  proposal?: { id: string; text: string };
 };
+
+export function supportsConnector(site: string): site is 'gemini' | 'muse' {
+  return site === 'gemini' || site === 'muse';
+}
 
 export const textLimit = 64_000;
 const body = { type: 'string', maxLength: textLimit, minLength: 1 };
@@ -24,7 +30,10 @@ const fields = {
 };
 export const webTaskInput = {
   type: 'object',
-  properties: { action: { type: 'string', enum: ['list', 'create', 'answer', 'delete'] }, ...fields, answer: body },
+  properties: {
+    action: { type: 'string', enum: ['list', 'create', 'answer', 'delete', 'approve', 'revoke', 'accept', 'discard'] },
+    ...fields, answer: body, proposalID: fields.id,
+  },
   required: ['action'], additionalProperties: false,
 };
 export const agentTaskInput = {
