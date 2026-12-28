@@ -74,6 +74,7 @@ test("built release imports both server and RPC entrypoints without a dependency
   execFileSync("tar", ["-xzf", path.basename(archive)], { cwd: output });
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import assert from 'node:assert/strict';
+    await import('node:fs').then(fs => fs.accessSync('./dist/server/codex-acp.mjs'));
     const server = await import('./index.js');
     const contract = await import('./dist/shared/rpc.js');
     assert.ok(server.default);
