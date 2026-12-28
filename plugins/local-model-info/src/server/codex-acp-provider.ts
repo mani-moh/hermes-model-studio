@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -233,7 +233,7 @@ export function createCodexAcpLanguageModel(
               // OpenCode's standalone executable cannot run a Node script via process.execPath.
               const command = launchOverride?.command ?? ("bun" in process.versions ? executable("node") : process.execPath);
               if (!command) throw new Error("Node unavailable");
-              const argv = launchOverride?.args ? [...launchOverride.args] : [createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp")];
+              const argv = launchOverride?.args ? [...launchOverride.args] : [fileURLToPath(new URL("./codex-acp.mjs", import.meta.url))];
               proc = spawn(command, argv, {
                 cwd,
                 env: {

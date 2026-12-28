@@ -12,7 +12,7 @@
   },
   "scripts": {
     "build:jsonc": "esbuild node_modules/jsonc-parser/lib/esm/main.js --bundle --format=esm --platform=node --outfile=dist/server/jsonc.js",
-    "build:server": "tsc -p tsconfig.server.json && npm run build:jsonc && esbuild dist/server/index.js --bundle --format=esm --platform=node --outfile=dist/server/plugin.mjs",
+    "build:server": "tsc -p tsconfig.server.json && npm run build:jsonc && esbuild dist/server/index.js --bundle --format=esm --platform=node --outfile=dist/server/plugin.mjs && node -e \"require('node:fs').copyFileSync(require.resolve('@agentclientprotocol/codex-acp'),'dist/server/codex-acp.mjs')\"",
     "build:rpc": "esbuild src/shared/rpc.ts --bundle --format=esm --platform=node --outfile=dist/shared/rpc.js",
     "build:gui": "vite build",
     "build:opencode:embed": "node ../../scripts/build-opencode-embed.mjs",

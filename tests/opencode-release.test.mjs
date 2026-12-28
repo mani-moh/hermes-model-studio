@@ -17,7 +17,7 @@ function fixture(t) {
     fs.writeFileSync(path.join(root, name), value);
   };
   write("plugins/local-model-info/package.json", JSON.stringify({ name: "local-model-info", version: "1.0.0" }));
-  for (const file of ["index.js", "gui-experimental.cjs", "dist/server/plugin.mjs", "dist/shared/rpc.js"]) {
+  for (const file of ["index.js", "gui-experimental.cjs", "dist/server/plugin.mjs", "dist/server/codex-acp.mjs", "dist/shared/rpc.js"]) {
     write(`plugins/local-model-info/${file}`, `fixture ${file}`);
   }
   for (const file of [

@@ -1243,7 +1243,7 @@ export function createProviderService(
       const fact = facts.get(input.providerID);
       const approved = originOf(fact?.baseURL);
       if (approved === checked.url.origin) {
-        if (input.keyId) {
+        if (input.keyId && input.keyId !== "host-active") {
           const resolved = await store.resolveProviderKey(input.providerID, input.keyId);
           if (!resolved) return { ok: false, message: "Selected API key was not found." };
           apiKey = resolved;
@@ -1919,21 +1919,6 @@ export function createProviderService(
     ]);
     syncSettingsCache(currentSettings);
 
-    // OpenCode can already have a working credential in its integration store
-    // or in a {file:...}/{env:...} provider setting while Studio's named-key
-    // bucket is empty. Adopt that active credential so the Windows/native
-    // editor shows the real key count and can preserve it when adding another.
-    for (const provider of hostProviders) {
-      const id = provider?.id as string | undefined;
-      if (!id) continue;
-      const fact = facts.get(id);
-      const credential = await executionCredential({
-        id,
-        integrationID: (provider?.integrationID ?? fact?.integrationID ?? id) as string,
-        settingsKey: stringSetting(provider?.settings, "apiKey") ?? fact?.settingsKey,
-      }).catch(() => ({ key: undefined }));
-      if (credential.key) await store.ensureProviderKey(id, credential.key);
-    }
     const savedKeys = await store.listProviderKeys();
 
     const modelCounts = new Map<string, number>();
@@ -2003,6 +1988,10 @@ export function createProviderService(
           (inv ? `Discovered ${inv.models.length} model(s)` : discoveryMode === "explicit" ? "Configured / static" : "Ready");
 
         const apiMode = packageProtocol(pkg);
+        // Merely listing providers must never persist host credentials in plugin storage.
+        const hostKey = !savedKeys[id]?.apiKeys.length && authSource !== "none" ? {
+          id: "host-active", active: true, label: "OpenCode active", maskedKey: "••••••", source: "settings" as const,
+        } : undefined;
         return {
           id,
           name,
@@ -2023,7 +2012,8 @@ export function createProviderService(
           ...(pending.has(id) ? { pending: true } : {}),
           ...(defaultProviderId === id ? { isDefaultModelProvider: true } : {}),
           routeFingerprint: createHash("sha256").update(JSON.stringify([baseURL, savedKeys[id]?.activeApiKeyId ?? authSource, pkg])).digest("hex").slice(0, 16),
-          ...(savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
+          ...(hostKey ? { apiKeys: [hostKey], activeApiKeyId: hostKey.id, keyRotation: savedKeys[id]?.keyRotation ?? "manual" } :
+            savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
             ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId, keyRotation: savedKeys[id].keyRotation }
             : {}),
         };

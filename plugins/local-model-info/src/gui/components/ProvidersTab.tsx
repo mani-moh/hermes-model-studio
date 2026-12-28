@@ -1115,7 +1115,8 @@ export function ProvidersTab(props: {
                               <button
                                 type="button"
                                 class="ms-btn ms-btn-sm ms-btn-ghost ms-btn-ghost-danger"
-                                disabled={keyBusy()}
+                                disabled={keyBusy() || k.id === "host-active"}
+                                title={k.id === "host-active" ? "Managed by OpenCode" : undefined}
                                 onClick={() => void handleRemoveKey(formId(), k.id)}
                               >
                                 Remove

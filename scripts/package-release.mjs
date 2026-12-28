@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const runtimeFiles = ["package.json", "index.js", "gui-experimental.cjs", "dist/server/plugin.mjs", "dist/shared/rpc.js"];
+const runtimeFiles = ["package.json", "index.js", "gui-experimental.cjs", "dist/server/plugin.mjs", "dist/server/codex-acp.mjs", "dist/shared/rpc.js"];
 const documents = [
   "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "SECURITY.md", "CONTRIBUTING.md", "LICENSES",
   "docs/INSTALL.md", "docs/SCORER_PROVENANCE.md", "docs/TRANSPORT_COMPATIBILITY.md",

@@ -4,6 +4,8 @@ No blanket license is assigned to the project's original code. The owner is publ
 
 | Material | Source | Handling |
 | --- | --- | --- |
+| Codex ACP adapter 2.18.0 | https://github.com/agentclientprotocol/codex-acp | Apache-2.0. The release includes the published adapter entry point. See `LICENSES/ACP-codex-acp.txt`. |
+| Agent Client Protocol TypeScript SDK 2.16.1 | https://github.com/agentclientprotocol/typescript-sdk | Apache-2.0. Bundled into the server plugin. See `LICENSES/ACP-sdk.txt`. |
 | Dubias scorer (`dubias-detector.cjs`) and reference-bank integration | https://github.com/mani-moh/dubias | MIT, copyright 2026 xqy2006; see `LICENSES/Dubias-MIT.txt`. Remote reference data is fetched separately. |
 | CCFingerprint bundled data subset and derived scorer | https://github.com/HoneyMeta/ccfingerprint | MIT, copyright 2026 HoneyMeta; see `LICENSES/CCFingerprint-MIT.txt`. Included dataset sections match revision `4dac13d5c0a04523d31396bdbc9fe42593c5e0c7`; local snapshot omits upstream behavior and note sections. |
 | OpenCode RPC/schema helper, 2.5.1 | https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2 | MIT, copyright 2025 opencode; `LICENSES/OpenCode-MIT.txt`. Small RPC definition helper is included in the OpenCode server/RPC bundles. OpenCode supplies its GUI SDK and Solid runtime. |

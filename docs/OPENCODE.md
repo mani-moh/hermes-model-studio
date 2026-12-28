@@ -23,13 +23,21 @@ OpenCode watches configuration changes. On Desktop, enable the plugin in **Setti
 
 ## Route a text model through a CLI
 
-Install the official `codex` or `claude` executable on the **OpenCode server**, not just the device displaying Studio. No Codex or Claude subscription sign-in is required for this route. For **Codex CLI**, the selected provider’s own base URL and API key are passed directly to a Codex custom provider, so the provider receives the real Codex Responses request instead of a Chat Completions translation. On Windows the host needs a native executable on PATH, not a `.cmd` shim.
+Open **Models → model inspector → API endpoint**. Select **Automatic** to return to the configured route. The Hermes host supports HTTP protocols only.
 
-Select **Models → model inspector → API endpoint → Codex CLI**, **Codex ACP**, or **Claude Code CLI**. Codex routes are available only for providers configured with the Responses package; ordinary Chat Completions providers are rejected rather than silently translated. The CLI runs headlessly with per-request temporary config/home directories, so saved CLI logins and direct CLI auth cannot take over. OpenCode remains the intermediary: it selects the provider/model and supplies the provider credential to the real CLI process.
+- **Codex CLI** and **Codex ACP** require the official `codex` executable on the OpenCode server and a Responses provider with a base URL ending in `/v1`. Use HTTPS or loopback HTTP. On Windows, put the native `.exe` on PATH. The server resolves the selected provider’s key and uses its upstream model ID. Both routes accept inline PNG, JPEG, GIF and WebP images. Neither requires a separate Codex sign-in.
+- **Codex ACP** additionally needs Node.js available on the host when OpenCode runs as a standalone executable. The build includes the ACP adapter. Each invocation starts in an isolated, read-only session and replays OpenCode history. The first supported function call returns to OpenCode for permission checks and execution. Its result travels with the next prompt. Usage may be unavailable when a tool handoff ends the stream early.
+- **Claude Code CLI** uses the host `claude` executable and a configured CLIProxyAPI route. Set `MODEL_STUDIO_CLIPROXY_BASE_URL` and provide the client key through `MODEL_STUDIO_CLIPROXY_API_KEY` or the private `secrets/model-studio-cliproxyapi-key` file in the OpenCode config directory. This route accepts text only.
 
-CLIProxyAPI is not required for the strict Codex path. The existing `scripts/sync-model-studio-cliproxyapi.mjs` remains available for Claude Code and compatibility routes, but it must not be used as evidence of Codex-client identity because a proxy can translate Responses into another protocol. No CLI subscription or provider OAuth is needed.
+These routes use temporary homes and do not support structured output or all generation controls. Keep the server account private: the CLI and its child processes can receive provider credentials in their environment. Opening the provider list displays a masked host credential without importing its value into Studio storage.
 
-The executable’s normal CLI home, config and saved login directories are redirected to private per-request temporary directories. Codex CLI accepts PNG, JPEG, GIF, and WebP attachments through Codex’s native `--image` input. **Codex ACP** uses the maintained ACP adapter, forwards inline images, and exposes OpenCode tools through MCP-over-ACP; tool calls return to OpenCode for execution. Each OpenCode model call gets a fresh ephemeral ACP session, which can reset provider conversation-level turn counters such as 100-turn caps. It does not reset account-wide quotas. Claude Code CLI remains text-only. Structured output and API generation limits are not supported on these routes. Select **Automatic** to restore the configured route. The Hermes host supports HTTP protocols only.
+## Automatic context and pricing
+
+Studio loads cached models.dev data for configured and discovered models. Refreshing provider metadata looks up the upstream model ID, including aliases. Explicit limits and Studio overrides take precedence. When multiple relays advertise a bare ID, Studio can use an exact, unambiguous publisher entry. Registry prices are estimates in USD per million tokens; relay billing can differ. A missing price means unknown. The runtime only accepts complete USD input/output pairs, including explicit zero prices.
+
+## Local verification
+
+After the OpenCode build, run `STUDIO_TEST_CODEX=1 node --test tests/opencode-codex-live.test.mjs` from the repository root on a host with Codex. This test uses the installed executable, a loopback Responses server, a dummy key and a simulated host tool result. The history suite uses synthetic requests. Neither test establishes acceptance by an external provider, and provider quotas still apply.
 
 ## Import providers
 
