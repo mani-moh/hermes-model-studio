@@ -187,3 +187,22 @@ test('configured aliases use cached registry at startup and authenticated provid
   assert.deepEqual(model.limit,{context:300000,output:10000});
   assert.ok(!JSON.stringify(refreshed).includes('fixture-private-value'));
 });
+
+
+test('host defaults on imported models yield to registry values, including when only output is explicit', async t => {
+  const dir=isolated(t);
+  const prev=process.env.OPENCODE_CONFIG_DIR;
+  process.env.OPENCODE_CONFIG_DIR=dir;
+  t.after(()=>{if(prev===undefined) delete process.env.OPENCODE_CONFIG_DIR; else process.env.OPENCODE_CONFIG_DIR=prev;});
+  fs.mkdirSync(path.join(dir,'opencode-model-studio'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'opencode-model-studio/models-dev.json'),JSON.stringify({timestamp:Date.now(),data:{anthropic:{models:{m:{id:'m',limit:{context:1000000,output:128000}}}}}}));
+  fs.writeFileSync(path.join(dir,'opencode.jsonc'),JSON.stringify({providers:{relay:{models:{alias:{limit:{output:32000}},m:{}}}}}));
+  const provider={id:'relay',package:'@opencode/ai/providers/openai-compatible',settings:{baseURL:'https://relay.invalid/v1'}};
+  const models=['alias','m'].map(id=>({id,providerID:'relay',modelID:'m',limit:{context:200000,output:32000}}));
+  const record={provider,models:new Map(models.map(m=>[m.id,structuredClone(m)]))};
+  const options=parseOptions({}); const service=createProviderService({},options,new StudioStore(undefined,options));
+  t.after(()=>service.dispose());
+  await service.loadConfiguredLimits?.();
+  service.transformModels({list:()=>models,update:(_,id,fn)=>fn(models.find(m=>m.id===id)),provider:{get:()=>record,list:()=>[record]}});
+  assert.deepEqual(models.map(m=>m.limit),[{context:1000000,output:32000},{context:1000000,output:128000}]);
+});
