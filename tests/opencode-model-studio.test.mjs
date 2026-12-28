@@ -363,11 +363,11 @@ test("Provider service treats openai-compatible/responses providers as auto-disc
     assert.ok(entry);
     assert.equal(entry.package, NATIVE_RESPONSES_PACKAGE);
     assert.equal(entry.discoveryMode, "auto");
-    assert.equal(entry.apiKeys?.length, 1, "the host's existing credential is adopted into the editor inventory");
+    assert.equal(entry.apiKeys?.length, 1, "the editor reports an active host credential");
     assert.equal(entry.activeApiKeyId, entry.apiKeys?.[0].id);
     assert.equal(JSON.stringify(entry).includes("fixture-host-provider-secret"), false, "provider list responses never include key values");
     const saved = await store.listProviderKeys();
-    assert.equal(saved["responses-only"].apiKeys.length, 1);
+    assert.equal(saved["responses-only"], undefined, "listing host keys must never copy credentials to Studio storage");
   } finally {
     await service.dispose();
   }
