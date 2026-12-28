@@ -1,7 +1,7 @@
 import { ErrorBoundary, Show, createSignal, type JSX } from "solid-js";
 
 type Area = "Model Studio" | "Models" | "Providers" | "Verification" | "Settings"
-  | "Inspector" | "Quick switch" | "Check model" | "Model comparison";
+  | "Inspector" | "Quick switch" | "Check model" | "Model comparison" | "Web tasks";
 
 // Keep only line:column pairs from browser stack frames, never the exception
 // text, function names, file paths or URLs. Even reading stack can throw.

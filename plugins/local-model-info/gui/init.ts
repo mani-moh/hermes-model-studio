@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import { EMBED_SCRIPT } from "./embed.js";
+import { webApps } from "../src/shared/web-tasks.js";
 import { summarizeQuickTest } from "../src/shared/quick-test.js";
 import { DEFAULT_BENCHMARK, buildAAIndex, matchAnalysis, metrics, modelRef, toCSV } from "../src/shared/explorer.js";
 import { extractFailureReason, runVerificationCheck } from "../src/gui/services/detector.js";
@@ -386,6 +387,12 @@ module.exports = plugin.defineWindow((ctx) => {
       } else if (method === "toast") {
         notify(String(message.input?.title || "Model Studio"), message.input?.description, message.input?.variant || "default");
         result = true;
+      } else if (method === "openWebApp") {
+        const url = webApps.find(app => app.site === message.input?.site)?.url;
+        const system = safeService(ctx, "System");
+        if (!url || typeof system?.OpenExternal !== "function") throw new Error("Open the official site manually.");
+        system.OpenExternal(url);
+        result = true;
       } else if (method === "copy") {
         const system = safeService(ctx, "System");
         result = typeof system?.CopyText === "function" && system.CopyText(String(message.input?.text || "")) !== false;
@@ -405,14 +412,14 @@ module.exports = plugin.defineWindow((ctx) => {
           timeout: 300,
         };
         let response = await serverRpcCall(String(input.method), input.input || {}, requestOptions);
-        if (!response?.ok && response.status === 400 && input.server) {
+        if (!response?.ok && response.status === 400 && input.server && input.method !== "webTasks") {
           response = await serverRpcCall(String(input.method), input.input || {}, {
             directory: input.directory || directoryFor(),
             timeout: 300,
           });
         }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
-        if (message.catalogChunks === true && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate"].includes(input.method)) {
+        if (message.catalogChunks === true && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method)) {
           const text = typeof response.text === "string" && response.text.length
             ? response.text : JSON.stringify(response.json ?? response);
           postCatalog(embed, requestID, text);

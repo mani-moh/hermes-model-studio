@@ -420,6 +420,23 @@ dialog.ms-studio-dialog::backdrop {
   overflow: hidden;
 }
 
+.ms-web-tasks { padding: 16px; overflow: auto; overflow-wrap: anywhere; }
+.ms-web-tasks p, .ms-web-tasks small { color: var(--ms-muted); }
+.ms-web-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ms-web-grid { display: grid; grid-template-columns: minmax(170px, 27%) minmax(0, 1fr); gap: 20px; align-items: start; }
+.ms-web-grid nav { max-height: 65vh; overflow: auto; }
+.ms-web-grid nav button { display: grid; gap: 4px; padding: 12px; width: 100%; text-align: left; color: inherit; background: transparent; border: 1px solid transparent; border-bottom-color: var(--ms-border); font: inherit; cursor: pointer; }
+.ms-web-grid nav button:is(:hover, [aria-pressed="true"]) { background: var(--ms-accent-bg); border-color: var(--ms-accent); border-radius: 6px; }
+.ms-web-detail, .ms-web-detail label { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.ms-web-detail .ms-input { width: 100%; min-width: 0; }
+.ms-web-detail textarea.ms-input { resize: vertical; height: auto; white-space: pre-wrap; font: 13px/1.5 var(--ms-font-mono); }
+.ms-web-detail .ms-btn { white-space: normal; }
+.ms-web-warning { color: var(--ms-warn-fg); }
+@media (max-width: 640px) {
+  .ms-web-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .ms-web-grid nav { max-height: 22vh; }
+}
+
 .ms-tabpanel {
   flex: 1;
   min-height: 0;

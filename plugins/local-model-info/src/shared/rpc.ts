@@ -1,4 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { webTaskInput } from "./web-tasks.js";
 import { ERROR_HINTS, ERROR_LABELS } from "./quick-test.js";
 
 // Legacy 4-method RPC contract preserved unchanged for external consumers and contract tests.
@@ -367,6 +368,7 @@ export const StudioRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    webTasks: { input: webTaskInput, output: { type: "object" } },
     quickTestList: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" },

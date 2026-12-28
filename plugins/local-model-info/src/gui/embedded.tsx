@@ -5,6 +5,7 @@ import { ModelsTab } from "./components/ModelsTab.js";
 import { StudioBoundary } from "./components/StudioBoundary.js";
 import { ProvidersTab } from "./components/ProvidersTab.js";
 import { VerificationTab } from "./components/VerificationTab.js";
+import { WebTasksTab } from "./components/WebTasksTab.js";
 import { QuickSwitcher } from "./components/QuickSwitcher.js";
 import { CheckModelPopover } from "./components/CheckModelPopover.js";
 import studioCss from "./styles/studio.css?inline";
@@ -106,7 +107,7 @@ function bridge() {
   function request(method: string, input: any = {}): Promise<any> {
     const id = `studio-${++next}`;
     return new Promise((resolve, reject) => {
-      const catalogChunks = method === "rpc" && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate"].includes(input.method);
+      const catalogChunks = method === "rpc" && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method);
       pending.set(id, { resolve, reject, catalog: catalogChunks ? "" : undefined });
       post({ type: "studio-request", id, method, input, catalogChunks });
       // Catalog/provider RPC can take well over 15s on a cold server cache
@@ -170,7 +171,7 @@ function bridge() {
 function App(props: { readonly host: HostState; readonly io: ReturnType<typeof bridge> }) {
   const host = props.host;
   const io = props.io;
-  const [activeTab, setActiveTab] = createSignal<"models" | "providers" | "verification" | "settings">("models");
+  const [activeTab, setActiveTab] = createSignal<"models" | "providers" | "verification" | "settings" | "web tasks">("models");
   const [activeModel, setActiveModel] = createSignal(host.model ?? null);
   const [quickOpen, setQuickOpen] = createSignal(false);
   const [checkOpen, setCheckOpen] = createSignal(false);
@@ -277,7 +278,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
         <div class="ms-header-left">
           <h1 class="ms-title">Model Studio <span style={{ "font-size": "11px", color: "var(--ms-muted)" }}>OpenCode</span></h1>
           <div class="ms-tablist" role="tablist" aria-label="Model Studio sections">
-            <For each={["models", "providers", "verification", "settings"] as const}>
+            <For each={["models", "providers", "verification", "web tasks", "settings"] as const}>
               {(tab) => <button type="button" role="tab" class="ms-tab" aria-selected={activeTab() === tab} onClick={() => setActiveTab(tab)}>
                 {tab[0].toUpperCase() + tab.slice(1)}
                 <Show when={tab === "models"}><span class="ms-tab-count">{store.filteredModels().length.toLocaleString()}</span></Show>
@@ -309,6 +310,11 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
         <Show when={activeTab() === "verification"}>
           <StudioBoundary area="Verification" copy={ctx.system.copy}>
             <VerificationTab ctx={ctx} session={session} screen={screen} store={store} />
+          </StudioBoundary>
+        </Show>
+        <Show when={activeTab() === "web tasks"}>
+          <StudioBoundary area="Web tasks" copy={ctx.system.copy}>
+            <WebTasksTab rpc={session.server.client.rpc().webTasks} request={io.request} directory={host.directory} />
           </StudioBoundary>
         </Show>
         <Show when={activeTab() === "settings"}>
