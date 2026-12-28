@@ -110,9 +110,10 @@ async function waitForSaved(key) {
   return harness.saved?.get(key);
 }
 async function waitForStore(fake) {
-  for (let i = 0; i < 100; i++) {
-    if (fake._stores.size === 1) return;
-    await flush();
+  // Give the asynchronous detector digest time to finish under parallel test load.
+  const deadline = Date.now() + 5000;
+  while (!fake._stores.size && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
 

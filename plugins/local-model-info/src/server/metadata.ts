@@ -247,13 +247,7 @@ function slimMetadata(remote: RawRemoteModel | undefined): Record<string, unknow
   return slim;
 }
 
-export function normalizeModel(
-  model: RawModelLike,
-  provider: { readonly name?: string; readonly settings?: { baseURL?: string } },
-  remote: RawRemoteModel | undefined,
-  secrets: readonly string[] = [],
-  options: { readonly skipSelectionKey?: boolean; readonly configured?: ModelLimits } = {},
-): CatalogModel {
+export function modelPrice(model: Pick<RawModelLike, "cost">, remote?: RawRemoteModel) {
   const pricing = remote?.pricing;
   let input: number | null = null;
   let output: number | null = null;
@@ -261,7 +255,7 @@ export function normalizeModel(
   let source = "Not reported";
 
   if (pricing && typeof pricing === "object") {
-    const reported = [pricing.currency, pricing.billing_currency, remote.billing_currency].filter((value) => value != null);
+    const reported = [pricing.currency, pricing.billing_currency, remote?.billing_currency].filter((value) => value != null);
     const codes = reported.map((value) =>
       typeof value === "string" && /^[a-z]{3}$/i.test(value) && currencies.has(value.toUpperCase())
         ? value.toUpperCase()
@@ -284,6 +278,11 @@ export function normalizeModel(
     } else {
       source = "Provider API (units not reported)";
     }
+  } else if (remote && (remote.input_cost !== undefined || remote.output_cost !== undefined)) {
+    input = number(remote.input_cost);
+    output = number(remote.output_cost);
+    currency = remote.billing_currency == null || remote.billing_currency === "USD" ? "USD" : null;
+    source = "Provider API";
   } else if (model.cost?.length) {
     input = number(model.cost[0].input);
     output = number(model.cost[0].output);
@@ -291,6 +290,17 @@ export function normalizeModel(
     source = "OpenCode catalog/config";
   }
 
+  return { input, output, currency, source };
+}
+
+export function normalizeModel(
+  model: RawModelLike,
+  provider: { readonly name?: string; readonly settings?: { baseURL?: string } },
+  remote: RawRemoteModel | undefined,
+  secrets: readonly string[] = [],
+  options: { readonly skipSelectionKey?: boolean; readonly configured?: ModelLimits } = {},
+): CatalogModel {
+  const { input, output, currency, source } = modelPrice(model, remote);
   const api = readLimits(remote);
   const catalog = readLimits({ limit: model.limit });
   const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);

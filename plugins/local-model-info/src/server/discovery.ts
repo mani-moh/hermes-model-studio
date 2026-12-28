@@ -2,7 +2,7 @@ import { readLimits, resolveLimits, cappedLimits, tierBudget } from "./model-lim
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { completeModelList, redactModelRecord, type RawRemoteModel } from "./metadata.js";
+import { modelPrice, completeModelList, redactModelRecord, type RawRemoteModel } from "./metadata.js";
 import { detectEndpoint, type EndpointProtocol } from "../shared/endpoints.js";
 export { detectEndpoint } from "../shared/endpoints.js";
 import { CancelledError, SafeError, containsSecret } from "./secure.js";
@@ -108,6 +108,7 @@ export function cachedRegistryLinks(): ReadonlyMap<string, string> | undefined {
 export function clearModelsDevCache(): void {
   lookup = null;
   registryLinks = undefined;
+  diskIndex = undefined;
   for (const file of [cacheFile(), legacyCacheFile()]) {
     try {
       fs.rmSync(file, { force: true });
@@ -170,28 +171,51 @@ async function loadCatalog(signal?: AbortSignal): Promise<Record<string, { model
   return entry?.data ?? {};
 }
 
-function getLookup(signal?: AbortSignal): Promise<Registry> {
+function indexCatalog(catalog: Awaited<ReturnType<typeof loadCatalog>>): Registry {
+  const map: Registry = new Map();
+  // A generic match is useful only if unique, never whichever host came first.
+  const add = (key: string, model: ModelsDevEntry) => map.set(key, map.has(key) ? null : model);
+  for (const [providerID, provider] of Object.entries(catalog)) {
+    const api = (provider as { api?: unknown })?.api;
+    for (const [route, model] of Object.entries(provider?.models ?? {})) {
+      if (!model || typeof model !== "object") continue;
+      const id = model.id ?? route;
+      if (typeof id !== "string") continue;
+      for (const key of new Set([id, route])) {
+        add(JSON.stringify(["provider", providerID, key]), model);
+        if (typeof api === "string") add(JSON.stringify(["api", api.replace(/\/+$/, ""), key]), model);
+      }
+      add(JSON.stringify(["exact", id]), model);
+      add(JSON.stringify(["generic", normalizeModelId(id)]), model);
+    }
+  }
+  return map;
+}
+
+let diskIndex: { file: string; mtime: number; table: Registry } | undefined;
+// Transforms are synchronous. Reuse the disk registry even when a provider has explicit models.
+export function cachedModelRegistry(): Registry | undefined {
+  for (const file of [cacheFile(), legacyCacheFile()]) {
+    let stat;
+    try { stat = fs.statSync(file, { throwIfNoEntry: false }); } catch { continue; }
+    if (!stat?.isFile()) continue;
+    if (diskIndex?.file === file && diskIndex.mtime === stat.mtimeMs) return diskIndex.table;
+    const data = readCacheFile(file)?.data;
+    if (!data) continue;
+    const table = indexCatalog(data);
+    diskIndex = { file, mtime: stat.mtimeMs, table };
+    return table;
+  }
+}
+
+let lookupUntil = 0;
+export function getLookup(signal?: AbortSignal): Promise<Registry> {
+  if (Date.now() >= lookupUntil) lookup = null;
   if (!lookup) {
     const pending = loadCatalog(signal).then((catalog) => {
-      const map: Registry = new Map();
-      // A generic match is useful only if unique, never whichever host came first.
-      const add = (key: string, model: ModelsDevEntry) => map.set(key, map.has(key) ? null : model);
-      for (const [providerID, provider] of Object.entries(catalog)) {
-        const api = (provider as { api?: unknown })?.api;
-        for (const [route, model] of Object.entries(provider?.models ?? {})) {
-          if (!model || typeof model !== "object") continue;
-          const id = model.id ?? route;
-          if (typeof id !== "string") continue;
-          for (const key of new Set([id, route])) {
-            add(JSON.stringify(["provider", providerID, key]), model);
-            if (typeof api === "string") add(JSON.stringify(["api", api.replace(/\/+$/, ""), key]), model);
-          }
-          add(JSON.stringify(["exact", id]), model);
-          add(JSON.stringify(["generic", normalizeModelId(id)]), model);
-        }
-      }
-      return map;
+      return indexCatalog(catalog);
     });
+    lookupUntil = Date.now() + CACHE_TTL;
     lookup = pending;
     pending.then(
       (map) => {
@@ -383,10 +407,6 @@ function remoteCapabilities(item: RawRemoteModel) {
   return { toolCall, reasoning, temperature };
 }
 
-function num(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
 export interface NativeModelSpec {
   readonly endpoint?: EndpointProtocol;
   readonly id: string;
@@ -433,6 +453,52 @@ export interface DiscoveryOutput {
   readonly fetchedAt: number;
 }
 
+// Exact publisher entries are useful for popular bare IDs found on many relays.
+// Never choose an arbitrary reseller, nor charge the paid base price for a free variant.
+const publishers = ["openai", "anthropic", "google", "xai", "deepseek", "mistral", "zai", "moonshotai", "minimax", "alibaba", "cohere"];
+function registryModel(table: Registry | undefined, providerID: string | undefined, baseURL: string, route: string) {
+  if (!table) return;
+  const byProvider = (provider: string | undefined, id: string) => table.get(JSON.stringify(["provider", provider, id]));
+  const local = table.get(JSON.stringify(["api", baseURL.replace(/\/+$/, ""), route])) ?? byProvider(providerID, route);
+  if (local) return local;
+  const slash = route.indexOf("/");
+  if (slash > 0) {
+    const qualified = byProvider(route.slice(0, slash), route.slice(slash + 1));
+    if (qualified) return qualified;
+  } else {
+    const matches = publishers.map(provider => byProvider(provider, route)).filter(Boolean);
+    if (matches.length === 1) return matches[0];
+  }
+  return table.get(JSON.stringify(["exact", route])) ?? table.get(JSON.stringify(["generic", normalizeModelId(route)])) ?? undefined;
+}
+
+export function resolveMetadata(table: Registry | undefined, providerID: string | undefined, baseURL: string, item: RawRemoteModel) {
+  const find = (route: string) => registryModel(table, providerID, baseURL, route);
+  const meta = find(item.id);
+  const canonicalID = item.canonical_model_id ?? meta?.canonical_model_id;
+  const canonical = typeof canonicalID === "string" ? find(canonicalID) : undefined;
+  const free = item.id.endsWith(":free");
+  const baseID = free ? item.id.slice(0, -5) : providerID === "literouter" ? item.id.replace(/(?::metered)?:(?:32k-context|64k-context|128k-context|256k-context|full-context|payg|metered)$/, "") : item.id;
+  const base = baseID === item.id ? undefined : find(baseID);
+  const limits = { ...readLimits(base), ...readLimits(canonical), ...readLimits(meta), ...readLimits(item) };
+  const price = modelPrice({}, item);
+  const reported = price.currency === "USD" && price.input !== null && price.output !== null;
+  const cost: NativeModelSpec["cost"][number][] = [];
+  const fallback = meta?.cost ?? (free ? undefined : canonical?.cost);
+  if (reported) {
+    cost.push({ input: price.input!, output: price.output!, cache: {
+      read: finiteNonNegative(item.pricing?.cache_read_usd_per_1m) ?? 0,
+      write: finiteNonNegative(item.pricing?.cache_write_usd_per_1m) ?? 0,
+    } });
+  } else if (price.source === "Not reported" && fallback) {
+    const input = finiteNonNegative(fallback.input), output = finiteNonNegative(fallback.output);
+    if (input !== undefined && output !== undefined) cost.push({ input, output, cache: {
+      read: finiteNonNegative(fallback.cache_read) ?? 0, write: finiteNonNegative(fallback.cache_write) ?? 0,
+    } });
+  }
+  return { meta, limits, cost, reported };
+}
+
 export async function discoverAndEnrich(
   baseURL: string,
   options: {
@@ -456,18 +522,6 @@ export async function discoverAndEnrich(
   const rawById = new Map<string, RawRemoteModel>();
   const seen = new Set<string>();
 
-  const canonicalModel = (route: string) => {
-    const slash = route.indexOf("/");
-    if (slash > 0) return table.get(JSON.stringify(["provider", route.slice(0, slash), route.slice(slash + 1)]));
-  };
-  const registryModel = (route: string) => {
-    const match = table.get(JSON.stringify(["api", baseURL.replace(/\/+$/, ""), route])) ??
-      table.get(JSON.stringify(["provider", options.providerID, route]));
-    if (match) return match;
-    return table.get(JSON.stringify(["exact", route])) ?? canonicalModel(route) ??
-      table.get(JSON.stringify(["generic", normalizeModelId(route)]));
-  };
-
   for (const item of items) {
     const id = sanitizeModelId(item.id);
     if (!id || id.includes("#") || id.trim() !== id) continue;
@@ -481,39 +535,14 @@ export async function discoverAndEnrich(
     rawById.set(id, stored);
     if (item.id !== id) rawById.set(item.id, stored);
 
-    const meta = registryModel(item.id);
-    const canonicalID = meta?.canonical_model_id ?? item.canonical_model_id;
-    const canonical = typeof canonicalID === "string" ? canonicalModel(canonicalID) ?? registryModel(canonicalID) : undefined;
-    const base = item.id.endsWith(":free") ? registryModel(item.id.slice(0, -5)) : undefined;
+    const { meta, limits, cost } = resolveMetadata(table, options.providerID, baseURL, item);
     const caps = remoteCapabilities(item);
     const remoteName =
       typeof item.name === "string" && item.name !== item.id && !containsSecret(item.name, secrets)
         ? item.name
         : undefined;
 
-    const limit = cappedLimits(tierBudget(item.id, options.providerID, baseURL), readLimits(item), readLimits(meta), readLimits(canonical), readLimits(base));
-
-    const cost: Array<{ input: number; output: number; cache: { read: number; write: number } }> = [];
-    if (meta?.cost) {
-      const ci = finiteNonNegative(meta.cost.input);
-      const co = finiteNonNegative(meta.cost.output);
-      if (ci !== undefined && co !== undefined) {
-        cost.push({
-          input: ci,
-          output: co,
-          cache: {
-            read: finiteNonNegative(meta.cost.cache_read) ?? 0,
-            write: finiteNonNegative(meta.cost.cache_write) ?? 0,
-          },
-        });
-      }
-    } else if (typeof item.input_cost === "number" || typeof item.output_cost === "number") {
-      cost.push({
-        input: finiteNonNegative(num(item.input_cost)) ?? 0,
-        output: finiteNonNegative(num(item.output_cost)) ?? 0,
-        cache: { read: 0, write: 0 },
-      });
-    }
+    const limit = cappedLimits(tierBudget(item.id, options.providerID, baseURL), limits);
 
     const released = meta?.release_date ? Date.parse(meta.release_date) : Number.NaN;
     const rawStatus = meta?.status;
@@ -558,7 +587,7 @@ export function applyNativeModel(draft: Record<string, unknown>, model: NativeMo
     output: [...model.capabilities.output],
   };
   draft.limit = resolveLimits(readLimits({ limit: draft.limit }), model.limit);
-  draft.cost = model.cost.map((cost) => ({
+  if (!Array.isArray(draft.cost) || !draft.cost.length) draft.cost = model.cost.map((cost) => ({
     input: cost.input,
     output: cost.output,
     cache: { read: cost.cache.read, write: cost.cache.write },

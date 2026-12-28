@@ -214,7 +214,7 @@ test('free-route discovery inherits only missing limits and respects route restr
     assert.equal(model.name, 'Route name');
     assert.equal(model.family, undefined);
     assert.deepEqual(model.capabilities, { tools: false, input: ['text'], output: ['text'] });
-    assert.deepEqual(model.cost, scenario.exact ? [{ input: 0, output: 0, cache: { read: 0, write: 0 } }] : []);
+    assert.deepEqual(model.cost, [{ input: 0, output: 0, cache: { read: 0, write: 0 } }], "explicit provider zero prices override any paid base");
     assert.equal(model.status, 'active');
     assert.equal(model.released, 0);
     assert.deepEqual(result.rawById.get(scenario.id), item);
