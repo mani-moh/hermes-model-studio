@@ -322,7 +322,7 @@ test("Unified server plugin registers StudioRpc, legacy rpc, tools, and commands
 
   const dispose = await plugin.setup(ctx);
   try {
-    assert.deepEqual(addedTools.sort(), ["add-provider", "refresh-models"]);
+    assert.deepEqual(addedTools.sort(), ["add-provider", "refresh-models", "web-task"]);
     assert.deepEqual(addedCommands.sort(), ["refresh-models", "reload-models"]);
     assert.ok(registeredRpc);
     assert.equal(typeof registeredRpc.handlers.providersList, "function");

@@ -36,6 +36,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   let messageListener;
   let serverEventListener;
   const setModelCalls = [];
+  const opened = [];
   const rpcCalls = [];
   const ctx = {
     CreateSignal() {
@@ -70,7 +71,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
       if (name === "Composer") return { Active: () => true, Model: () => ({ providerId: "p", modelId: "m", name: "Model" }), SetModel: (...args) => setModelCalls.push(args) };
       if (name === "Layout") return { PanelState: () => "visible", OpenPanel() {} };
       if (name === "Dialog") return { ConfirmAsync: async () => true };
-      if (name === "System") return { CopyText() {} };
+      if (name === "System") return { CopyText() {}, OpenExternal(url) { opened.push(url); } };
       if (name === "Toast") return { Show() {} };
       throw new Error(`unexpected service ${name}`);
     },
@@ -86,6 +87,11 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   await new Promise((resolve) => setImmediate(resolve));
   const second = registrations.panels[0].render(view, props);
   assert.equal(second.kind, "embed", "the embedded Studio should render when the host exposes embeds");
+
+  for (const site of ['gemini', 'muse', 'aistudio', 'chatgpt', 'other', '__proto__', 'https://example.com']) {
+    await messageListener('embed-1', { type: 'studio-request', id: 'open', method: 'openWebApp', input: { site, prompt: 'private' } });
+  }
+  assert.deepEqual(opened, ['https://gemini.google.com/app', 'https://muse.ai/', 'https://aistudio.google.com/', 'https://chatgpt.com/']);
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));
