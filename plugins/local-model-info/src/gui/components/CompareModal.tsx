@@ -133,6 +133,10 @@ export function CompareModal(props: {
         </span>
       ),
     },
+    ...(benchmark() === DEFAULT_BENCHMARK ? [] : [{
+      label: "AA Intelligence Index",
+      render: (m: EnrichedModel) => formatCount(metrics(m).score),
+    }]),
     {
       get label() { return formatBenchmarkLabel(benchmark()); },
       render: (m) => {

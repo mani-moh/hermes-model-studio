@@ -39,8 +39,11 @@ If no token is set, the connector is off. Restart the OpenCode server after sett
 npm ci --prefix plugins/local-model-info
 npm run build:opencode --prefix plugins/local-model-info
 npm run typecheck --prefix plugins/local-model-info
-node --test tests/opencode-web-connector.test.mjs tests/opencode-web-tasks.test.mjs
+npm run build:gui --prefix plugins/local-model-info
+node --test tests/opencode*.test.*js
 ```
+
+The second GUI build supplies the legacy entry used by the compatibility tests and release archive. The package also includes the current `gui/plugin.toml` and `gui/init.js`. Set `STUDIO_TEST_CODEX=1` with the Codex executable on PATH to include the local Responses tests. Set `LEADERBOARD_FIXTURES` to a directory containing `hf-leaderboard.parquet` and `livebench.csv` to include the optional official dataset checks.
 
 Enable the plugin in `~/.config/opencode/opencode.jsonc` using the package or an absolute local package path in `plugins`. The local path is useful during development:
 
