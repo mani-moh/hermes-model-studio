@@ -7,7 +7,7 @@ import { createProviderService } from "./provider-service.js";
 import { createCliLanguageModel } from "./cli-provider.js";
 import { packageCliMode } from "../shared/endpoints.js";
 import type { Plugin } from "@opencode/plugin";
-import { limitHttpHistory, limitSocketHistory } from "./long-history.js";
+import { createHistoryHooks, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
 
@@ -223,7 +223,9 @@ const plugin = {
 
     await ctx.provider?.transform?.((editor: any) => service.transformProviders(editor));
     await ctx.model?.transform?.((editor: any) => service.transformModels(editor));
-    await ctx.session?.hook?.("http.request", limitHttpHistory);
+    const history = createHistoryHooks();
+    await ctx.session?.hook?.("http.request", history.http);
+    await ctx.session?.hook?.("experimental.ws.handshake", history.handshake);
     await ctx.session?.hook?.("experimental.ws.send", limitSocketHistory);
 
     await ctx.tool?.transform?.((tools: any) => {

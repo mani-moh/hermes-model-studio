@@ -1,6 +1,55 @@
-const affected = new Set(["xingchi", "xingchi-astra", "xingchic", "cpa-local", "cpa-local-codex"]);
+import { randomUUID } from "node:crypto";
+
+const affected = new Set(["omni", "xingchicl", "xingchi", "xingchi-astra", "xingchic", "cpa-local", "cpa-local-codex"]);
 const threshold = 80;
 const keep = 40;
+
+// Rotate only the relay identity. The host session, its history and credentials stay intact.
+// Start with a fresh ID on plugin reload, even for an already capped session.
+export function createHistoryHooks() {
+  const sessions = new Map<string, { id: string; requests: number }>();
+  function nextID(providerID: string, sessionID: string) {
+    const key = JSON.stringify([providerID, sessionID]);
+    let current = sessions.get(key);
+    if (!current || current.requests >= threshold) current = { id: randomUUID(), requests: 0 };
+    current.requests++;
+    sessions.delete(key);
+    if (sessions.size >= 1024) sessions.delete(sessions.keys().next().value!);
+    sessions.set(key, current);
+    return current.id;
+  }
+  const identity = /^(?:session[_-]id|x-session-id|x-opencode-session|conversation[_-]id)$/i;
+  return {
+    async http(event: { model: { providerID: string }; request: Request; sessionID?: string }) {
+      const { request, model, sessionID } = event;
+      if (!affected.has(model.providerID) || request.method !== "POST" || !request.body || request.bodyUsed) return;
+      const path = new URL(request.url).pathname.replace(/\/$/, "");
+      const responses = path.endsWith("/responses");
+      if (!responses && !path.endsWith("/chat/completions")) return;
+      let payload;
+      try { payload = await request.clone().json() as Record<string, unknown>; } catch { return; }
+      // A delta cannot be replayed on a new session without its parent response.
+      if (payload?.previous_response_id || payload?.conversation) return;
+      const body = rewrite(payload, responses);
+      if (body) {
+        const headers = new Headers(request.headers);
+        headers.delete("content-length");
+        event.request = new Request(request, { headers, body });
+      }
+      if (!sessionID) return;
+      const id = nextID(model.providerID, sessionID);
+      const headers = event.request.headers;
+      for (const name of headers.keys()) if (identity.test(name)) headers.set(name, id);
+      headers.set("session_id", id);
+    },
+    handshake(event: { sessionID: string; model: { providerID: string }; headers: Record<string, string> }) {
+      if (!affected.has(event.model.providerID) || !event.sessionID) return;
+      const id = nextID(event.model.providerID, event.sessionID);
+      for (const name of Object.keys(event.headers)) if (identity.test(name)) event.headers[name] = id;
+      if (!Object.keys(event.headers).some(name => name.toLowerCase() === "session_id")) event.headers.session_id = id;
+    },
+  };
+}
 
 // Count assistant turns, grouping a reasoning item and parallel calls into the same turn.
 function collapse(items: Record<string, any>[], responses: boolean) {
@@ -45,28 +94,17 @@ function collapse(items: Record<string, any>[], responses: boolean) {
   return [...items.slice(0, leading), transcript, ...items.slice(cut)];
 }
 
-function rewrite(raw: string, responses: boolean) {
-  let body;
-  try { body = JSON.parse(raw); } catch { return; }
+function rewrite(body: Record<string, unknown>, responses: boolean) {
   const key = responses ? "input" : "messages";
-  if (!Array.isArray(body?.[key]) || body[key].length < threshold) return;
-  const items = collapse(body[key], responses);
+  const history = body?.[key];
+  if (!Array.isArray(history) || history.length < threshold) return;
+  const items = collapse(history, responses);
   if (items) return JSON.stringify({ ...body, [key]: items });
 }
 
-export async function limitHttpHistory(event: { model: { providerID: string }; request: Request }) {
-  const { request } = event;
-  if (!affected.has(event.model.providerID) || request.method !== "POST" || !request.body || request.bodyUsed) return;
-  const path = new URL(request.url).pathname.replace(/\/$/, "");
-  const responses = path.endsWith("/responses");
-  if (!responses && !path.endsWith("/chat/completions")) return;
-  const body = rewrite(await request.clone().text(), responses);
-  if (!body) return;
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
-  event.request = new Request(request, { headers, body });
-}
-
 export function limitSocketHistory(event: { model: { providerID: string }; frame: string }) {
-  if (affected.has(event.model.providerID)) event.frame = rewrite(event.frame, true) ?? event.frame;
+  if (!affected.has(event.model.providerID)) return;
+  let payload;
+  try { payload = JSON.parse(event.frame); } catch { return; }
+  if (!payload?.previous_response_id && !payload?.conversation) event.frame = rewrite(payload, true) ?? event.frame;
 }
