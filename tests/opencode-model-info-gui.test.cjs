@@ -788,17 +788,18 @@ test('comparison enforces four slots and recovers when compared models disappear
 
 test('Intelligence Index remains distinct from the selected benchmark in inspector and comparison', async t => {
   const h = studio(t); await h.open();
-  await input(field(h.root, 'AA benchmark'), 'other_benchmark');
+  await click(button(h.root, 'Show filters'));
+  await input(field(h.root, 'Benchmark index'), 'other_benchmark');
   const drawer = await inspect(h);
   const value = label => elements(drawer).find(n => hasClass(n, 'ms-kv') && n.firstChild.textContent === label).children[1].textContent;
   assert.equal(value('Intelligence Index'), '50');
-  assert.match(value('Selected benchmark'), /^17/);
+  assert.match(value('Other Benchmark'), /^17/);
   await click(button(modelRows(h)[0], 'Compare <script>model</script>'));
   await click(button(h.root, 'Compare (1)'));
   const comparison = byLabel(h.root, 'Model comparison');
-  const metric = label => elements(comparison).find(n => n.localName === 'tr' && n.firstChild?.textContent === label).children[1].textContent;
+  const metric = label => elements(comparison).find(n => n.localName === 'tr' && n.firstChild?.textContent === label)?.children[1].textContent;
   assert.equal(metric('AA Intelligence Index'), '50');
-  assert.equal(metric('Selected AA Score'), '17');
+  assert.equal(metric('Other Benchmark'), '17');
 });
 
 test('filter rail toggles and provider/capability filters update results without hiding the search', async t => {
@@ -806,6 +807,8 @@ test('filter rail toggles and provider/capability filters update results without
   h.data.models.push({ ...h.data.models[0], id: 'tools', name: 'Tools model', providerID: 'q', provider: 'Other', metadata: { tool_call: true } });
   await h.open();
   // Mobile attributes (F6): search enterkeyhint, numeric filters decimal inputmode.
+  assert.equal(byLabel(h.root, 'Model filters').getAttribute('data-collapsed'), 'true');
+  await click(button(h.root, 'Show filters'));
   // Solid assigns unknown props as JS properties; the fake DOM only mirrors known ones to attributes.
   const searchField = field(h.root, 'Search models and providers');
   assert.equal(searchField.getAttribute('enterkeyhint') ?? searchField.enterKeyHint, 'search');
@@ -842,6 +845,8 @@ test('row and keyboard actions lazily open and close the model inspector', async
   await click(button(h.root, 'Close inspector'));
   assert.equal(byLabel(h.root, 'Model inspector'), undefined);
   const layout = elements(h.root).find(n => hasClass(n, 'ms-models-layout'));
+  await fire(field(h.root, 'Search models and providers'), 'keydown', { key: 'Enter' });
+  assert.equal(byLabel(h.root, 'Model inspector'), undefined);
   await fire(layout, 'keydown', { key: 'Enter' });
   assert.ok(byLabel(h.root, 'Model inspector'));
   await fire(layout, 'keydown', { key: '/' });
@@ -978,7 +983,7 @@ test('providers that own their protocol expose a disabled endpoint preference', 
   await h.open();
   const drawer = await inspect(h), endpoint = field(drawer, 'API endpoint for <script>model</script>');
   assert.equal(endpoint.disabled, true);
-  assert.match(drawer.textContent, /This provider keeps its own protocol/);
+  assert.match(drawer.textContent, /Automatic keeps this provider’s own protocol/);
   assert.ok(!h.calls.some(c => c.name === 'modelEndpointSet'));
 });
 

@@ -35,6 +35,13 @@ function createDocument() {
     get firstChild() { return this.childNodes[0] ?? null; }
     get nextSibling() { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null; }
     get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
+    closest(selector) {
+      const tags = selector.split(',').map(tag => tag.trim());
+      for (let current = this; current; current = current.parentElement) {
+        if (tags.includes(current.localName)) return current;
+      }
+      return null;
+    }
     get children() { return this.childNodes.filter(n => n.nodeType === 1); }
     get options() { return this.localName === 'select' ? this.children.filter(n => n.localName === 'option') : undefined; }
     get textContent() { return this.nodeType === 3 ? this.data : this.nodeType === 8 ? '' : this.childNodes.map(n => n.textContent).join(''); }
