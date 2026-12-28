@@ -1,10 +1,11 @@
 export const CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export const RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
 export const CODEX_CLI_PACKAGE = "aisdk:@hermes-model-studio/codex-cli";
+export const CODEX_ACP_PACKAGE = "aisdk:@hermes-model-studio/codex-acp";
 export const CLAUDE_CLI_PACKAGE = "aisdk:@hermes-model-studio/claude-cli";
 
 export type EndpointProtocol = "responses" | "chat-completions" | "anthropic-messages";
-export type CliEndpointMode = "codex-cli" | "claude-cli";
+export type CliEndpointMode = "codex-cli" | "codex-acp" | "claude-cli";
 export type EndpointEffective = EndpointProtocol | CliEndpointMode;
 export type ModelEndpointMode = EndpointProtocol | "auto" | "provider-default" | CliEndpointMode;
 export type CliAvailabilityStatus = "ready" | "unauthenticated" | "unavailable" | "unknown";
@@ -20,24 +21,28 @@ export interface ModelEndpointInfo {
   readonly source: "manual" | "configured" | "metadata" | "provider";
   readonly editable: boolean;
   readonly supportsCli?: boolean;
+  /** Codex CLI is only offered when the selected provider natively accepts Responses traffic. */
+  readonly supportsCodexCli?: boolean;
+  readonly supportsCodexAcp?: boolean;
   readonly cli?: Partial<Record<CliEndpointMode, CliEndpointStatus>>;
   readonly supportsAnthropic?: boolean;
 }
 
 export function isEndpointMode(value: unknown): value is ModelEndpointMode {
-  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "claude-cli";
+  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "codex-acp" || value === "claude-cli";
 }
 
 export function isCliEndpointMode(value: unknown): value is CliEndpointMode {
-  return value === "codex-cli" || value === "claude-cli";
+  return value === "codex-cli" || value === "codex-acp" || value === "claude-cli";
 }
 
 export function cliEndpointPackage(mode: CliEndpointMode): string {
-  return mode === "codex-cli" ? CODEX_CLI_PACKAGE : CLAUDE_CLI_PACKAGE;
+  return mode === "codex-cli" ? CODEX_CLI_PACKAGE : mode === "codex-acp" ? CODEX_ACP_PACKAGE : CLAUDE_CLI_PACKAGE;
 }
 
 export function packageCliMode(pkg: unknown): CliEndpointMode | undefined {
   if (pkg === CODEX_CLI_PACKAGE) return "codex-cli";
+  if (pkg === CODEX_ACP_PACKAGE) return "codex-acp";
   if (pkg === CLAUDE_CLI_PACKAGE) return "claude-cli";
   return undefined;
 }

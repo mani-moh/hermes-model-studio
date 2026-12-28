@@ -233,7 +233,7 @@ export interface ProviderApiKeySummary {
   readonly label: string;
   readonly maskedKey: string;
   readonly active: boolean;
-  readonly source?: "stored" | "inline" | "env";
+  readonly source?: "stored" | "inline" | "env" | "settings";
   readonly envVar?: string;
   readonly createdAt?: number;
   readonly health?: ProviderApiKeyHealth;

@@ -1,5 +1,5 @@
 import { applyCatalogLimits, cappedLimits, overrideLimits, readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
-import { createCliStatusReader } from "./cli-provider.js";
+import { createCliStatusReader, resolveProviderSecret } from "./cli-provider.js";
 import { createHash } from "node:crypto";
 import { reconcileInventory, type ModelInventory } from "./inventory-reconciliation.js";
 import { cliEndpointPackage, isCliEndpointMode, isEndpointMode, packageCliMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
@@ -306,14 +306,16 @@ export function createProviderService(
     const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
     const selectedCli = packageCliMode(model.package);
     const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
+    const supportsCli = cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
+      (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text"));
+    const supportsCodexCli = supportsCli && packageProtocol(providerPackage) === "responses";
     return {
       mode,
       effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
       detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
       editable: packageProtocol(providerPackage) !== undefined && packageProtocol(originalPackage) !== undefined,
-      supportsCli: cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
-        (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text")),
+      supportsCli, supportsCodexCli, supportsCodexAcp: supportsCodexCli,
     };
   }
 
@@ -357,6 +359,9 @@ export function createProviderService(
       const info = model && provider ? endpointInfo(model, provider.package) : undefined;
       if (isCliEndpointMode(input.mode) && !info?.supportsCli) {
         return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
+      }
+      if ((input.mode === "codex-cli" || input.mode === "codex-acp") && !(input.mode === "codex-cli" ? info?.supportsCodexCli : info?.supportsCodexAcp)) {
+        return { ok: false, message: "Codex routes require a provider configured for the OpenAI Responses API. Chat Completions providers are rejected to prevent protocol translation and provider-client mismatches." };
       }
       const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
       if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {
@@ -627,7 +632,7 @@ export function createProviderService(
           // A saved CLI preference must never silently fall back to HTTP after a host downgrade.
           const cliPackage = cliEndpointPackage(info.mode);
           editor.update(model.providerID, model.id, (draft: any) => {
-            if (info.supportsCli) draft.package = cliPackage;
+            if (info.mode === "claude-cli" ? info.supportsCli : info.supportsCodexCli) draft.package = cliPackage;
             else draft.enabled = false;
           });
           continue;
@@ -920,7 +925,7 @@ export function createProviderService(
         throw new SafeError(`${target.id} uses an OAuth connection, which model discovery does not support`, "credential");
       }
     }
-    return { identity, ...(target.settingsKey ? { key: target.settingsKey } : {}) };
+    return { identity, ...(target.settingsKey ? { key: resolveProviderSecret(target.settingsKey) } : {}) };
   }
 
   function cacheDiscoveryMetadata(
@@ -1845,14 +1850,30 @@ export function createProviderService(
     if (refresh) invalidateProvidersCache();
     const cached = providersCache;
     if (cached && Date.now() - cached.time < PROVIDERS_CACHE_TTL) return cached.result;
-    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings, savedKeys] = await Promise.all([
+    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings] = await Promise.all([
       host.provider?.list() ?? Promise.resolve({ data: [] }),
       host.model?.list() ?? Promise.resolve({ data: [] }),
       readAllConfiguredProviders(),
       store.getSettings(),
-      store.listProviderKeys(),
     ]);
     syncSettingsCache(currentSettings);
+
+    // OpenCode can already have a working credential in its integration store
+    // or in a {file:...}/{env:...} provider setting while Studio's named-key
+    // bucket is empty. Adopt that active credential so the Windows/native
+    // editor shows the real key count and can preserve it when adding another.
+    for (const provider of hostProviders) {
+      const id = provider?.id as string | undefined;
+      if (!id) continue;
+      const fact = facts.get(id);
+      const credential = await executionCredential({
+        id,
+        integrationID: (provider?.integrationID ?? fact?.integrationID ?? id) as string,
+        settingsKey: stringSetting(provider?.settings, "apiKey") ?? fact?.settingsKey,
+      }).catch(() => ({ key: undefined }));
+      if (credential.key) await store.ensureProviderKey(id, credential.key);
+    }
+    const savedKeys = await store.listProviderKeys();
 
     const modelCounts = new Map<string, number>();
     for (const model of hostModels) {

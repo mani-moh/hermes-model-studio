@@ -1332,7 +1332,7 @@ module.exports = plugin.defineWindow((ctx) => {
         endpoint ? ui.row({ gap: 8, align: "center" }, [
           ui.select({
             value: endpoint.mode || "auto",
-            disabled: !endpoint.editable && !endpoint.supportsCli && endpoint.mode !== "codex-cli" && endpoint.mode !== "claude-cli",
+            disabled: !endpoint.editable && !endpoint.supportsCli && endpoint.mode !== "codex-cli" && endpoint.mode !== "codex-acp" && endpoint.mode !== "claude-cli",
             options: [
               { value: "auto", label: "Automatic (metadata)" },
               ...(endpoint.editable ? [
@@ -1340,8 +1340,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 { value: "responses", label: "Responses API" },
                 { value: "chat-completions", label: "Chat Completions" },
               ] : []),
+              ...(endpoint.supportsCodexCli ? [
+                { value: "codex-cli", label: "Codex CLI (direct Responses, images)" },
+                { value: "codex-acp", label: "Codex ACP (direct Responses, images + tools)" },
+              ] : []),
               ...(endpoint.supportsCli ? [
-                { value: "codex-cli", label: "Codex CLI (host, text only)" },
                 { value: "claude-cli", label: "Claude Code CLI (host, text only)" },
               ] : []),
             ],

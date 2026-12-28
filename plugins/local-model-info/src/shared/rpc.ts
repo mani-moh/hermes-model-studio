@@ -90,7 +90,7 @@ export const StudioRpc = Rpc.define({
         properties: {
           providerID: { type: "string", minLength: 1, maxLength: 128 },
           modelID: { type: "string", minLength: 1, maxLength: 1024 },
-          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"] },
+          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "codex-acp", "claude-cli"] },
         },
         required: ["providerID", "modelID", "mode"],
         additionalProperties: false,

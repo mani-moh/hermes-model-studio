@@ -23,9 +23,13 @@ OpenCode watches configuration changes. On Desktop, enable the plugin in **Setti
 
 ## Route a text model through a CLI
 
-Install the official `codex` or `claude` executable on the **OpenCode server**, not just the device displaying Studio. Sign in there with `codex login` or `claude auth login`. On Windows the host needs a native executable on PATH, not a `.cmd` shim. Use a model ID that the account and CLI support.
+Install the official `codex` or `claude` executable on the **OpenCode server**, not just the device displaying Studio. No Codex or Claude subscription sign-in is required for this route. For **Codex CLI**, the selected provider’s own base URL and API key are passed directly to a Codex custom provider, so the provider receives the real Codex Responses request instead of a Chat Completions translation. On Windows the host needs a native executable on PATH, not a `.cmd` shim.
 
-Select **Models → model inspector → API endpoint → Codex CLI** or **Claude Code CLI**. The CLI receives the conversation as text over stdin, uses its own authentication and quota, and runs in an isolated temporary directory. Studio does not forward the catalog provider's URL, headers or saved key. This is headless CLI traffic, not an emulated interactive client. Attachments, OpenCode tool calls, structured output and API generation limits are not supported on these routes. Select **Automatic** to restore the configured route. The Hermes host supports HTTP protocols only.
+Select **Models → model inspector → API endpoint → Codex CLI**, **Codex ACP**, or **Claude Code CLI**. Codex routes are available only for providers configured with the Responses package; ordinary Chat Completions providers are rejected rather than silently translated. The CLI runs headlessly with per-request temporary config/home directories, so saved CLI logins and direct CLI auth cannot take over. OpenCode remains the intermediary: it selects the provider/model and supplies the provider credential to the real CLI process.
+
+CLIProxyAPI is not required for the strict Codex path. The existing `scripts/sync-model-studio-cliproxyapi.mjs` remains available for Claude Code and compatibility routes, but it must not be used as evidence of Codex-client identity because a proxy can translate Responses into another protocol. No CLI subscription or provider OAuth is needed.
+
+The executable’s normal CLI home, config and saved login directories are redirected to private per-request temporary directories. Codex CLI accepts PNG, JPEG, GIF, and WebP attachments through Codex’s native `--image` input. **Codex ACP** uses the maintained ACP adapter, forwards inline images, and exposes OpenCode tools through MCP-over-ACP; tool calls return to OpenCode for execution. Each OpenCode model call gets a fresh ephemeral ACP session, which can reset provider conversation-level turn counters such as 100-turn caps. It does not reset account-wide quotas. Claude Code CLI remains text-only. Structured output and API generation limits are not supported on these routes. Select **Automatic** to restore the configured route. The Hermes host supports HTTP protocols only.
 
 ## Import providers
 

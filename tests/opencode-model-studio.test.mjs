@@ -347,7 +347,7 @@ test("Provider service treats openai-compatible/responses providers as auto-disc
               id: "responses-only",
               name: "Responses Only",
               package: NATIVE_RESPONSES_PACKAGE,
-              settings: { baseURL: "https://responses.example/v1" },
+              settings: { baseURL: "https://responses.example/v1", apiKey: "fixture-host-provider-secret" },
             },
           ],
         }),
@@ -363,9 +363,40 @@ test("Provider service treats openai-compatible/responses providers as auto-disc
     assert.ok(entry);
     assert.equal(entry.package, NATIVE_RESPONSES_PACKAGE);
     assert.equal(entry.discoveryMode, "auto");
+    assert.equal(entry.apiKeys?.length, 1, "the host's existing credential is adopted into the editor inventory");
+    assert.equal(entry.activeApiKeyId, entry.apiKeys?.[0].id);
+    assert.equal(JSON.stringify(entry).includes("fixture-host-provider-secret"), false, "provider list responses never include key values");
+    const saved = await store.listProviderKeys();
+    assert.equal(saved["responses-only"].apiKeys.length, 1);
   } finally {
     await service.dispose();
   }
+});
+
+test("provider key inventory preserves adopted credentials, supports adding and switching keys, and omits values from summaries", async () => {
+  const store = new StudioStore(makeMemoryStorage(), parseOptions({}));
+  const adopted = await store.ensureProviderKey("multi-key", "fixture-existing-secret");
+  assert.equal(adopted.apiKeys.length, 1);
+  assert.equal(JSON.stringify(adopted).includes("fixture-existing-secret"), false);
+
+  const added = await store.addProviderKey("multi-key", {
+    label: "Backup",
+    apiKey: "fixture-backup-secret",
+    activate: false,
+  });
+  assert.equal(added.apiKeys.length, 2);
+  assert.equal(added.activeApiKeyId, adopted.activeApiKeyId);
+  assert.equal(JSON.stringify(added.apiKeys).includes("fixture-backup-secret"), false);
+
+  const switched = await store.selectProviderKey("multi-key", added.apiKeys.find((key) => key.label === "Backup").id);
+  assert.equal(switched.activeApiKeyId, added.apiKeys.find((key) => key.label === "Backup").id);
+  assert.equal(switched.selectedKeyValue, "fixture-backup-secret");
+  assert.equal(switched.apiKeys.length, 2);
+
+  const restored = await store.ensureProviderKey("multi-key", "fixture-existing-secret");
+  assert.equal(restored.apiKeys.length, 2, "adoption reuses existing inventory entries");
+  assert.equal(restored.activeApiKeyId, adopted.activeApiKeyId);
+  assert.equal(JSON.stringify(restored).includes("fixture-existing-secret"), false);
 });
 
 test("CCFingerprint bundled dataset validates, evaluates checks, catches mismatches/degradation, and surfaces failure reasons", () => {

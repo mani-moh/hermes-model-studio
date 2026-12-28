@@ -45,7 +45,7 @@ export function ModelInspector(props: {
   });
   const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
     props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
-  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
+  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "codex-acp" ? "Codex ACP" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
 
   const ref = () => modelRef(props.model);
   const hidden = () => props.store.settings().hiddenModelRefs?.includes(ref()) ?? false;
@@ -503,7 +503,8 @@ export function ModelInspector(props: {
               </Show>
               <Show when={endpoint()?.editable}><option value="provider-default">Provider default</option></Show>
               <Show when={endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode)}>
-                <option value="codex-cli" disabled={!endpoint()?.supportsCli}>Codex CLI (host)</option>
+                <option value="codex-cli" disabled={!endpoint()?.supportsCodexCli}>Codex CLI (direct Responses)</option>
+                <option value="codex-acp" disabled={!endpoint()?.supportsCodexAcp}>Codex ACP (tools + images)</option>
                 <option value="claude-cli" disabled={!endpoint()?.supportsCli}>Claude Code CLI (host)</option>
               </Show>
             </select>
@@ -519,10 +520,10 @@ export function ModelInspector(props: {
               : "Automatic keeps this provider’s own protocol."}
           </div>
           <Show when={endpoint()?.supportsCli}>
-            <div class="ms-muted">CLI routes use the host’s official CLI, account and quota. They support text only, without OpenCode tools or attachments. Provider pricing and token caps do not apply to CLI requests.</div>
-            <For each={["codex-cli", "claude-cli"] as const}>{(mode) => {
+            <div class="ms-muted">Codex routes send Responses traffic directly to the selected provider. Codex ACP also supports OpenCode tool handoff and common image attachments; it starts a fresh provider session for each model call. Claude Code routes currently accept text only.</div>
+            <For each={["codex-cli", "codex-acp", "claude-cli"] as const}>{(mode) => {
               const status = () => endpoint()?.cli?.[mode]?.status;
-              return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? "Signed in" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Sign in on the host" : "Sign-in status unknown"}</div>;
+               return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? mode === "codex-cli" || mode === "codex-acp" ? "Ready for direct provider routing" : "Ready" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Proxy/provider credential unavailable" : "Availability unknown"}</div>;
             }}</For>
           </Show>
           <Show when={endpointError()}><div class="ms-alert ms-alert-danger" role="alert">{endpointError()}</div></Show>
@@ -719,6 +720,7 @@ export function ModelInspector(props: {
             <span class="ms-kv-k">Max output tokens</span>
             <span class="ms-kv-v">{formatCount(props.model.limit.output)}</span>
           </div>
+          <LimitEditor store={props.store} providerID={props.model.providerID} label={props.model.providerID} />
           <LimitEditor store={props.store} providerID={props.model.providerID} modelID={props.model.id} label={`${props.model.providerID}/${props.model.id}`} />
           <div class="ms-kv">
             <span class="ms-kv-k">Capabilities</span>

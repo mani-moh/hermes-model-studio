@@ -957,6 +957,38 @@ export class StudioStore {
     });
   }
 
+  /**
+   * Adopt the credential currently used by OpenCode without requiring the user
+   * to re-enter it. This keeps the provider editor and the host credential
+   * store in sync while preserving any previously named keys.
+   */
+  async ensureProviderKey(
+    providerID: string,
+    apiKey: string,
+    label = "OpenCode active",
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+  }> {
+    return this.serialize(async () => {
+      const key = typeof apiKey === "string" ? apiKey.trim() : "";
+      if (!key || key.length > 4096 || CONTROL_CHARS.test(key)) throw new Error("Invalid API key value.");
+      const raw = await this.loadProviderKeysRaw();
+      const previous = raw[providerID];
+      const bucket: StoredProviderKeyBucket = previous
+        ? { activeId: previous.activeId, rotation: previous.rotation ?? "manual", keys: [...previous.keys] }
+        : { activeId: null, rotation: "manual", keys: [] };
+      const existing = bucket.keys.find((slot) => resolveSlotSecret(slot) === key);
+      const target = existing ?? this.buildSlot(label, key, Date.now());
+      if (!existing) bucket.keys.push(target);
+      const changed = !existing || bucket.activeId !== target.id;
+      bucket.activeId = target.id;
+      if (changed) await this.persistProviderKeys({ ...raw, [providerID]: bucket });
+      return summarizeKeyBucket(bucket);
+    });
+  }
+
   async importProviderKeys(
     providerID: string,
     entries: ReadonlyArray<{ readonly label: string; readonly apiKey: string }>,

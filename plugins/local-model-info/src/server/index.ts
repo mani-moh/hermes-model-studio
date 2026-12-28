@@ -4,7 +4,8 @@ import { classifyVerificationMismatch } from "../shared/verification.js";
 import { ERROR_LABELS } from "../shared/quick-test.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
 import { createProviderService } from "./provider-service.js";
-import { createCliLanguageModel } from "./cli-provider.js";
+import { createCliLanguageModel, resolveProviderSecret, type CliUpstreamConfig } from "./cli-provider.js";
+import { createCodexAcpLanguageModel } from "./codex-acp-provider.js";
 import { packageCliMode } from "../shared/endpoints.js";
 import type { Plugin } from "@opencode/plugin";
 import { createHistoryHooks, limitSocketHistory } from "./long-history.js";
@@ -199,7 +200,35 @@ const plugin = {
     const cliHook = await aisdk?.hook("sdk", (event) => {
       const mode = packageCliMode(event.model.package) ?? packageCliMode(event.package);
       if (!mode) return;
-      const languageModel = (id?: string) => createCliLanguageModel(mode, id ?? event.model.modelID ?? event.model.id, lifetime.signal);
+      const directCodexRoute = mode === "codex-cli" || mode === "codex-acp" ? async (): Promise<CliUpstreamConfig | undefined> => {
+        const options = event.options ?? {};
+        const optionBaseURL = typeof options.baseURL === "string" ? options.baseURL : undefined;
+        const optionApiKey = resolveProviderSecret(options.apiKey);
+        if (optionBaseURL && optionApiKey) {
+          return { baseURL: optionBaseURL, apiKey: optionApiKey, headers: options.headers };
+        }
+        try {
+          const listed = await ctx.provider?.list?.();
+          const provider = listed?.data?.find((item: any) => item?.id === event.model.providerID);
+          const settings = provider?.settings ?? provider?.options ?? {};
+          const baseURL = typeof settings.baseURL === "string" ? settings.baseURL : optionBaseURL;
+          const connection = await ctx.integration?.connection?.active?.(provider?.integrationID ?? event.model.providerID);
+          const resolved = connection ? await ctx.integration?.connection?.resolve?.(connection) : undefined;
+          const apiKey = resolveProviderSecret(resolved?.type === "key" ? resolved.key : settings.apiKey ?? options.apiKey);
+          if (!baseURL || !apiKey) return undefined;
+          return { baseURL, apiKey, headers: settings.headers ?? options.headers };
+        } catch {
+          return undefined;
+        }
+      } : undefined;
+      const languageModel = (id?: string) => {
+        const providerID = event.model.providerID;
+        const modelID = id ?? event.model.modelID ?? event.model.id;
+        const routeID = mode !== "claude-cli" || modelID.startsWith(`${providerID}/`) ? modelID : `${providerID}/${modelID}`;
+        return mode === "codex-acp"
+          ? createCodexAcpLanguageModel(routeID, lifetime.signal, directCodexRoute)
+          : createCliLanguageModel(mode, routeID, lifetime.signal, undefined, directCodexRoute);
+      };
       event.sdk = Object.assign(languageModel, { languageModel });
     });
     const service = createProviderService(ctx, options, store, (name, data) => {
