@@ -2,6 +2,12 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.1.1 — 2026-12-29
+
+- Fixed automatic withdrawal of models absent from complete provider inventories, including configured aliases, host registry disabling, persistence and restoration.
+- Added task-level assisted and experimental website automation controls with a red terms-of-service confirmation, OpenCode browser integration and optional prompt fill plus visible submit-button click.
+- Expanded web-task destinations, terms links, native Open Web Tasks command, handoff metadata and copy/open browser workflow.
+
 ## 1.1.0 — 2026-12-29
 
 - Native Hermes port with shared Studio interface, scoring, settings and private profile storage; progress and parity evidence are tracked in [HERMES_PORT.md](docs/HERMES_PORT.md).

@@ -24,7 +24,7 @@ function fixture(t) {
     "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "SECURITY.md", "CONTRIBUTING.md", "LICENSES/fixture.txt",
     "docs/INSTALL.md", "docs/OPENCODE.md", "docs/SCORER_PROVENANCE.md", "docs/TRANSPORT_COMPATIBILITY.md",
     "docs/ENDPOINT_VERIFICATION.md", "docs/ERROR_REDACTION_VERIFICATION.md", "docs/BASELINE_VERIFICATION.md",
-    "docs/IMPROVEMENT_PLAN.md", "docs/fingerprinting-research-2026-12-11.md", "docs/DEPENDENCY_AUDIT.md", "docs/RELEASE_1.0.0.md", "docs/RELEASE_1.1.0.md",
+    "docs/IMPROVEMENT_PLAN.md", "docs/fingerprinting-research-2026-12-11.md", "docs/DEPENDENCY_AUDIT.md", "docs/RELEASE_1.0.0.md", "docs/RELEASE_1.1.0.md", "docs/RELEASE_1.1.1.md",
   ]) write(file);
   write("opencode.jsonc", "private-fixture-config");
   write("plugins/local-model-info/.env", "private-fixture-env");

@@ -133,7 +133,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.deepEqual(setModelCalls, [["q", "other", undefined]]);
   assert.equal(posted.at(-1).payload.result, true);
 
-  await messageListener("embed-1", { type: "studio-request", id: "auto", method: "automateWebPane", input: { site: "chatgpt", sessionId: "s", prompt: "Review this" } });
+  await messageListener("embed-1", { type: "studio-request", id: "auto", method: "automateWebPane", input: { site: "chatgpt", sessionId: "s", prompt: "Review this", submit: true } });
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(posted.at(-1).payload.result, /clicked/i);
   assert.match(automationExpression, /buttons\[0\]\.click/);
