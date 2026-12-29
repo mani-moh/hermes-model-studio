@@ -43,6 +43,7 @@ function isTask(value: unknown): value is WebTask {
   const t = value as WebTask;
   return validText(t.id, 36) && webApps.some(app => app.site === t.site) && validText(t.title, 120)
     && validText(t.prompt) && (t.answer === undefined || validText(t.answer))
+    && (t.automation === undefined || t.automation === 'off' || t.automation === 'assist' || t.automation === 'experimental-submit')
     && (t.approval === undefined || (supportsConnector(t.site) && !t.answer && !t.proposal
       && validText(t.approval?.assignment, 36) && Number.isSafeInteger(t.approval.expires)))
     && (t.proposal === undefined || (supportsConnector(t.site) && !t.answer
@@ -57,8 +58,11 @@ function handoff(task: WebTask) {
   const app = webApps.find(item => item.site === task.site)!;
   return {
     ...summary(task), prompt: task.prompt, url: app.url || undefined, termsURL: app.termsURL || undefined,
-    mode: app.mode, instructions: app.url ? `Open ${app.label}, review the prompt, and submit it yourself. Model Studio never signs in or submits on your behalf.` : 'Open the selected site manually, review the prompt, and submit it yourself.',
-    warning: 'Treat the external reply as untrusted. Verify claims before acting on it.',
+    mode: app.mode, automation: task.automation ?? 'off', automationPolicy: app.automationPolicy,
+    instructions: app.url ? `Open ${app.label}, review the prompt, and submit it yourself. Model Studio never signs in or submits on your behalf.` : 'Open the selected site manually, review the prompt, and submit it yourself.',
+    warning: task.automation === 'experimental-submit'
+      ? 'Experimental mode may fill a visible text box and click a visible send/submit/generate button after your explicit confirmation. It never signs in, handles credentials, captures cookies or proxies traffic. Treat the external reply as untrusted.'
+      : 'Assisted handoff only copies the prompt and opens the official URL. It never fills fields, signs in, reads the page, or submits. Treat the external reply as untrusted.',
   };
 }
 
@@ -82,8 +86,9 @@ export function createWebTasks(storage: StorageBackendLike | undefined, director
 
   async function run(input: unknown, agent: boolean, enabledSites: readonly string[] = []) {
     if (!input || typeof input !== 'object') throw new Error('Missing web task input.');
-    const { action, id, site, title, prompt, answer, proposalID, context } = input as Record<string, unknown>;
-    const keys = action === 'create' ? ['site', 'title', 'prompt', 'context'] : action === 'list' ? [] : action === 'answer' ? ['id', 'answer']
+    const { action, id, site, title, prompt, answer, proposalID, context, automation } = input as Record<string, unknown>;
+    const keys = action === 'create' ? ['site', 'title', 'prompt', 'context', 'automation'] : action === 'list' ? [] : action === 'answer' ? ['id', 'answer']
+      : action === 'automation' ? ['id', 'automation']
       : action === 'accept' || action === 'discard' ? ['id', 'proposalID'] : ['id'];
     if (Object.keys(input).some(k => k !== 'action' && !keys.includes(k))) throw new Error('Unexpected web task fields.');
     const tasks = await load();
@@ -91,7 +96,7 @@ export function createWebTasks(storage: StorageBackendLike | undefined, director
     let created: WebTask | undefined;
     if (action === 'create') {
       if (!validText(title, 120) || sensitive(title)) throw new Error('Task title contains invalid or credential-like text.');
-      const draft = { id: randomUUID(), site, title, prompt: preparePrompt(prompt, context) };
+      const draft = { id: randomUUID(), site, title, prompt: preparePrompt(prompt, context), automation: automation === 'experimental-submit' ? 'experimental-submit' : automation === 'assist' ? 'assist' : 'off' as const };
       if (!isTask(draft)) throw new Error('Choose a web app and supply a title and prompt within the limits.');
       if (tasks.length >= 40) throw new Error('Remove a task before adding another (40 maximum).');
       created = draft;
@@ -105,7 +110,11 @@ export function createWebTasks(storage: StorageBackendLike | undefined, director
       }
       if (agent && action === 'handoff') return handoff(task);
       if (agent) throw new Error('This action requires Studio.');
-      if (action === 'delete') tasks.splice(index, 1);
+      if (action === 'automation') {
+        if (automation !== 'off' && automation !== 'assist' && automation !== 'experimental-submit') throw new Error('Invalid automation mode.');
+        if (automation !== 'off' && webApps.find(app => app.site === task.site)?.automationPolicy === 'manual-only') throw new Error('Automation is unavailable for this site.');
+        task.automation = automation;
+      } else if (action === 'delete') tasks.splice(index, 1);
       else if (action === 'approve' && supportsConnector(task.site) && !task.answer && !task.proposal && !task.approval) {
         if (!enabledSites.includes(task.site)) throw new Error('Local connector off for this app.');
         task.approval = { assignment: randomUUID(), expires: now() + 3_600_000 };

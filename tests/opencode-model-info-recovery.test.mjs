@@ -170,6 +170,19 @@ test('Web tasks can revise a draft before sending it to a different app', async 
   assert.ok(!calls.some(c => c.method === 'openWebPane' || c.method === 'copy'));
 });
 
+test('Web tasks exposes an explicit assisted handoff toggle per task', async () => {
+  const { body, results, press } = await studio(compact, {}, true);
+  const task = { id: 'assist', site: 'claude', title: 'Review', prompt: 'Example', automation: 'off' };
+  results.webTasks = { tasks: [task] };
+  await press('Web tasks');
+  await click(elements(body).find(n => n.localName === 'button' && n.textContent.includes(task.title)));
+  assert.match(body.textContent, /Automation is off/);
+  await press('Continue anyway: enable fill + submit automation');
+  results.webTasks = { tasks: [{ ...task, automation: 'assist' }] };
+  await press('Refresh tasks');
+  assert.match(body.textContent, /Assisted handoff is on/);
+});
+
 test('filter rail docks only in wide panes and respects manual toggles within each mode', async () => {
   let resize;
   class ResizeObserver {

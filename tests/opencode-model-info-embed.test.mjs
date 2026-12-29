@@ -39,6 +39,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   const opened = [];
   const inApp = [];
   let allowed = true;
+  let automationExpression = '';
   const rpcCalls = [];
   const ctx = {
     CreateSignal() {
@@ -49,6 +50,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
     },
     CreateEditor(initial = "") { const editor = { Text: () => initial, Version: () => 0, SetText() {} }; editors.push(editor); return editor; },
     GetService(name) {
+      if (name === 'Browser') return { OpenAsync: async () => ({ DevtoolsAsync: async (_method, params) => { automationExpression = params.expression; return { result: { value: { ok: true, submitted: true, button: 'Send' } } }; } }) };
       if (name === 'Contracts') return { Use: contract => contract === 'browser' ? { Get: () => ({
         canOpen: ref => allowed && ref.key === `${session.serverId}\n${session.id}`,
         open: (ref, url) => inApp.push([ref.id, url]),
@@ -130,6 +132,11 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(setModelCalls, [["q", "other", undefined]]);
   assert.equal(posted.at(-1).payload.result, true);
+
+  await messageListener("embed-1", { type: "studio-request", id: "auto", method: "automateWebPane", input: { site: "chatgpt", sessionId: "s", prompt: "Review this" } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(posted.at(-1).payload.result, /clicked/i);
+  assert.match(automationExpression, /buttons\[0\]\.click/);
 
   await messageListener("embed-1", { type: "studio-request", id: "web", method: "hostCommand", input: { command: "web-tasks" } });
   await new Promise((resolve) => setImmediate(resolve));

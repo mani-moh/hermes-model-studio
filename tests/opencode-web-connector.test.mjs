@@ -53,6 +53,7 @@ test('official web app registry exposes fixed URLs and safe handoff metadata', a
     if (app.site !== 'other') assert.match(app.termsURL, /^https:\/\//);
   }
   assert.equal(webApps.find(app => app.site === 'gemini')?.mode, 'connector');
+  assert.equal(webApps.find(app => app.site === 'gemini')?.automationPolicy, 'experimental-submit');
   assert.equal(webApps.find(app => app.site === 'chatgpt')?.mode, 'manual');
 });
 
@@ -64,6 +65,19 @@ test('agent handoff returns an OpenCode-ready prompt without submitting it', asy
   assert.equal(handoff.mode, 'manual');
   assert.equal(handoff.prompt, 'Sample for chatgpt');
   assert.match(handoff.instructions, /submit it yourself/i);
+});
+
+test('assisted handoff is explicit per task and remains copy-and-open only', async () => {
+  const { rpc, agent } = fixture();
+  const created = await agent({ action: 'create', site: 'claude', title: 'Assist', prompt: 'Public example', automation: 'assist' });
+  const task = (await rpc({ action: 'list' })).tasks[0];
+  assert.equal(task.automation, 'assist');
+  const handoff = await agent({ action: 'handoff', id: created.id });
+  assert.equal(handoff.automation, 'assist');
+  assert.equal(handoff.automationPolicy, 'experimental-submit');
+  assert.match(handoff.warning, /never fills|never signs in|never submits/i);
+  await rpc({ action: 'automation', id: created.id, automation: 'off' });
+  assert.equal((await rpc({ action: 'list' })).tasks[0].automation, 'off');
 });
 
 test('external answers are single-use, untrusted and private until reviewed in Studio', async () => {

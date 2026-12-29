@@ -218,6 +218,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Embeds = safeService(ctx, "Embeds");
   const Dialog = safeService(ctx, "Dialog");
   const Contracts = safeService(ctx, "Contracts");
+  const Browser = safeService(ctx, "Browser");
   const changed = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : { Fire() {}, Version: () => 0 };
   const searchEditor = ctx.CreateEditor("");
   const maxInputEditor = ctx.CreateEditor("");
@@ -413,6 +414,21 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!url || !session.id || !browser?.canOpen?.(session)) throw new Error("OpenCode cannot open an in-app browser pane for this session.");
         if (await browser.open(session, url) === false) throw new Error("OpenCode could not open the browser pane.");
         result = true;
+      } else if (method === "automateWebPane") {
+        const app = webApps.find(app => app.site === message.input?.site);
+        const sessionId = String(message.input?.sessionId || "");
+        const prompt = typeof message.input?.prompt === "string" ? message.input.prompt : "";
+        if (!app?.url || !sessionId || !prompt || !embedID || embed !== embedID) throw new Error("Experimental website automation requires an active official site task.");
+        const routed = Sessions?.Routed?.();
+        if (!routed || routed.id !== embedSession || routed.directory !== embedDirectory || (routed.serverId || Servers?.Current?.()) !== embedServer) throw new Error("The active project or session changed. Reopen Model Studio.");
+        const tab = await Browser?.OpenAsync?.({ url: app.url, sessionId, pane: "side" });
+        if (!tab?.DevtoolsAsync) throw new Error("This OpenCode host supports opening the site but not experimental prompt filling. Use Copy and open in OpenCode.");
+        const expression = `(function(value){const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const list=[...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"],input[type="text"]')].filter(e=>visible(e)&&!e.disabled&&!e.readOnly);const el=list[0];if(!el)return {ok:false,reason:"No visible editable text box found."};el.focus();if(el.isContentEditable){el.textContent=value}else{const p=Object.getPrototypeOf(el);const d=Object.getOwnPropertyDescriptor(p,"value");if(d&&d.set)d.set.call(el,value);else el.value=value}el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return {ok:true}})(${JSON.stringify(prompt)})`;
+        const submit = message.input?.submit === true;
+        const submitScript = submit ? `;const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(e=>{const r=e.getBoundingClientRect();const t=(e.innerText||e.getAttribute("aria-label")||e.value||"").toLowerCase();return r.width>0&&r.height>0&&!e.disabled&&!/sign in|log in|login/.test(t)&&/send|submit|generate|ask|run|search|go/.test(t)});if(!buttons[0])return {ok:false,reason:"No visible send or submit button found."};buttons[0].click();return {ok:true,submitted:true,button:(buttons[0].innerText||buttons[0].getAttribute("aria-label")||buttons[0].value||"").slice(0,80)}` : `;return {ok:true,submitted:false}`;
+        const filled = await tab.DevtoolsAsync("Runtime.evaluate", { expression: expression.replace('return {ok:true}', submitScript), returnByValue: true, awaitPromise: true });
+        if (!filled?.result?.value?.ok) throw new Error(filled?.result?.value?.reason || "No visible editable text box found.");
+        result = filled.result.value.submitted ? `Prompt placed and ${filled.result.value.button || 'submit'} clicked. Review the result in the site.` : "Prompt placed in the visible text box. No submit button was clicked.";
       } else if (method === "hostCommand") {
         const command = String(message.input?.command || "");
         if (command !== "web-tasks") throw new Error("Unknown Model Studio command.");

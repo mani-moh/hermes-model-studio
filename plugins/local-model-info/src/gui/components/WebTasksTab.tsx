@@ -22,6 +22,7 @@ export function WebTasksTab(props: Props) {
   const [contextExpected, setContextExpected] = createSignal('');
   const [contextExcerptPath, setContextExcerptPath] = createSignal('');
   const [contextExcerpt, setContextExcerpt] = createSignal('');
+  const [automation, setAutomation] = createSignal<'off' | 'assist' | 'experimental-submit'>('off');
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal('');
   const current = () => tasks().find(task => task.id === selected());
@@ -37,6 +38,7 @@ export function WebTasksTab(props: Props) {
     setContextExpected('');
     setContextExcerptPath('');
     setContextExcerpt('');
+    setAutomation(source?.automation ?? 'off');
   }
 
   function startDraft(source?: WebTask) {
@@ -136,7 +138,7 @@ export function WebTasksTab(props: Props) {
             </Show>
             <Show when={incompleteExcerpt()}><small>Enter both the relative path and excerpt text.</small></Show>
             <button class="ms-btn ms-btn-primary" disabled={busy() || !prompt().trim() || !title().trim() || incompleteExcerpt() || draftLength() > textLimit} onClick={() => update('create', {
-              site: site(), title: title(), prompt: prompt(), ...(contextEnabled() ? { context: draftContext() } : {}),
+              site: site(), title: title(), prompt: prompt(), automation: automation(), ...(contextEnabled() ? { context: draftContext() } : {}),
             })}>Save draft</button>
             <small>{draftLength()} / {textLimit}</small>
           </div>
@@ -146,6 +148,12 @@ export function WebTasksTab(props: Props) {
           <label>Review before sharing<textarea class="ms-input" rows={7} readOnly value={task().prompt} /></label>
           <div class="ms-web-actions">
             <button class="ms-btn" disabled={busy()} onClick={() => startDraft(task())}>Edit as new task</button>
+            <span>{task().automation === 'experimental-submit' ? 'Experimental automation and submission are on' : task().automation === 'assist' ? 'Assisted handoff is on' : 'Automation is off'}</span>
+            <Show when={task().automation !== 'experimental-submit'}><button class="ms-btn ms-btn-danger" disabled={busy()} onClick={async () => {
+              if (!await props.request('confirm', { title: 'Experimental website automation', description: 'Check this site’s terms of service and your account rules first. Continue anyway enables prompt filling only; it never signs in, submits, reads replies or proxies traffic.', confirm: 'Continue anyway', destructive: true })) return;
+              await update('automation', { id: task().id, automation: 'experimental-submit' });
+            }}>Continue anyway: enable fill + submit automation</button></Show>
+            <Show when={task().automation === 'experimental-submit'}><button class="ms-btn" disabled={busy()} onClick={() => update('automation', { id: task().id, automation: 'off' })}>Disable automation</button></Show>
             <button class="ms-btn" disabled={busy()} onClick={() => copy(task().prompt)}>Copy prompt</button>
             <Show when={app(task().site)?.url}>
               <button class="ms-btn ms-btn-primary" disabled={busy()} onClick={() => copyAndOpen(task())}>Copy and open in OpenCode</button>
@@ -160,6 +168,15 @@ export function WebTasksTab(props: Props) {
               <a class="ms-btn" href={app(task().site)?.termsURL} target="_blank" rel="noreferrer">Terms</a>
             </Show>
           </div>
+          <Show when={task().automation === 'experimental-submit'}>
+            <div class="ms-web-warning">
+              <strong>Experimental website automation and submission are enabled.</strong> Check the site terms and your account rules before continuing. Model Studio will place the prompt into a visible text box and click a visible send/submit/generate button. It will not sign in, read replies, capture cookies or proxy traffic.
+              <button class="ms-btn ms-btn-danger" disabled={busy()} onClick={() => perform(async () => {
+                const result = await props.request('automateWebPane', { site: task().site, sessionId: props.sessionId, prompt: task().prompt, submit: true });
+                return typeof result === 'string' ? result : 'Experimental prompt fill and submit attempted.';
+              })}>Run experimental fill + submit</button>
+            </div>
+          </Show>
           <Show when={task().answer} fallback={<>
             <Show when={task().proposal} fallback={<>
               <label>Paste the reply to share with project agents<textarea class="ms-input" rows={6} disabled={busy()} value={answers()[task().id] ?? ''} onInput={e => setAnswers({ ...answers(), [task().id]: e.currentTarget.value })} /></label>
@@ -175,6 +192,9 @@ export function WebTasksTab(props: Props) {
                     <button class="ms-btn" disabled={busy()} onClick={() => update('revoke', { id: task().id })}>Revoke approval</button>
                   </div>
                 </Show>
+              </Show>
+              <Show when={app(site())?.automationPolicy !== 'manual-only'}>
+                <label class="ms-web-toggle"><input type="checkbox" checked={automation() === 'experimental-submit'} disabled={busy()} onChange={e => setAutomation(e.currentTarget.checked ? 'experimental-submit' : 'off')} /> Enable experimental page automation and submission for this task</label>
               </Show>
             </>}>
               <strong class="ms-web-warning">Review this reply before sharing it with project agents.</strong>
