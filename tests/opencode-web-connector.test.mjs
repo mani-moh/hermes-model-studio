@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import plugin from '../plugins/local-model-info/index.js';
 import { createWebTasks } from '../plugins/local-model-info/dist/server/web-tasks.js';
 import { startWebTaskMcp } from '../plugins/local-model-info/dist/server/web-task-mcp.js';
+import { webApps } from '../plugins/local-model-info/dist/shared/web-tasks.js';
 
 function fixture() {
   let data;
@@ -41,6 +42,28 @@ test('only explicitly approved, current Gemini or Muse tasks appear, and revocat
   assert.deepEqual(await connector('gemini', 'list'), { tasks: [] });
   assert.deepEqual(await connector('muse', 'list'), { tasks: [] });
   assert.ok((await rpc({ action: 'list' })).tasks.every(t => !t.approval));
+});
+
+test('official web app registry exposes fixed URLs and safe handoff metadata', async () => {
+  assert.ok(webApps.length >= 15);
+  for (const app of webApps) {
+    if (app.site !== 'other') assert.match(app.url, /^https:\/\//);
+    assert.ok(app.label.length > 2);
+    assert.ok(['manual', 'connector'].includes(app.mode));
+    if (app.site !== 'other') assert.match(app.termsURL, /^https:\/\//);
+  }
+  assert.equal(webApps.find(app => app.site === 'gemini')?.mode, 'connector');
+  assert.equal(webApps.find(app => app.site === 'chatgpt')?.mode, 'manual');
+});
+
+test('agent handoff returns an OpenCode-ready prompt without submitting it', async () => {
+  const { agent, draft } = fixture();
+  const id = await draft('chatgpt');
+  const handoff = await agent({ action: 'handoff', id });
+  assert.equal(handoff.url, 'https://chatgpt.com/');
+  assert.equal(handoff.mode, 'manual');
+  assert.equal(handoff.prompt, 'Sample for chatgpt');
+  assert.match(handoff.instructions, /submit it yourself/i);
 });
 
 test('external answers are single-use, untrusted and private until reviewed in Studio', async () => {

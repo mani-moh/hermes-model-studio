@@ -247,6 +247,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
     void store.loadVerifications();
     const stop = io.listen((message) => {
       if (message.type === "studio-host-state" && message.model) setActiveModel(message.model);
+      if (message.type === "studio-host-command" && message.command === "set-tab" && message.tab === "web tasks") setActiveTab("web tasks");
       if (message.type === "studio-event") {
         const eventType = String(message.event?.type || "");
         // Only catalog/provider changes justify a catalog reload, and even

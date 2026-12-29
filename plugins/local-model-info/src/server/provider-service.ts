@@ -178,6 +178,7 @@ export function createProviderService(
 ) {
   const readCliStatus = createCliStatusReader();
   const inventory = new Map<string, InventoryEntry>();
+  const withdrawnHostRefs = new Set<string>();
   const metadataCache = new Map<string, CachedProviderMeta>();
   const inventoryCachePath = path.join(
     process.env.XDG_CACHE_HOME || path.join(os.homedir() || os.tmpdir(), ".cache"),
@@ -529,6 +530,13 @@ export function createProviderService(
         return;
       }
       configuredLimits.clear();
+      const hostModels = typeof editor.models?.list === "function" ? editor.models.list() : [];
+      for (const model of hostModels) {
+        const missing = metadataCache.get(model.providerID)?.history?.missing;
+        if (!missing || !missing.has(fingerprint(model.modelID ?? model.id))) continue;
+        withdrawnHostRefs.add(JSON.stringify([model.providerID, model.id]));
+        editor.models.update(model.providerID, model.id, (draft: Record<string, unknown>) => { draft.enabled = false; });
+      }
       for (const [id, entry] of inventory) {
         // A persisted cache has not yet been checked against this connection.
         if (entry.fingerprint && !entry.credential) continue;
@@ -550,11 +558,14 @@ export function createProviderService(
         }
         const ids = new Set<string>();
         for (const model of entry.models) {
+          const ref = JSON.stringify([id, model.id]);
+          const wasWithdrawn = withdrawnHostRefs.delete(ref);
           editor.models.update(id, model.id, (draft: Record<string, unknown>) => {
             const original = draft.limit;
             const explicit = explicitLimits(JSON.stringify([id, model.id]), { limit: original });
             if (original) configuredLimits.set(JSON.stringify([id, model.id]), explicit);
             applyNativeModel(draft, model);
+            if (wasWithdrawn) draft.enabled = true;
             // Pre-versioned inventories have no trustworthy limit provenance. Keep
             // offline model identities, but defer their limits to the normal refresh.
             const tier = tierBudget(model.upstreamID ?? model.id, id, entry.baseURL);
@@ -565,6 +576,12 @@ export function createProviderService(
             }
           });
           ids.add(model.id);
+        }
+        for (const model of entry.missing ?? []) {
+          const ref = JSON.stringify([id, model.id]);
+          withdrawnHostRefs.add(ref);
+          editor.models.update(id, model.id, (draft: Record<string, unknown>) => { draft.enabled = false; });
+          if (model.upstreamID) editor.models.update(id, model.upstreamID, (draft: Record<string, unknown>) => { draft.enabled = false; });
         }
         next.set(id, ids);
       }
@@ -2225,12 +2242,13 @@ export function createProviderService(
     }
 
     if (metadataChanged) invalidateCatalogCache();
-    if (metadataChanged && !inventoryChanged && host.model?.reload && observed) {
+    if (metadataChanged && !inventoryChanged && !historyChanged && host.model?.reload && observed) {
       await withSelfReload(() => host.model!.reload!());
     }
     if (inventoryChanged || historyChanged) {
       saveInventoryCache();
       invalidateCatalogCache();
+      await reloadHost(signal);
     }
     if (inventoryChanged) {
       invalidateProvidersCache();
@@ -2245,15 +2263,26 @@ export function createProviderService(
     const withdrawn = new Set<string>();
     for (const [providerID, entry] of matchingInventory) {
       if (!entry.missing?.length || entry !== inventory.get(providerID)) continue;
-      const hostIDs = new Set(catalogModels.filter(m => m.providerID === providerID).map(m => m.id));
+      const hostIDs = new Set(catalogModels.filter(m => m.providerID === providerID && m.enabled !== false).map(m => m.id));
       for (const model of entry.missing) {
         const ref = JSON.stringify([providerID, model.id]);
         withdrawn.add(ref);
         if (!hostIDs.has(model.id)) catalogModels.push({ ...model, providerID, modelID: model.upstreamID });
       }
     }
+    const withdrawnRefs = new Set<string>();
+    for (const [providerID, entry] of matchingInventory) {
+      for (const model of entry.missing ?? []) withdrawnRefs.add(JSON.stringify([providerID, model.id]));
+    }
+    for (const [providerID, missing] of missingConfigured) {
+      for (const model of catalogModels) {
+        if (model.providerID === providerID && missing.has(fingerprint(model.modelID ?? model.id))) {
+          withdrawnRefs.add(JSON.stringify([providerID, model.id]));
+        }
+      }
+    }
     const rows = catalogModels
-      .filter((m: RawModelLike) => m.enabled !== false)
+      .filter((m: RawModelLike) => m.enabled !== false || withdrawnRefs.has(JSON.stringify([m.providerID, m.id])))
       .map((model: RawModelLike) => {
         const byID = results.get(model.providerID)?.models;
         const remote = byID?.get(model.modelID ?? model.id) ?? byID?.get(model.id);

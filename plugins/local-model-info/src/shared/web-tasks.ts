@@ -1,9 +1,21 @@
 export const webApps = [
-  { site: 'gemini', label: 'Gemini app', url: 'https://gemini.google.com/app' },
-  { site: 'muse', label: 'Meta Muse', url: 'https://muse.ai/' },
-  { site: 'aistudio', label: 'Google AI Studio web', url: 'https://aistudio.google.com/' },
-  { site: 'chatgpt', label: 'ChatGPT Free', url: 'https://chatgpt.com/' },
-  { site: 'other', label: 'Other site (open manually)', url: '' },
+  { site: 'gemini', label: 'Gemini app', url: 'https://gemini.google.com/app', termsURL: 'https://support.google.com/gemini/answer/16275805', mode: 'connector' },
+  { site: 'muse', label: 'Meta Muse', url: 'https://muse.ai/', termsURL: 'https://platform.muse.ai/terms', mode: 'connector' },
+  { site: 'aistudio', label: 'Google AI Studio', url: 'https://aistudio.google.com/', termsURL: 'https://ai.google.dev/gemini-api/terms', mode: 'manual' },
+  { site: 'chatgpt', label: 'ChatGPT', url: 'https://chatgpt.com/', termsURL: 'https://openai.com/policies/terms-of-use', mode: 'manual' },
+  { site: 'claude', label: 'Claude', url: 'https://claude.ai/new', termsURL: 'https://www.anthropic.com/legal/consumer-terms', mode: 'manual' },
+  { site: 'perplexity', label: 'Perplexity', url: 'https://www.perplexity.ai/', termsURL: 'https://www.perplexity.ai/hub/legal/terms-of-service', mode: 'manual' },
+  { site: 'poe', label: 'Poe', url: 'https://poe.com/', termsURL: 'https://poe.com/terms_of_use', mode: 'manual' },
+  { site: 'copilot', label: 'Microsoft Copilot', url: 'https://copilot.microsoft.com/', termsURL: 'https://www.microsoft.com/servicesagreement', mode: 'manual' },
+  { site: 'huggingface', label: 'HuggingChat', url: 'https://huggingface.co/chat/', termsURL: 'https://huggingface.co/terms-of-service', mode: 'manual' },
+  { site: 'grok', label: 'Grok', url: 'https://grok.com/', termsURL: 'https://x.ai/legal/terms-of-service', mode: 'manual' },
+  { site: 'deepseek', label: 'DeepSeek', url: 'https://chat.deepseek.com/', termsURL: 'https://cdn.deepseek.com/policies/en-US/deepseek-terms-of-use.html', mode: 'manual' },
+  { site: 'mistral', label: 'Le Chat', url: 'https://chat.mistral.ai/chat', termsURL: 'https://mistral.ai/terms', mode: 'manual' },
+  { site: 'qwen', label: 'Qwen Chat', url: 'https://chat.qwen.ai/', termsURL: 'https://qwen.ai/terms', mode: 'manual' },
+  { site: 'notebooklm', label: 'NotebookLM', url: 'https://notebooklm.google.com/', termsURL: 'https://policies.google.com/terms', mode: 'manual' },
+  { site: 'you', label: 'You.com', url: 'https://you.com/', termsURL: 'https://you.com/legal/terms-of-service', mode: 'manual' },
+  { site: 'phind', label: 'Phind', url: 'https://www.phind.com/', termsURL: 'https://www.phind.com/terms', mode: 'manual' },
+  { site: 'other', label: 'Other site (open manually)', url: '', termsURL: '', mode: 'manual' },
 ] as const;
 
 export type WebTask = {
@@ -65,12 +77,12 @@ const fields = {
 export const webTaskInput = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['list', 'create', 'answer', 'delete', 'approve', 'revoke', 'accept', 'discard'] },
+    action: { type: 'string', enum: ['list', 'create', 'answer', 'delete', 'approve', 'revoke', 'accept', 'discard', 'handoff'] },
     ...fields, answer: body, proposalID: fields.id, context,
   },
   required: ['action'], additionalProperties: false,
 };
 export const agentTaskInput = {
   ...webTaskInput,
-  properties: { action: { type: 'string', enum: ['list', 'create', 'read'] }, ...fields, context },
+  properties: { action: { type: 'string', enum: ['list', 'create', 'read', 'handoff'] }, ...fields, context },
 };

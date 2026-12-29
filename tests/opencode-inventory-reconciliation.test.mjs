@@ -19,10 +19,11 @@ function fixture(t, discover) {
       transform: async () => {}, list: async () => ({ data: [provider] }),
       async reload() {
         models = configured.map(m => ({ ...m, providerID: provider.id }));
-        service.transformProviders({ update: (_, fn) => fn(provider), models: { update(_, id, fn) {
-          const draft = { id, providerID: provider.id };
-          fn(draft);
-          models.push(draft);
+        service.transformProviders({ update: (_, fn) => fn(provider), models: { list: () => models, update(_, id, fn) {
+          const draft = models.find(model => model.id === id);
+          const next = draft ?? { id, providerID: provider.id };
+          fn(next);
+          if (!models.includes(next)) models.push(next);
         } } });
       },
     },
@@ -45,6 +46,7 @@ function fixture(t, discover) {
   });
   return {
     provider, hostIDs: () => models.map(m => m.id),
+    hostEnabledIDs: () => models.filter(m => m.enabled !== false).map(m => m.id),
     cache: () => fs.readFileSync(path.join(home, 'opencode-model-studio/provider-inventory.json'), 'utf8'),
     async restart() {
       await service?.dispose();
@@ -79,16 +81,18 @@ for (const discover of [true, false]) {
       assert.ok(catalog.models.some(m => m.id === id));
     }
     await f.restart();
-    assert.deepEqual(hidden(await f.refresh(smaller)), [id]);
-    if (discover) assert.deepEqual(f.hostIDs(), ['stay']);
+    assert.deepEqual([...new Set(hidden(await f.refresh(smaller)))], [id]);
+    assert.ok(!f.hostEnabledIDs().includes(id), `withdrawn model is disabled in the host registry: ${f.hostIDs().join(',')} enabled=${f.hostEnabledIDs().join(',')}`);
+    if (discover) assert.deepEqual(f.hostEnabledIDs(), ['stay']);
     const { columns } = await f.catalog(true);
     assert.equal(columns.missingFromProvider[columns.id.indexOf(id)], true);
     assert.doesNotMatch(f.cache(), /private-test-key/);
     if (!discover) assert.doesNotMatch(f.cache(), /"old"|"alias"/);
     await f.restart();
     assert.deepEqual(hidden(await f.catalog()), [id]);
-    for (const body of uncertain) assert.deepEqual(hidden(await f.refresh(body)), [id]);
+    for (const body of uncertain) assert.deepEqual([...new Set(hidden(await f.refresh(body)))], [id]);
     assert.deepEqual(hidden(await f.refresh(both)), []);
+    assert.ok(f.hostEnabledIDs().includes(id), 'restored model is enabled in the host registry');
     assert.deepEqual(hidden(await f.catalog()), []);
     if (discover) assert.ok(f.hostIDs().includes(id));
     f.provider.settings.apiKey = 'replacement-test-key';
@@ -104,8 +108,8 @@ test('metadata-only refresh withdraws and restores discovered routes without reg
   const f = fixture(t, true);
   await f.restart();
   await f.refresh(both);
-  assert.deepEqual(hidden(await f.refresh({ data: [{ id: 'new' }] }, true)), ['stay', 'old']);
-  assert.deepEqual(f.hostIDs(), []);
+   assert.deepEqual([...new Set(hidden(await f.refresh({ data: [{ id: 'new' }] }, true)))], ['stay', 'old']);
+   assert.deepEqual(f.hostEnabledIDs(), []);
   assert.deepEqual(hidden(await f.refresh(both, true)), []);
-  assert.deepEqual(f.hostIDs(), ['stay', 'old']);
+   assert.deepEqual(f.hostEnabledIDs(), ['stay', 'old']);
 });

@@ -131,6 +131,10 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.deepEqual(setModelCalls, [["q", "other", undefined]]);
   assert.equal(posted.at(-1).payload.result, true);
 
+  await messageListener("embed-1", { type: "studio-request", id: "web", method: "hostCommand", input: { command: "web-tasks" } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(posted.some(m => m.payload?.type === "studio-host-command"));
+
   for (const invalid of [false, true]) {
     await messageListener("embed-1", { type: "studio-request", id: "r3", method: "rpc", input: { method: "catalog", input: { invalid } } });
     await new Promise((resolve) => setImmediate(resolve));

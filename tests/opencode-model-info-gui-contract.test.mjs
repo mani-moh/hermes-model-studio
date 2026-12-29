@@ -91,7 +91,7 @@ test('current OpenCode GUI entry registers the bounded catalog surfaces', () => 
     AddComposerPill(value) { registrations.pills.push(value); },
   };
   setup(ctx);
-  assert.deepEqual(registrations.commands.map(item => item.id), ['open']);
+  assert.deepEqual(registrations.commands.map(item => item.id), ['open', 'web-tasks']);
   assert.deepEqual(registrations.panels.map(item => item.id), ['catalog']);
   assert.deepEqual(registrations.pills.map(item => item.id), ['model-status']);
   const view = { Memo: (_key, _version, build) => build() };

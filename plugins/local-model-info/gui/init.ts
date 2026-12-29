@@ -413,6 +413,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!url || !session.id || !browser?.canOpen?.(session)) throw new Error("OpenCode cannot open an in-app browser pane for this session.");
         if (await browser.open(session, url) === false) throw new Error("OpenCode could not open the browser pane.");
         result = true;
+      } else if (method === "hostCommand") {
+        const command = String(message.input?.command || "");
+        if (command !== "web-tasks") throw new Error("Unknown Model Studio command.");
+        postEmbed(embed, { type: "studio-host-command", command: "set-tab", tab: "web tasks" });
+        result = true;
       } else if (method === "copy") {
         const system = safeService(ctx, "System");
         result = typeof system?.CopyText === "function" && system.CopyText(String(message.input?.text || "")) !== false;
@@ -1676,6 +1681,14 @@ module.exports = plugin.defineWindow((ctx) => {
     bind: "mod+shift+m",
     requiresSession: true,
     run: () => Layout?.OpenPanel?.("catalog"),
+  });
+  ctx.AddCommand({
+    id: "web-tasks",
+    title: "Open Web Tasks",
+    description: "Prepare reviewed prompts and inspect shared web-task replies",
+    keywords: "web tasks Gemini Muse prompt handoff",
+    requiresSession: true,
+    run: () => { if (embedID) postEmbed(embedID, { type: "studio-host-command", command: "set-tab", tab: "web tasks" }); else Layout?.OpenPanel?.("catalog"); },
   });
 
   ctx.AddPanel({

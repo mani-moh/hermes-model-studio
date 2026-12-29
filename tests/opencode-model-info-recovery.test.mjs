@@ -66,10 +66,13 @@ test('Web tasks keeps the prompt on the server until copy and shares only the se
   assert.ok(!calls.some(c => c.method === 'openWebApp' || c.method === 'copy'));
   await press('Copy prompt');
   assert.equal(calls.at(-1).input.text, task.prompt);
+  await press('Copy and open in OpenCode');
+  assert.equal(calls.at(-2).method, 'copy');
+  assert.equal(calls.at(-1).method, 'openWebPane');
   await press('Open in OpenCode');
   assert.equal(calls.at(-1).method, 'openWebPane');
   assert.equal(JSON.stringify(calls.at(-1).input), '{"site":"aistudio","sessionId":"s"}');
-  await press('Open Google AI Studio web ↗');
+  await press('Open Google AI Studio ↗');
   assert.equal(JSON.stringify(calls.at(-1).input), '{"site":"aistudio"}');
   const answer = '<script>untrusted</script>';
   await harness.input(fields('textarea')[1], answer);

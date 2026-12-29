@@ -91,6 +91,11 @@ export function WebTasksTab(props: Props) {
   });
 
   const copy = (text: string) => perform(async () => await props.request('copy', { text }) ? 'Copied.' : 'Select and copy the text manually.');
+  const copyAndOpen = (task: WebTask) => perform(async () => {
+    const copied = await props.request('copy', { text: task.prompt });
+    await props.request('openWebPane', { site: task.site, sessionId: props.sessionId });
+    return copied ? 'Prompt copied. Review it in the OpenCode browser pane and submit manually.' : 'Browser pane opened. Copy the reviewed prompt manually.';
+  });
   onMount(() => { void update('list'); });
 
   return <section class="ms-web-tasks" aria-label="Web tasks">
@@ -143,6 +148,7 @@ export function WebTasksTab(props: Props) {
             <button class="ms-btn" disabled={busy()} onClick={() => startDraft(task())}>Edit as new task</button>
             <button class="ms-btn" disabled={busy()} onClick={() => copy(task().prompt)}>Copy prompt</button>
             <Show when={app(task().site)?.url}>
+              <button class="ms-btn ms-btn-primary" disabled={busy()} onClick={() => copyAndOpen(task())}>Copy and open in OpenCode</button>
               <button class="ms-btn" disabled={busy()} onClick={() => perform(async () => {
                 await props.request('openWebPane', { site: task().site, sessionId: props.sessionId });
                 return 'Opened in the OpenCode browser pane. Nothing was submitted automatically.';
@@ -151,6 +157,7 @@ export function WebTasksTab(props: Props) {
                 await props.request('openWebApp', { site: task().site });
                 return 'Paste the reviewed prompt in the official app. Nothing was sent automatically.';
               })}>Open {app(task().site)?.label} ↗</button>
+              <a class="ms-btn" href={app(task().site)?.termsURL} target="_blank" rel="noreferrer">Terms</a>
             </Show>
           </div>
           <Show when={task().answer} fallback={<>
