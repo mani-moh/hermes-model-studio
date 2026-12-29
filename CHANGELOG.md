@@ -2,13 +2,17 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
-## 1.1.0 — in development
+## 1.1.0 — 2026-12-29
 
 - Native Hermes port with shared Studio interface, scoring, settings and private profile storage; progress and parity evidence are tracked in [HERMES_PORT.md](docs/HERMES_PORT.md).
 - Native favorites persistence across client surfaces and historical verification host attribution.
 - Removed automatic free-model verification, background queues and their settings. Manual verification and existing history remain available; legacy opt-in settings cannot restart automatic checks.
 - Separate Hermes package with standalone core, frontend, native backend and file checksums; published v1.0.0 artifacts remain immutable.
 - Closed reviewed generation deadline, Responses truncation, inspector-cancellation and HTTP 403 billing-classification regressions; aligned worker/bridge/UI deadlines and added deterministic regression coverage in PR #3. Installed acceptance remains tracked separately.
+- Added verified Codex CLI and ACP routing through selected Responses providers, including images, tool replay, cancellation, isolated ACP sessions, and provider-specific long-history handling.
+- Restored model metadata, context/output limits, endpoint preferences, pricing provenance, benchmark imports, comparison behavior, and the Intelligence Index alongside selected benchmarks.
+- Added project-scoped reviewed web tasks, bounded project context, OpenCode browser-pane handoff, and an opt-in loopback Gemini/Muse MCP receiver with approval and proposal review.
+- Published the current OpenCode GUI manifest, standalone ACP adapter, dependency notices, release hashes, and the offline project infographic.
 
 ## 1.0.0 — 2026-12-11
 
