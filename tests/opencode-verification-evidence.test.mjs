@@ -116,3 +116,30 @@ test('public evidence is opt-in, exact-host and credential-free',async t=>{
   assert.equal((await publicEvidence({host:'localhost'})).status,'unknown');assert.equal(count,0);
   assert.equal((await publicEvidence({host:'example.com'})).status,'unknown');assert.equal(count,1);
 });
+
+test('bound chat honors configured variant settings, checks tool arguments and rejects truncation',async t=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const m={providerID:'p',id:'m',package:'@opencode/ai/providers/openai-compatible',variants:[{id:'high',body:{reasoning_effort:'high'},headers:{'x-fixture':'active'}}]};
+  const p={id:'p',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'fixture'}};
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>({data:[m]})}},new AbortController().signal);
+  const model={id:'m',providerID:'p',variant:'high'};
+  const {routeFingerprint}=await svc.route(model);
+  const requests=[];
+  t.mock.method(global,'fetch',async(url,init)=>{
+    requests.push({url,headers:init.headers,body:JSON.parse(init.body)});
+    return Response.json({choices:[{finish_reason:requests.length===1?'tool_calls':'length',message:{tool_calls:[{function:{name:'record_answer',arguments:'{"answer":17}'}}]}}]});
+  });
+  const call=()=>svc.generate({model,prompt:'tool',verification:{probe:'tool',routeFingerprint}});
+  assert.equal((await call()).metrics.tool,true);
+  assert.equal(requests[0].headers['x-fixture'],'active');assert.equal(requests[0].body.max_tokens,256);
+  assert.equal((await call()).ok,false);
+  m.body={model:'other'};assert.equal((await call()).ok,false);assert.equal(requests.length,2);
+});
+
+test('store only projects supported fields, omitting probe text even inside nested evidence',async()=>{
+  const store=new StudioStore(undefined,parseOptions({}));
+  const ref=JSON.stringify(['p','m']);
+  const saved=await store.saveVerification(ref,{ccfp:{decision:'unknown',prompt:'private text',outcomes:[{id:'a',kind:'knowledge',passed:null,response:'private text'}]},
+    style:{decision:'failed',signals:{identitySample:'private text'},matches:[{raw:'private text'}]}});
+  assert.doesNotMatch(JSON.stringify(saved),/private text/);
+});
