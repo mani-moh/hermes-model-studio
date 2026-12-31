@@ -6,6 +6,27 @@ import {buildSync} from '../plugins/local-model-info/node_modules/esbuild/lib/ma
 import {StudioStore,parseOptions} from '../plugins/local-model-info/dist/server/storage.js';
 
 const claim = {id:'gpt-6.3-astra'};
+test('upstream manifest is consulted first, downloads only the fixed binary, rejects corrupt files',async t=>{
+  const {loadCurrentDetector}=service('detector');
+  const urls=[];
+  t.mock.method(global,'fetch',async(url,init)=>{
+    urls.push(url);assert.equal(init.credentials,'omit');
+    if(url==='https://lm.ikale.io/data/bundle.json')return Response.json({schema:'lmfpd-data-v1',detector_schema:'shared-detector-v2',built_at:'2026-12-30',models:[{id:claim.id,display_name:claim.id,family:'gpt',family_name:'GPT',response_count:108}],files:{'shared_detector.bin':{bytes:4,sha256:'a'.repeat(64),url:'https://not-trusted.example'}}});
+    return new Response('oops');
+  });
+  await assert.rejects(loadCurrentDetector());
+  assert.deepEqual(urls.slice(0,2),['https://lm.ikale.io/data/bundle.json','https://raw.githubusercontent.com/Ikaleio/dubias/main/data/shared_detector.bin']);
+  assert.ok(!urls.some(u=>u.includes('not-trusted')));
+});
+test('Deep includes all bundled dated and capability probes; context recall has one bounded dispatch',async()=>{
+  const d=cc.BUNDLED_CCFP_DATASET;
+  assert.equal(cc.selectCcfpProbes(d,true).length,1+d.knowledge.length+d.capability.length);
+  const {runAudit}=service('verificationAudit');
+  const options={model:{providerID:'p',id:claim.id},source:'manual',ref:'fixture',method:'context',signal:new AbortController().signal,
+    route:{routeFingerprint:'b'.repeat(64),endpoint:'responses',diagnostics:true},contextChars:50000,
+    client:{generateText:async input=>{assert.ok(input.prompt.length<=33000);return {ok:true,text:'wrong',metrics:{inputTokens:17000,completionTokens:1}}}},directory:'/'};
+  const row=await runAudit(options);assert.equal(row.audit.requests,1);assert.ok(row.audit.checks.some(c=>c.status==='fail'));
+});
 function service(name) {
   const {outputFiles}=buildSync({entryPoints:[`plugins/local-model-info/src/gui/services/${name}.ts`],bundle:true,platform:'node',format:'cjs',write:false});
   const module={exports:{}};
