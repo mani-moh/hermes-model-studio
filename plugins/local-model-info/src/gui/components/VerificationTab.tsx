@@ -1,6 +1,8 @@
-import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount, onCleanup, createEffect } from "solid-js";
+import {sleep} from '../services/detector.js';
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
+import { verificationVerdict } from '../../shared/verification.js';
 import { stringArray, styleMatches, verificationMatches } from "../../shared/verification-arrays.js";
 import type { VerificationMethod, VerificationRecord } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
@@ -17,6 +19,48 @@ export function VerificationTab(props: {
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
   const [confirmClear, setConfirmClear] = createSignal(false);
   const [loadedVerifs, setLoadedVerifs] = createSignal(false);
+  const [retain,setRetain] = createSignal(false);
+  const [contextChars,setContextChars] = createSignal(8192);
+  const [host,setHost] = createSignal('');
+  const [directory,setDirectory] = createSignal<Awaited<ReturnType<StudioClientState['publicEvidence']>>>();
+  const [looking,setLooking] = createSignal(false);
+  const [monitor,setMonitor] = createSignal(false);
+  const [intervalMinutes,setIntervalMinutes] = createSignal(60);
+  const active = () => props.screen.composer.model();
+  let monitoring:AbortController|undefined;
+  let target='';
+  const selection=()=>JSON.stringify([active()?.providerID,active()?.modelID,active()?.variant]);
+  createEffect(()=>{if(selection()!==target) monitoring?.abort();});
+  onCleanup(()=>monitoring?.abort());
+  async function monitorActive() {
+    const current=active();
+    if (!current || monitoring) return;
+    const model=props.store.catalog()?.models.find(m=>m.providerID===current.providerID && m.id===current.modelID);
+    if (!model) return;
+    target=selection();
+    monitoring=new AbortController();
+    const {signal}=monitoring;
+    const minutes=intervalMinutes();
+    setMonitor(true);
+    try {
+      let expectedRoute:string|undefined;
+      for(let i=0;i<3;i++) {
+        if(i) await sleep(minutes*60000,signal);
+        if(signal.aborted || selection()!==target) break;
+        const result=await props.store.verifyModel({...model,variant:current.variant},'manual','both',{signal,monitorMinutes:minutes,expectedRoute});
+        if(!result?.provenance?.route || result.decision==='failed' || result.evidence?.valid!==3) break;
+        expectedRoute=result.provenance.route;
+      }
+    } catch(err:any) { if(!signal.aborted) props.ctx.toast.show({variant:'error',title:'Monitoring stopped',description:err.message}); }
+    finally {monitoring=undefined;setMonitor(false);}
+  }
+  async function lookup(free:boolean) {
+    if (looking()) return;
+    setLooking(true); setDirectory(undefined);
+    try { setDirectory(await props.store.publicEvidence(free ? {free:true} : {host:host().trim()})); }
+    catch {setDirectory({status:'unknown',items:[]});}
+    finally {setLooking(false);}
+  }
   onMount(() => { void props.store.loadVerifications().finally(() => setLoadedVerifs(true)); });
 
   const records = createMemo(() =>
@@ -27,8 +71,8 @@ export function VerificationTab(props: {
     const list = records();
     return {
       total: list.length,
-      matched: list.filter((r) => r.label && r.mismatch === "match").length,
-      mismatch: list.filter((r) => r.mismatch === "mismatch").length,
+      matched: list.filter((r) => verificationVerdict(r).kind === 'exact').length,
+      mismatch: list.filter((r) => verificationVerdict(r).kind === 'mismatch').length,
       notModel: list.filter((r) => r.decision === "not_model").length,
       failed: list.filter((r) => r.decision === "failed").length,
     };
@@ -39,8 +83,8 @@ export function VerificationTab(props: {
     const f = statusFilter();
     return records().filter((r) => {
       if (q && !`${r.providerID} ${r.modelID} ${r.label ?? ""}`.toLowerCase().includes(q)) return false;
-      if (f === "matched" && !(r.label && r.mismatch !== "mismatch")) return false;
-      if (f === "mismatch" && r.mismatch !== "mismatch") return false;
+      if (f === "matched" && verificationVerdict(r).kind !== 'exact') return false;
+      if (f === "mismatch" && verificationVerdict(r).kind !== 'mismatch') return false;
       if (f === "not_model" && r.decision !== "not_model") return false;
       if (f === "failed" && r.decision !== "failed") return false;
       return true;
@@ -73,11 +117,22 @@ export function VerificationTab(props: {
         },
         "manual",
         method,
+        {retainSamples:retain(),contextChars:contextChars()},
       );
       if (rec) setSelectedRef(rec.ref);
     } catch (error: any) {
       props.ctx.toast.show({ variant: "error", title: "Check failed", description: error?.message ?? "Could not verify model." });
     }
+  }
+
+  async function rerun(rec: VerificationRecord, method:VerificationMethod) {
+    const catalog=props.store.catalog()?.models.find(m=>modelRef(m)===rec.ref);
+    try {
+      const result=await props.store.verifyModel({providerID:rec.providerID,id:rec.modelID,variant:rec.variant,
+        name:catalog?.name ?? rec.modelID,metadata:catalog?.metadata ?? null,
+        price:catalog?.price ?? {input:null,output:null,currency:null,source:'Unknown',unit:'per 1M tokens'}},'manual',method,{retainSamples:retain()});
+      if(result) setSelectedRef(result.ref);
+    } catch (e:any) { props.ctx.toast.show({variant:'error',title:'Verification unavailable',description:e.message}); }
   }
 
   async function enrollRecord(rec: VerificationRecord) {
@@ -106,7 +161,7 @@ export function VerificationTab(props: {
   }
 
   function exportJson() {
-    const json = JSON.stringify(records(), null, 2);
+    const json = JSON.stringify(records(), (key,value)=>key==='samples'?undefined:value, 2);
     const url = URL.createObjectURL(new Blob([json], { type: "application/json;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
@@ -119,11 +174,11 @@ export function VerificationTab(props: {
 
   return (
     <div class="ms-models-layout">
-      <div class="ms-pane-pad">
+      <div class="ms-pane-pad ms-verification-pane">
         <div class="ms-stats-row">
           <div class="ms-stat-box">
             <span class="ms-stat-val">{summary().total}</span>
-            <span class="ms-stat-lbl">Total verified</span>
+            <span class="ms-stat-lbl">Models checked</span>
           </div>
           <div class="ms-stat-box">
             <span class="ms-stat-val" style={{ color: "var(--ms-success-fg)" }}>{summary().matched}</span>
@@ -149,6 +204,38 @@ export function VerificationTab(props: {
           </div>
         </div>
 
+        <Show when={props.store.supportsAudits}>
+          <div class="ms-card ms-audit-controls">
+            <strong>{active() ? `${active()!.providerID}/${active()!.modelID}` : 'Select a model in the composer'}</strong>
+            <div class="ms-chip-wrap">
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('quick')}>Quick · 3</button>
+              <button class="ms-btn ms-btn-sm ms-btn-primary" onClick={()=>void verifyActiveModel('both')}>Standard · 12</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('deep')}>Deep · 50</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('dubias')}>Dubias · up to 5</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('style')}>Style · 6</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context')}>Context audit · 1</button>
+              <label>Padding characters <input type="number" min="1024" max="32000" value={contextChars()} onChange={e=>setContextChars(Math.min(32000,Math.max(1024,Number(e.currentTarget.value)||8192)))} /></label>
+            </div>
+            <small>Quick checks protocol and usage. Standard adds identity and capabilities. Deep repeats fingerprinting and checks the tokenizer, cache, schema, tools and an image. Counts are maximum requests.</small>
+            <label><input type="checkbox" checked={retain()} onChange={e=>setRetain(e.currentTarget.checked)}/> Save numeric samples on this server for resume and rescoring. Only the latest run keeps samples.</label>
+            <details><summary>Monitor consistency{monitor()?' · running':''}</summary>
+              <p>Run Standard three times on this route. Stops when you leave this tab, switch models, change routes or encounter a failed check. Numeric samples are discarded.</p>
+              <label>Minutes between runs <input type="number" min="15" max="1440" value={intervalMinutes()} disabled={monitor()} onChange={e=>setIntervalMinutes(Math.min(1440,Math.max(15,Number(e.currentTarget.value)||60)))}/></label>
+              <button class="ms-btn ms-btn-sm" disabled={!active() && !monitor()} onClick={()=>monitor()?monitoring?.abort():void monitorActive()}>{monitor()?'Stop monitoring':'Monitor · up to 36 requests'}</button>
+            </details>
+            <For each={Object.values(props.store.activeChecks).filter(Boolean)}>{p=><div role="status">{p.ref} · {p.stage} {p.samplesDone}/{p.samplesTotal} <button class="ms-btn ms-btn-sm" onClick={()=>props.store.cancelAudit(p.ref)}>Cancel check</button></div>}</For>
+            <details><summary>Public reports</summary>
+              <p>Look up a public hostname on Mozhenzhen. Only that hostname is shared. Reports can concern other models and never affect your local verdict.</p>
+              <div class="ms-chip-wrap"><input class="ms-input" aria-label="Public provider hostname" placeholder="api.12zx.net" value={host()} onInput={e=>{setHost(e.currentTarget.value);setDirectory(undefined);}} disabled={looking()}/>
+                <button class="ms-btn ms-btn-sm" disabled={!host()||looking()} onClick={()=>void lookup(false)}>Look up hostname</button>
+                <button class="ms-btn ms-btn-sm" disabled={looking()} onClick={()=>void lookup(true)}>Free relay directory</button>
+              </div>
+              <Show when={directory()?.status==='unknown'}>No exact public match or service unavailable.</Show>
+              <For each={directory()?.items}>{item=><p><strong>{item.title}</strong> · {item.detail} <button class="ms-btn ms-btn-sm" onClick={()=>void props.ctx.system.copy(item.url)}>Copy source URL</button></p>}</For>
+              <div class="ms-chip-wrap"><For each={Object.entries({Veridrop:'https://veridrop.app/leaderboard',ModelBank:'https://modelbank.ai/verify',Ztest:'https://ztest.ai/rankings/',Hvoy:'https://hvoy.ai/sites/',Facto:'https://factoapi.com/model-swap-check',CCTest:'https://cctest.ai/'})}>{([name,url])=><button class="ms-btn ms-btn-sm" onClick={()=>void props.ctx.system.copy(url)}>Copy {name} link</button>}</For></div>
+            </details>
+          </div>
+        </Show>
         <div class="ms-toolbar">
           <div class="ms-search-wrap">
             <input
@@ -180,9 +267,9 @@ export function VerificationTab(props: {
               </button>
             ))}
           </div>
-          <button type="button" class="ms-btn ms-btn-sm ms-btn-primary" onClick={() => void verifyActiveModel("both")}>
+          <Show when={!props.store.supportsAudits}><button type="button" class="ms-btn ms-btn-sm ms-btn-primary" onClick={() => void verifyActiveModel("both")}>
             Check active (Dubias + CCFP)
-          </button>
+          </button></Show>
           <button type="button" class="ms-btn ms-btn-sm" onClick={() => void verifyActiveModel("ccfp")}>
             CCFP only
           </button>
@@ -219,7 +306,7 @@ export function VerificationTab(props: {
             <thead>
               <tr>
                 <th scope="col" style={{ width: "26%" }}>Advertised Model</th>
-                <th scope="col" style={{ width: "24%" }}>Dubias (83-model RNG)</th>
+                <th scope="col" style={{ width: "24%" }}>Identity evidence</th>
                 <th scope="col" style={{ width: "22%" }}>CCFingerprint (Cap / Cutoff)</th>
                 <th scope="col" style={{ width: "8%" }}>Tier</th>
                 <th scope="col" style={{ width: "10%" }}>Checked</th>
@@ -262,6 +349,7 @@ export function VerificationTab(props: {
                         <td>
                           <div style={{ display: "flex", "flex-direction": "column", gap: "3px" }}>
                             <VerificationBadge record={rec} progress={prog()} />
+                            <Show when={rec.label}><small>Closest: {rec.label}{rec.probability == null ? '' : ` · ${Math.round(rec.probability*100)}%`}</small></Show>
                             <Show when={rec.errorMessage && (rec.decision === "failed" || rec.decision === "unscorable" || rec.errorStage)}>
                               <span
                                 style={{
@@ -302,24 +390,7 @@ export function VerificationTab(props: {
                             type="button"
                             class="ms-btn ms-btn-sm"
                             disabled={Boolean(prog())}
-                            onClick={() => {
-                              const catModel = props.store
-                                .catalog()
-                                ?.models.find((m) => modelRef(m) === rec.ref);
-                              void props.store
-                                .verifyModel(
-                                  catModel ?? {
-                                    providerID: rec.providerID,
-                                    id: rec.modelID,
-                                    name: rec.modelID,
-                                    price: { input: rec.free ? 0 : null, output: rec.free ? 0 : null, currency: null, source: "Catalog", unit: "per 1M tokens" },
-                                    metadata: null,
-                                  },
-                                  "manual",
-                                  "both",
-                                )
-                                .catch(() => {});
-                            }}
+                            onClick={() => void rerun(rec,'both')}
                           >
                             {prog() ? "…" : "Re-check"}
                           </button>
@@ -349,6 +420,26 @@ export function VerificationTab(props: {
               </button>
             </div>
             <div class="ms-drawer-body">
+              <VerificationBadge record={rec()} />
+              <Show when={rec().audit}>{a=><div class="ms-card ms-audit-controls">
+                <strong>{a().mode==='both'?'Standard':a().mode} · {a().requests} requests</strong>
+                <span>{a().endpoint} · {a().credentialLabel} · {rec().variant ?? 'default effort'}</span>
+                <span>Reported tokens: {a().inputTokens ?? '—'} in / {a().outputTokens ?? '—'} out</span>
+                <For each={a().checks}>{c=><div><strong>{c.name} · {c.status}</strong> {c.detail}</div>}</For>
+              </div>}</Show>
+              <Show when={rec().evidence}>{e=><div class="ms-card ms-audit-controls">
+                <strong>Dubias · {e().bankSize} references · {e().bankDate.slice(0,10)} {rec().staleDetector?'(fallback)':''}</strong>
+                <span>{e().valid}/3 valid samples · {e().covered?'Advertised reference present':'Reference unavailable'}</span>
+                <small>SHA-256 {e().sha256}</small>
+                <Show when={e().secondLabel}>Round two: {e().secondLabel} ({Math.round((e().secondProbability ?? 0)*100)}%)</Show>
+                <Show when={e().samples?.length && props.store.supportsAudits}>
+                  <button class="ms-btn ms-btn-sm" onClick={()=>void rerun(rec(),'rescore')}>Rescore · no inference</button>
+                  <Show when={e().valid<3}><button class="ms-btn ms-btn-sm" onClick={()=>void rerun(rec(),'resume')}>Resume missing samples</button></Show>
+                </Show>
+              </div>}</Show>
+              <Show when={rec().ccfp?.outcomes?.length}><details><summary>Capability and knowledge results</summary>
+                <For each={rec().ccfp?.outcomes}>{p=><div>{p.id}: {p.passed==null?'unscored':p.passed?'pass':'fail'}</div>}</For>
+              </details></Show>
               <Show when={rec().errorMessage || rec().errorStage}>
                 <div class={rec().decision === "failed" ? "ms-alert ms-alert-danger" : "ms-alert ms-alert-warn"}>
                   <strong>{rec().decision === "failed" ? "Check failed: " : "Note: "}</strong>
@@ -364,7 +455,7 @@ export function VerificationTab(props: {
                   when={rec().ccfp}
                   fallback={
                     <div style={{ color: "var(--ms-muted)", "font-size": "12px" }}>
-                      Not run yet. Click “Re-check” to run CCFingerprint (47-model Dec 2026 database) + Dubias.
+                      Click “Re-check” to run CCFingerprint and Dubias.
                     </div>
                   }
                 >
@@ -384,9 +475,9 @@ export function VerificationTab(props: {
                         </span>
                       </div>
                       <div class="ms-kv" style={{ "font-size": "11.5px" }}>
-                        <span class="ms-kv-k">Knowledge cutoff</span>
+                        <span class="ms-kv-k">Latest correct dated answer</span>
                         <span class="ms-kv-v">
-                          {cf().estimatedCutoff ? `≥ ${cf().estimatedCutoff}` : `${cf().knowledgePassed}/${cf().knowledgeTotal} dated`}
+                          {cf().estimatedCutoff ?? `${cf().knowledgePassed}/${cf().knowledgeTotal} dated`}
                         </span>
                       </div>
                       <Show when={cf().declaredIdentity}>
@@ -411,7 +502,7 @@ export function VerificationTab(props: {
                 </div>
                 <Show
                   when={rec().style}
-                  fallback={<div style={{ color: "var(--ms-muted)", "font-size": "12px" }}>Not run yet. Click “Re-check” to run both Dubias and Style Classifier side-by-side.</div>}
+                  fallback={<div style={{ color: "var(--ms-muted)", "font-size": "12px" }}>No style check in this record.</div>}
                 >
                   {(st) => (
                     <>
@@ -476,13 +567,13 @@ export function VerificationTab(props: {
                           <div class="ms-prob-row">
                             <div class="ms-prob-label">
                               <span>{m.label}</span>
-                              <strong>{pct.toFixed(1)}%</strong>
+                              <strong>{m.probability == null ? 'Rank only' : `${pct.toFixed(1)}%`}</strong>
                             </div>
                             <div class="ms-prob-track">
                               <div
                                 class="ms-prob-fill"
-                                data-top={idx() === 0 && rec().mismatch !== "mismatch" ? "true" : undefined}
-                                data-mismatch={idx() === 0 && rec().mismatch === "mismatch" ? "true" : undefined}
+                                data-top={idx() === 0 && verificationVerdict(rec()).kind === 'exact' ? "true" : undefined}
+                                data-mismatch={idx() === 0 && verificationVerdict(rec()).kind === 'mismatch' ? "true" : undefined}
                                 style={{ width: `${Math.max(2, Math.min(100, pct))}%` }}
                               />
                             </div>
@@ -501,7 +592,7 @@ export function VerificationTab(props: {
                       <div class="ms-kv" style={{ "font-size": "11.5px" }}>
                         <span class="ms-kv-k">{new Date(h.checkedAt).toLocaleString()}</span>
                         <span class="ms-kv-v">
-                          {h.label ? `${h.label} (${Math.round((h.probability ?? 0) * 100)}%)` : h.decision ?? "—"}
+                          {h.label ? `${h.label} (${h.probability == null ? 'rank only' : `${Math.round(h.probability*100)}%`})` : h.decision ?? h.audit?.mode ?? "—"}
                         </span>
                       </div>
                     )}

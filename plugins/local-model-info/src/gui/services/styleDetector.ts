@@ -6,31 +6,9 @@ import {
   type StyleTemplate,
 } from "../../shared/style-classifier.js";
 import type { CheckProgress } from "../../shared/types.js";
-import { extractFailureReason, isVariantRejection, resolveGenerateText } from "./detector.js";
+import { extractFailureReason, resolveGenerateText, sleep } from "./detector.js";
 
-const STYLE_TIMEOUT_MS = 120_000;
-
-function isTransientStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener?.("abort", onAbort, { once: true });
-  });
-}
+const STYLE_TIMEOUT_MS = 6 * 150_000;
 
 export async function runStyleCheck(options: {
   readonly session: { readonly directory: string; readonly server: { readonly client: any } };
@@ -53,39 +31,17 @@ export async function runStyleCheck(options: {
   }, STYLE_TIMEOUT_MS);
 
   const generateText = resolveGenerateText(session);
-  let useMinimalVariant = !model.variant;
   let doneCount = 0;
-
   const callProbe = async (prompt: string): Promise<string> => {
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      if (signal.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-      const activeModel = useMinimalVariant
-        ? { providerID: model.providerID, id: model.id, variant: "minimal" }
-        : model;
-      const res = await generateText(
-        { prompt, model: activeModel },
-        { location: { directory: session.directory }, signal },
-      );
-      if (res?.ok) {
-        return typeof res.text === "string" ? res.text.trim() : "";
-      }
-      const err: any = new Error("Style probe failed");
-      if (Number.isFinite(res?.error?.status)) err.status = res.error.status;
-      if (Number.isFinite(res?.error?.causeStatus)) err.causeStatus = res.error.causeStatus;
-      if (res?.error?.hint) err.hint = res.error.hint;
-      if (res?.error?.detail) err.detail = res.error.detail;
-      if (useMinimalVariant && isVariantRejection(err)) {
-        useMinimalVariant = false;
-        continue;
-      }
-      const status = Number(err.status ?? err.causeStatus ?? 0);
-      if (attempt < 2 && isTransientStatus(status)) {
-        await sleep(1200 * (attempt + 1), signal);
-        continue;
-      }
-      throw err;
+    signal.throwIfAborted();
+    const { providerID, id, variant } = model;
+    let res = await generateText({ prompt, model:{providerID,id,variant} }, {location:{directory:session.directory},signal});
+    if (res?.error?.status === 503) {
+      await sleep(1200,signal);
+      res = await generateText({prompt,model:{providerID,id,variant}}, {location:{directory:session.directory},signal});
     }
-    return "";
+    if (!res?.ok) throw Object.assign(new Error("Probe failed"),res?.error);
+    return typeof res.text === "string" ? res.text.trim() : "";
   };
 
   try {
@@ -101,32 +57,26 @@ export async function runStyleCheck(options: {
     const responses: StyleProbeResponses = {};
     const errors: string[] = [];
     const queue = [...STYLE_PROBES];
-    const concurrency = 2;
-
-    await Promise.all(
-      Array.from({ length: concurrency }, async () => {
-        while (queue.length && !signal.aborted) {
-          const probe = queue.shift()!;
-          try {
-            const text = await callProbe(probe.prompt);
-            if (text) responses[probe.id] = text;
-            else errors.push(`${probe.id}: empty`);
-          } catch (err: any) {
-            errors.push(`${probe.id}: ${extractFailureReason(err, "model")}`);
-          } finally {
-            doneCount++;
-            options.onProgress?.({
-              ref,
-              method: "style",
-              stage: "sampling",
-              samplesDone: doneCount,
-              samplesTotal: STYLE_PROBES.length,
-              startedAt,
-            });
-          }
-        }
-      }),
-    );
+    for (const probe of queue) {
+      try {
+        const text = await callProbe(probe.prompt);
+        if (text) responses[probe.id] = text;
+        else errors.push(`${probe.id}: empty`);
+      } catch (err: any) {
+        errors.push(`${probe.id}: ${extractFailureReason(err, "model")}`);
+        break;
+      } finally {
+        doneCount++;
+        options.onProgress?.({
+          ref,
+          method: "style",
+          stage: "sampling",
+          samplesDone: doneCount,
+          samplesTotal: STYLE_PROBES.length,
+          startedAt,
+        });
+      }
+    }
 
     if (timedOut) {
       throw Object.assign(new Error("Style check timed out"), { checkTimeout: true, checkStage: "model" });

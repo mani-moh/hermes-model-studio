@@ -159,6 +159,7 @@ export function verificationVerdict(record: VerificationRecord) {
   if (!evidence?.covered || evidence.valid !== 3 || record.staleDetector || decision === "partial" || !matches?.[0] ||
       !/^[a-f0-9]{64}$/.test(evidence.sha256) || !Number.isFinite(Date.parse(evidence.bankDate)) || !evidence.bankSize) return verdict("insufficient");
   const top = matches[0];
+  if (!record.modelID || typeof top.label !== 'string' || typeof top.model !== 'string' || evidence.rescored) return verdict('insufficient');
   const classification = classifyVerificationMismatch({id:record.modelID}, top, decision);
   const second = evidence.secondLabel;
   if (second && second !== top.label) return verdict("inconsistent");
@@ -166,13 +167,14 @@ export function verificationVerdict(record: VerificationRecord) {
   const repeated = second === top.label && (evidence.secondProbability ?? 0) >= .8;
   const strong = (top.probability ?? 0) >= .8;
   if (classification === "mismatch") return verdict(repeated && strong ? "mismatch" : "insufficient");
+  if (classification === 'family' && repeated && strong && ccfp?.decision === 'degraded') return verdict('downgrade');
   if (ccfp?.decision === "degraded" || ccfp?.decision === "mismatch") return verdict("degraded");
   if (classification === "family") {
     if (top.label.includes("/") || normalizedSlug(matches[1]?.model) === normalizedSlug(record.modelID)) return verdict("ambiguous");
-    return verdict(repeated && strong ? "downgrade" : "family");
+    return verdict("family");
   }
-  if (!strong || (second && !repeated) || record.audit?.checks.some(c => c.status === "fail")) return verdict("ambiguous");
-  if (evidence.rescored || ccfp?.decision === "failed" || ccfp?.decision === "unknown") return verdict("family");
+  if (!strong || (second && !repeated) || (Array.isArray(record.audit?.checks) && record.audit.checks.some(c => c?.status === "fail"))) return verdict("ambiguous");
+  if (ccfp?.decision === "failed" || ccfp?.decision === "unknown") return verdict("family");
   const complete = ccfp?.decision === "match" && ccfp.probesAnswered === ccfp.probesTotal && ccfp.probesTotal >= 8 &&
     ccfp.capabilityPassed >= 3 && ccfp.knowledgePassed >= 2 && !!ccfp.claimedIdentity && ccfp.claimedIdentity === ccfp.declaredIdentity;
   return verdict(record.provenance?.route && (repeated || complete) ? "exact" : "family");
@@ -182,9 +184,9 @@ export function verificationVerdict(record: VerificationRecord) {
 export function verificationBudget(method: VerificationMethod, contextChars = 8192) {
   const chars = Math.min(32000, Math.max(1024, Math.trunc(contextChars) || 8192));
   const [requests, inputTokens, outputTokens] = ({
-    quick: [3, 1200, 4800], both: [12, 3500, 20500], deep: [50, 16000, 47000],
+    quick: [3, 300, 768], both: [12, 3500, 16640], deep: [50, 16000, 45056],
     context: [1, Math.ceil(chars / 2) + 100, 256], rescore: [0,0,0], resume: [4,2400,16384],
-    dubias: [5,3000,20480], style: [8,3000,4096], ccfp: [10,1800,5120],
+    dubias: [5,3000,20480], style: [6,3000,3072], ccfp: [8,1800,4096],
   } as const)[method];
   return {requests, inputTokens, outputTokens};
 }

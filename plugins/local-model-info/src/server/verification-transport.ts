@@ -6,7 +6,8 @@ import {checkBaseURL} from './secure.js';
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const blue = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdNvJ8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ2oPcf88OIhvJ6vAAAAAElFTkSuQmCC';
 const schema = {type:'object',properties:{answer:{type:'integer'}},required:['answer'],additionalProperties:false};
-const failure = (hint:string, status?:number) => ({ok:false as const,error:{hint,status}});
+const failure = (hint:string, status?:number, retryAfterMs?:number) => ({ok:false as const,error:{hint,
+  ...(status == null ? {} : {status}), ...(retryAfterMs == null ? {} : {retryAfterMs})}});
 const count = (n:unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 
 export async function boundedText(response:Response, limit=2_000_000) {
@@ -54,7 +55,7 @@ function decode(raw:string, responses:boolean, model:string, probe:string) {
   if (!completed || (!text && !toolName)) return failure('incomplete');
   let tool = false;
   if (probe === 'tool' && toolName === 'record_answer') {
-    try { tool = JSON.parse(args).answer === 17; } catch { /* malformed call */ }
+    try { const obj = JSON.parse(args); tool = obj.answer === 17 && Object.keys(obj).length === 1; } catch { /* malformed call */ }
   }
   return {ok:true as const,text,metrics:{tool,modelMatches:reported ? reported === model : undefined,
     inputTokens:count(usage?.input_tokens ?? usage?.prompt_tokens),completionTokens:count(usage?.output_tokens ?? usage?.completion_tokens),
@@ -65,7 +66,8 @@ function decode(raw:string, responses:boolean, model:string, probe:string) {
 type Target = {providerID:string; id?:string; modelID?:string; variant?:string};
 type Request = {model:Target; prompt:string; verification?:{routeFingerprint:string; probe:string; requestID?:string};maxOutputTokens?:number};
 // Serialize across locations as a provider's quota can be shared by several projects.
-let tail = Promise.resolve();
+const tails = new Map<string,Promise<void>>();
+const cooldown = new Map<string,number>();
 export function verificationTransport(ctx:any, lifetime:AbortSignal) {
   const pending = new Map<string,AbortController>();
   async function resolve(target:Target) {
@@ -82,14 +84,17 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     const pkg = m.package ?? p.package;
     const protocol = packageProtocol(pkg);
     const base = settings.baseURL;
-    const headers = {...settings.headers,...m.headers};
+    const overlay = variant ? m.variants?.find((v:any)=>v.id===variant) : undefined;
+    const headers = {...settings.headers,...m.headers,...overlay?.headers};
+    const body = {...settings.body,...m.body,...overlay?.body};
+    const safeBody = Object.keys(body).every(k=>['reasoning','reasoning_effort','temperature','top_p','verbosity'].includes(k));
     const direct = (protocol === 'responses' || protocol === 'chat-completions') && typeof base === 'string' && checkBaseURL(base).ok &&
-      !/[?#]/.test(base) && key && !Object.keys(headers).some(k=>/^(authorization|cookie|host|proxy-authorization)$/i.test(k)) &&
-      (!variant || /^(none|minimal|low|medium|high|xhigh|max)$/.test(variant)) && !m.options?.baseURL && !m.options?.apiKey;
+      !/[?#]/.test(base) && key && safeBody && !Object.keys(headers).some(k=>/^(authorization|cookie|host|proxy-authorization|content-length|transfer-encoding)$/i.test(k)) &&
+      (!variant || overlay?.body || /^(none|minimal|low|medium|high|xhigh|max)$/.test(variant)) && !m.options?.baseURL && !m.options?.apiKey;
     const endpoint = direct ? protocol : 'host';
     const model = m.modelID || id;
-    const routeFingerprint = digest([providerID,id,model,variant,pkg,endpoint,base,connection?.id,connection?.name,key,headers,m.options,m.variants,settings]);
-    return {base,key,headers,model,info:{ok:true as const,endpoint,routeFingerprint,diagnostics:!!direct,
+    const routeFingerprint = digest([providerID,id,model,variant,pkg,endpoint,base,connection?.id,connection?.name,key,headers,body,m.options,m.variants,settings]);
+    return {base,key,headers,body,model,info:{ok:true as const,endpoint,routeFingerprint,diagnostics:!!direct,
       credentialLabel:key ? `key ${digest([providerID,key]).slice(0,8)}` : 'host'}};
   }
   async function route(target:Target) {
@@ -102,9 +107,11 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     const {info,base,model,key,headers} = selected;
     if (binding && info.routeFingerprint !== binding.routeFingerprint) return failure('route_changed');
     signal.throwIfAborted();
+    const remaining = (cooldown.get(target.providerID) ?? 0) - Date.now();
+    if (remaining > 0) return failure('rate_limited',429,remaining);
     const cap = binding ? (probe === 'fingerprint' ? 4096 : ['capability','style'].includes(probe) ? 512 : 256) : Math.min(32,input.maxOutputTokens ?? 12);
     if (!info.diagnostics) {
-      if (!binding || !['fingerprint','capability','style','protocol'].includes(probe)) return failure('unsupported');
+      if (!['quickTest','fingerprint','capability','style','protocol'].includes(probe)) return failure('unsupported');
       const generate = ctx.experimental?.generate?.text ?? ctx.generate?.text;
       if (!generate) return failure('unsupported');
       const result = await generate({model:target,prompt,system:'Follow the user request directly.',maxOutputTokens:cap},{signal});
@@ -117,7 +124,8 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     const messages = [{role:'user',content}];
     const body:any = responses ? {model,input:messages,store:false,stream:true,max_output_tokens:cap,instructions:'Follow the user request directly.'} :
       {model,messages,stream:false,max_tokens:cap};
-    if (target.variant) Object.assign(body,responses ? {reasoning:{effort:target.variant}} : {reasoning_effort:target.variant});
+    if (target.variant && !selected.body.reasoning && !selected.body.reasoning_effort) Object.assign(body,responses ? {reasoning:{effort:target.variant}} : {reasoning_effort:target.variant});
+    Object.assign(body, selected.body);
     if (probe === 'tool') {
       const fn = {name:'record_answer',parameters:schema,strict:true};
       body.tools = [responses ? {type:'function',...fn} : {type:'function',function:fn}];
@@ -134,12 +142,22 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
       redirect:'error',credentials:'omit',signal});
     if (!response.ok) {
       await response.body?.cancel();
-      return failure(response.status === 429 ? 'rate_limited' : response.status === 402 ? 'billing_required' : [401,403].includes(response.status) ? 'auth_failed' : 'provider_error',response.status);
+      if (response.status === 429) {
+        const retry = response.headers.get('retry-after') ?? '';
+        const ms = /^\d+$/.test(retry) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
+        const wait = Number.isFinite(ms) && ms > 0 ? ms : 30000;
+        cooldown.set(target.providerID,Date.now()+wait);
+        return failure('rate_limited',429,wait);
+      }
+      return failure(response.status === 402 ? 'billing_required' : [401,403].includes(response.status) ? 'auth_failed' : 'provider_error',response.status);
     }
     const result = decode(await boundedText(response),responses,model,probe);
     if (!result.ok) return result;
     const elapsedMs = Math.max(1,Date.now()-started);
-    return {...result,metrics:{...result.metrics,elapsedMs,tokenCountSource:'provider',tokensPerSecond:result.metrics.completionTokens == null ? undefined : result.metrics.completionTokens*1000/elapsedMs}};
+    // OpenCode validates every value before JSON serialization, including absent optional fields.
+    const reported = Object.fromEntries(Object.entries(result.metrics).filter(([,value])=>value!==undefined));
+    return {...result,metrics:{...reported,elapsedMs,tokenCountSource:'provider',
+      ...(result.metrics.completionTokens == null ? {} : {tokensPerSecond:result.metrics.completionTokens*1000/elapsedMs})}};
   }
   function generate(input:Request, parent?:AbortSignal) {
     const id = input.verification?.requestID;
@@ -147,9 +165,14 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     if (id && pending.has(id)) return Promise.resolve(failure('duplicate'));
     if (id) pending.set(id,controller);
     const signal = AbortSignal.any([lifetime,controller.signal,AbortSignal.timeout(150000),...(parent?[parent]:[])]);
-    const job = tail.then(()=>dispatch(input,signal)).catch(()=>failure(signal.aborted?'timeout':'transport'))
+    const provider = input.model.providerID;
+    const job = (tails.get(provider) ?? Promise.resolve()).then(()=>dispatch(input,signal)).catch((err)=>{
+      const status = err?.status ?? err?.statusCode ?? err?.reason?.http?.status;
+      return failure(signal.aborted?'timeout':status===429?'rate_limited':'transport',Number.isInteger(status)?status:undefined);
+    })
       .finally(()=>{if(id) pending.delete(id);});
-    tail = job.then(()=>{});
+    const tail = job.then(()=>{if(tails.get(provider)===tail) tails.delete(provider);});
+    tails.set(provider,tail);
     return job;
   }
   return {route,generate,cancel:(id:string)=>{pending.get(id)?.abort();return {ok:true};}};

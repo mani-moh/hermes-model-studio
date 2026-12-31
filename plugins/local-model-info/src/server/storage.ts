@@ -315,6 +315,19 @@ function audit(raw: any): VerificationRecord['audit'] {
       .map((c:any) => ({name:c.name.slice(0,48),status:c.status,detail:c.detail.slice(0,180)}))};
 }
 
+function scalarFields(raw: Record<string,unknown>, fields:string) {
+  const out:Record<string,unknown> = {};
+  for (const field of fields.split(' ')) {
+    const value = raw[field];
+    if (typeof value === 'string') out[field] = value.slice(0,240);
+    else if (value === null || typeof value === 'boolean' || Number.isFinite(value)) out[field] = value;
+  }
+  return out;
+}
+function styleSignals(raw:unknown) {
+  return scalarFields(isRecord(raw) ? raw : {},'jsonRawValid jsonFenced usesLatex usesCodeFence usesTypeHints claimedFamily');
+}
+
 function normalizeVerificationEntry(ref: string, raw: unknown): VerificationRecord | null {
   if (!isRecord(raw)) return null;
   let providerID = typeof raw.providerID === "string" ? raw.providerID : "";
@@ -349,7 +362,8 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
         .filter((h): h is Record<string, unknown> => isRecord(h) && typeof h.checkedAt === "number")
         .slice(0, HISTORY_LIMIT)
         .map((h) => ({
-          evidence:evidence(h.evidence), audit:audit(h.audit),
+          ...(evidence(h.evidence) ? {evidence:evidence(h.evidence)} : {}),
+          ...(audit(h.audit) ? {audit:audit(h.audit)} : {}),
           ...(provenance(h.provenance) ? { provenance: provenance(h.provenance) } : {}),
           checkedAt: h.checkedAt as number,
           label: typeof h.label === "string" ? h.label : null,
@@ -369,10 +383,19 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
   const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : (label ? { label, model: label, probability } : null);
   const bank = evidence(raw.evidence, true);
   const mismatch = classifyVerificationMismatch({ id: modelID }, topMatch, decision, bank?.covered);
-  const ccfp = isRecord(raw.ccfp) && typeof raw.ccfp.decision === "string"
-    ? ({ ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) } as unknown as VerificationRecord["ccfp"])
-    : undefined;
-  const style = isRecord(raw.style) && typeof raw.style.decision === "string" ? (raw.style as unknown as StyleClassificationResult) : undefined;
+  const cf = isRecord(raw.ccfp) ? raw.ccfp : undefined;
+  const st = isRecord(raw.style) ? raw.style : undefined;
+  const ccfp = cf && typeof cf.decision === 'string' ? {
+    ...scalarFields(cf, 'decision datasetVersion datasetUpdated claimedIdentity declaredIdentity estimatedCutoff capabilityScore capabilityPassed capabilityTotal knowledgePassed knowledgeTotal probesAnswered probesTotal durationMs checkedAt errorMessage'),
+    reasons:stringArray(cf.reasons).slice(0,12).map(r=>r.slice(0,240)),
+    outcomes:Array.isArray(cf.outcomes) ? cf.outcomes.filter(isRecord).slice(0,50).map(v=>scalarFields(v,'id kind passed date tier')) : [],
+  } as unknown as VerificationRecord['ccfp'] : undefined;
+  const style = st && typeof st.decision === 'string' ? {
+    ...scalarFields(st,'probeVersion decision topModel topDisplayName topSimilarity topProbability claimedSimilarity claimedInBank margin probesAnswered probesTotal durationMs checkedAt errorMessage'),
+    matches:Array.isArray(st.matches) ? st.matches.filter(isRecord).slice(0,10).map(v=>scalarFields(v,'id displayName family similarity probability providerSource')) : [],
+    signals:styleSignals(st.signals),
+    vector:Array.isArray(st.vector) && st.vector.length===STYLE_VECTOR_DIM && st.vector.every(Number.isFinite) ? st.vector : [],
+  } as unknown as StyleClassificationResult : undefined;
 
   return {
     ref,
@@ -416,7 +439,7 @@ function normalizeStyleTemplate(raw: unknown): StyleTemplate | null {
     vector: raw.vector as number[],
     ...(typeof raw.intraSim === "number" && Number.isFinite(raw.intraSim) ? { intraSim: raw.intraSim } : { intraSim: null }),
     capturedAt: typeof raw.capturedAt === "number" && Number.isFinite(raw.capturedAt) ? raw.capturedAt : Date.now(),
-    ...(isRecord(raw.signals) ? { signals: raw.signals as unknown as StyleTemplate["signals"] } : {}),
+    ...(isRecord(raw.signals) ? { signals: styleSignals(raw.signals) as unknown as StyleTemplate["signals"] } : {}),
   };
 }
 
@@ -715,7 +738,8 @@ export class StudioStore {
 
       const prevHistory = prev?.history ?? [];
       const newHistItem: VerificationHistoryEntry = {
-        evidence:evidence(normalized.evidence), audit:normalized.audit,
+        ...(normalized.evidence ? {evidence:evidence(normalized.evidence)} : {}),
+        ...(normalized.audit ? {audit:normalized.audit} : {}),
         ...(normalized.provenance ? { provenance: normalized.provenance } : {}),
         checkedAt: normalized.checkedAt,
         label: normalized.label,

@@ -107,7 +107,7 @@ function bridge() {
   function request(method: string, input: any = {}): Promise<any> {
     const id = `studio-${++next}`;
     return new Promise((resolve, reject) => {
-      const catalogChunks = method === "rpc" && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method);
+      const catalogChunks = method === "rpc" && ["catalog", "analysis", "quickTestList", "verificationList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method);
       pending.set(id, { resolve, reject, catalog: catalogChunks ? "" : undefined });
       post({ type: "studio-request", id, method, input, catalogChunks });
       // Catalog/provider RPC can take well over 15s on a cold server cache
@@ -184,6 +184,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
     server: {
       id: host.serverId,
       client: {
+        confirmAudit:(options:any)=>io.request('confirm',options).catch(()=>false),
         rpc() {
           return new Proxy({}, {
             get: (_target, method: string) => async (input: any = {}) => {

@@ -10,14 +10,14 @@ const script = JSON.parse(source.split('EMBED_SCRIPT = ')[1].trim().slice(0, -1)
 const compact = { compact: 1, dictionaries: { providers: ['p'] }, columns: { id: ['atlas'], provider: [0] } };
 
 // Exercise the shipped Solid bundle and message bridge, without a live server or WebView.
-async function studio(catalog, records = {}, chunked = false, globals = {}) {
+async function studio(catalog, records = {}, chunked = false, globals = {}, model) {
   const document = createDocument();
   document.head = document.createElement('head');
   document.getElementById = () => null;
   const window = document.createElement('window');
   window.document = document;
   window.setTimeout = () => 0;
-  window.__MODEL_STUDIO_HOST__ = { sessionId: 's', serverId: 'srv', directory: '/fixture' };
+  window.__MODEL_STUDIO_HOST__ = { sessionId: 's', serverId: 'srv', directory: '/fixture', model };
   const calls = [];
   const results = {
     catalog, settingsGet: {}, analysis: { status: 'Not connected', models: [] },
@@ -25,7 +25,8 @@ async function studio(catalog, records = {}, chunked = false, globals = {}) {
   };
   window.opencode = { postMessage(request) {
     calls.push(request);
-    const result = request.method === 'rpc' ? results[request.input.method] : true;
+    const handler = request.method === 'rpc' ? results[request.input.method] : results[request.method] ?? true;
+    const result = typeof handler === 'function' ? handler(request.input.input) : handler;
     if (chunked && request.catalogChunks) {
       const json = JSON.stringify({ output: result });
       for (let offset = 0; offset < json.length; offset += 8192) {
@@ -57,6 +58,27 @@ test('verification exposes bounded modes, keeps paid probes and public lookup id
   assert.match(h.body.textContent,/Context audit/);
   assert.match(h.body.textContent,/Public reports/);
   assert.ok(!h.calls.some(x=>['generateText','publicEvidence'].includes(x.input?.method)));
+});
+
+test('embedded Quick confirms first, preserves selected effort, then saves one bounded result', async () => {
+  const h=await studio(compact,{},false,{}, {providerID:'p',modelID:'atlas',variant:'high'});
+  const routeFingerprint='a'.repeat(64);
+  let saved;
+  Object.assign(h.results,{verificationRoute:{ok:true,endpoint:'responses',diagnostics:true,credentialLabel:'key 1234abcd',routeFingerprint},
+    generateText:{ok:true,text:'OK',metrics:{inputTokens:10,completionTokens:1}},confirm:false,
+    verificationSave:({entry})=>{saved=entry;return {ok:true,record:entry}}});
+  await click(elements(h.body).find(n=>n.localName==='button' && /^Verification/.test(n.textContent)));
+  const probes=()=>h.calls.filter(x=>x.input?.method==='generateText');
+  await h.press('Quick · 3');
+  assert.equal(probes().length,0);assert.equal(saved,undefined);
+  assert.match(h.calls.find(c=>c.method==='confirm').input.description,/3 requests/);
+  h.results.confirm=true;
+  await h.press('Quick · 3');
+  await harness.until(()=>saved);
+  assert.equal(probes().length,3);
+  assert.ok(probes().every(x=>x.input.input.model.variant==='high' && x.input.input.verification.routeFingerprint===routeFingerprint));
+  assert.equal(saved.audit.inputTokens,30);assert.equal(saved.label,null);
+  assert.match(h.body.textContent,/Monitor/);
 });
 
 test('Web tasks keeps the prompt on the server until copy and shares only the selected reply', async () => {
@@ -253,7 +275,8 @@ test('legacy records without reasons and compact rows without variants still ren
   const records = { '["p","atlas"]': { ccfp: { decision: 'match' } }, invalid: null };
   const { body } = await studio(compact, records);
   const row = elements(body).find(n => n.localName === 'tr' && n.textContent.includes('atlas'));
-  assert.match(row.textContent, /✓ OK/);
+  assert.match(row.textContent, /Insufficient evidence/);
+  assert.doesNotMatch(row.textContent, /✓ OK/);
   await click(row);
   assert.ok(byLabel(body, 'Model inspector'));
   assert.doesNotMatch(body.textContent, /failed to render/);

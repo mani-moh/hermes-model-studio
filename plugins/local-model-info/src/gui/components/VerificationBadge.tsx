@@ -1,3 +1,4 @@
+import {verificationVerdict} from "../../shared/verification.js";
 import { Show } from "solid-js";
 import { stringArray } from "../../shared/verification-arrays.js";
 import type { CcfpResult, CheckProgress, StyleClassificationResult, VerificationRecord } from "../../shared/types.js";
@@ -13,11 +14,11 @@ export function CcfpBadge(props: {
         const res = c();
         const reasons = stringArray(res.reasons);
         const capPct = res.capabilityScore != null ? Math.round(res.capabilityScore * 100) : null;
-        const cut = res.estimatedCutoff ? ` · ≥${res.estimatedCutoff}` : "";
+        const cut = res.estimatedCutoff ? ` · dated ${res.estimatedCutoff}` : "";
         const tip = [
           `CCFingerprint v${res.datasetVersion} (${res.datasetUpdated})`,
           capPct != null ? `Capability: ${capPct}% (${res.capabilityPassed}/${res.capabilityTotal})` : null,
-          res.estimatedCutoff ? `Cutoff: ≥ ${res.estimatedCutoff}` : null,
+          res.estimatedCutoff ? `Latest correct dated answer: ${res.estimatedCutoff}` : null,
           res.declaredIdentity ? `Declared: ${res.declaredIdentity}` : null,
           reasons.length ? reasons.join(" · ") : null,
           res.errorMessage ? `Error: ${res.errorMessage}` : null,
@@ -29,7 +30,7 @@ export function CcfpBadge(props: {
           return (
             <span class="ms-badge ms-badge-success" title={tip}>
               {props.compact
-                ? `✓ ${capPct != null ? `${capPct}%` : "OK"}${cut}`
+                ? `Cap ${capPct != null ? `${capPct}%` : "OK"}${cut}`
                 : `✓ Cap ${capPct ?? "—"}%${cut}`}
             </span>
           );
@@ -167,69 +168,14 @@ export function VerificationBadge(props: {
         }
         const rec = props.record!;
         const when = rec.checkedAt ? new Date(rec.checkedAt).toLocaleString() : "unknown";
-        if (rec.label && rec.probability != null && Number.isFinite(rec.probability)) {
-          const pct = Math.round(rec.probability * 100);
-          if (rec.mismatch === "mismatch") {
-            return (
-              <span
-                class="ms-badge ms-badge-danger"
-                title={`Advertised identity differs from Dubias match: ${rec.label} (${pct}%) · checked ${when} · closed-set estimate`}
-              >
-                {props.compact ? `⚠ ${rec.label} ${pct}%` : `⚠ Suspect: ${rec.label} (${pct}%)`}
-              </span>
-            );
-          }
-          const cls = rec.mismatch === "low_confidence" ? "ms-badge ms-badge-warn" : "ms-badge ms-badge-success";
-          return (
-            <>
-              <span
-                class={cls}
-                title={`Dubias match: ${rec.label} (${pct}%) · checked ${when} · closed-set estimate, not proof of identity`}
-              >
-                {props.compact ? `✓ ${rec.label} ${pct}%` : `✓ ${rec.label} · ${pct}%`}
-              </span>
-              {staleTag}
-            </>
-          );
-        }
-        if (rec.decision === "partial" && rec.label) {
-          return (
-            <span class="ms-badge ms-badge-warn" title={`Partial Dubias match (1-2/3 valid samples): ${rec.label} · ${when}`}>
-              {props.compact ? `~ ${rec.label}` : `~ Partial: ${rec.label}`}
-            </span>
-          );
-        }
-        if (rec.decision === "unscorable") {
-          return (
-            <span class="ms-badge ms-badge-warn" title={`Dubias unscorable (too few valid numbers returned) · ${when}`}>
-              Unscorable
-            </span>
-          );
-        }
-        if (rec.decision === "not_model") {
-          return (
-            <span class="ms-badge ms-badge-warn" title={`No reference match · checked ${when}`}>
-              ✗ No match
-            </span>
-          );
-        }
-        if (rec.decision === "failed") {
-          return (
-            <span
-              class="ms-badge ms-badge-danger"
-              title={`${rec.errorMessage || `Check failed at ${rec.errorStage ?? "model"} stage`} (${rec.attempts} attempt(s)) · ${when}`}
-            >
-              {`Failed: ${shortFailureReason(rec.errorMessage, rec.errorStage)}`}
-            </span>
-          );
-        }
-        if (rec.ccfp) {
-          return <CcfpBadge ccfp={rec.ccfp} compact={props.compact} />;
-        }
-        if (rec.style) {
-          return <StyleBadge style={rec.style} compact={props.compact} />;
-        }
-        return null;
+        const verdict = verificationVerdict(rec);
+        const detail = rec.label ? ` · ${rec.label}${rec.probability != null ? ` ${Math.round(rec.probability*100)}%` : ''}` : '';
+        return <>
+          <span class={`ms-badge ms-badge-${isRouteStale() ? 'warn' : verdict.tone}`}
+            title={`${verdict.label}${detail} · ${when} · scores are relative to the reference bank`}>
+            {isRouteStale() ? 'Historical result' : verdict.label}
+          </span>{staleTag}
+        </>;
       })()}
     </Show>
   );

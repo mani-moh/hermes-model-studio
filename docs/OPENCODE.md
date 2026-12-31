@@ -72,6 +72,26 @@ These routes use temporary homes and do not support structured output or all gen
 
 Studio loads cached models.dev data for configured and discovered models. Refreshing provider metadata looks up the upstream model ID, including aliases. Explicit limits and Studio overrides take precedence. When multiple relays advertise a bare ID, Studio can use an exact, unambiguous publisher entry. Registry prices are estimates in USD per million tokens; relay billing can differ. A missing price means unknown. The runtime only accepts complete USD input/output pairs, including explicit zero prices.
 
+## Checking a provider's model
+
+In the OpenCode Studio **Verification** tab, select the model in the composer. Review the provider, endpoint, effort, credential label, request limit and indicative token cost before starting. Prices from the catalog can be estimates. The provider can bill for attempts even when a check fails or is cancelled.
+
+| Mode | Maximum requests | What you can learn |
+| --- | ---: | --- |
+| Quick | 3 | Protocol response, input-token differences and reported usage. No identity verdict. |
+| Standard | 12 | Three Dubias samples, eight CCFingerprint probes and one protocol check. |
+| Deep | 50 | Two fingerprint rounds, 36 identity, knowledge and capability probes, tokenizer and cache comparisons, constrained JSON, a tool-call schema and image recognition. The tool is never executed. |
+| Context audit | 1 | Recall of a marker before 1,024–32,000 padding characters. This measures one input length. |
+| Monitor consistency | 36 | Three Standard runs, 15–1,440 minutes apart, while the Verification tab stays open. Stops on failure or route change. |
+
+Studio serializes verification requests per provider. Other applications and ordinary chat can still consume the provider's concurrency allowance. An HTTP 429 stops the run. Direct verification honors `Retry-After` and otherwise waits 30 seconds before allowing another attempt. Direct diagnostics require a supported OpenAI-compatible Responses or Chat Completions route. Other routes use host generation for supported probes and may lack usage details. Studio checks whether reported token counts agree; invoices and actual cache discounts remain unverified.
+
+The detector checks the [upstream manifest](https://lm.ikale.io/data/bundle.json), verifies the binary hash and model list, and falls back to verified cached data or the mirror if necessary. Fallback scores, uncalibrated rankings, missing references and legacy family matches cannot establish exact identity. A high score is relative to the reference bank. Dated answers and self-reported names provide supporting evidence only.
+
+**Save numeric samples** is off by default. Enabling it keeps the first fingerprint round on the Studio server with the latest record. Resume requires the same route and fills missing samples. Rescoring downloads reference data and makes zero model requests. Only complete three-sample groups receive probabilities. Exported results omit these samples. Review older summaries under **Recent History**.
+
+**Public reports** sends a hostname you enter to Mozhenzhen or retrieves its public free-relay directory. No provider key or private test output is sent to this directory. Other services in this section are reference links. Public reports never change a local verdict.
+
 ## Local verification
 
 After the OpenCode build, run `STUDIO_TEST_CODEX=1 node --test tests/opencode-codex-live.test.mjs` from the repository root on a host with Codex. This test uses the installed executable, a loopback Responses server, a dummy key and a simulated host tool result. The history suite uses synthetic requests. Neither test establishes acceptance by an external provider, and provider quotas still apply.

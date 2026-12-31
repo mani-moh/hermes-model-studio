@@ -30,7 +30,7 @@ export async function publicEvidence(input:{host?:string;free?:boolean}, parent?
     if (official.protocol !== 'https:' || official.host !== host || official.username || official.password) return unknown;
     const reports = await call('check_provider_verification',{query:provider.slug});
     if (!reports.found || reports.provider?.slug !== provider.slug) return unknown;
-    return {status:'matched',items:[{title:text(provider.name),detail:text(provider.operating_status_label),url:`${origin}/providers/${provider.slug}`},
+    return {status:'matched',items:[{title:text(provider.name),detail:[text(provider.operating_status_label),text(provider.price_reference)].filter(Boolean).join(' · '),url:`${origin}/providers/${provider.slug}`},
       ...(reports.recent_reports ?? []).slice(0,12).filter((r:any)=>/^MZZ[A-Z0-9]{4,64}$/.test(r?.report_id)).map((r:any)=>({
         title:text(r.title),detail:`${text(r.published_at)} · ${text(r.conclusion)}`,url:`${origin}/reports/${r.report_id}`}))]};
   } catch { return unknown; }

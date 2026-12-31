@@ -58,6 +58,38 @@ test('Quick runs bounded diagnostics and no identity claim; a changed route bloc
   assert.equal(calls.length,3);
 });
 const candidate = (model, probability = .89) => ({model, label:model, probability});
+test('audit cancellation targets only its pending request and stops before the next probe',async()=>{
+  const {runAudit}=service('verificationAudit');
+  const controller=new AbortController();
+  let started, finish;
+  const sent=new Promise(resolve=>{started=resolve});
+  const cancelled=[];
+  let calls=0;
+  const run=runAudit({model:{id:claim.id,providerID:'p'},method:'quick',signal:controller.signal,route:{diagnostics:true,routeFingerprint:'b'.repeat(64)},
+    client:{generateText:input=>new Promise(resolve=>{calls++;finish=resolve;started(input.verification.requestID)}),
+      verificationCancel:async ({requestID})=>cancelled.push(requestID)}});
+  const id=await sent;
+  controller.abort();finish({ok:true,text:'OK'});
+  await assert.rejects(run,{name:'AbortError'});
+  assert.equal(calls,1);assert.deepEqual(cancelled,[id]);
+});
+
+test('a different same-family version alone is not evidence of a downgrade; rescoring cannot confirm mismatch',()=>{
+  const label='gpt-6.3-astra';
+  const evidence={covered:true,valid:3,bankSize:90,bankDate:'2026-12-30',sha256:'b'.repeat(64),secondLabel:label,secondProbability:.93};
+  const record={modelID:'gpt-6.2-astra',matches:[candidate(label)],label,evidence};
+  assert.equal(v.verificationVerdict(record).kind,'family');
+  assert.notEqual(v.verificationVerdict({...record,modelID:'claude-opus-5',evidence:{...evidence,rescored:true}}).kind,'mismatch');
+});
+
+test('usage and model consistency are independent; missing totals are unverified', async()=>{
+  const {runAudit}=service('verificationAudit');
+  let n=0;
+  const row=await runAudit({method:'quick',model:{providerID:'p',id:claim.id},route:{diagnostics:true,routeFingerprint:'1'.repeat(64)},signal:new AbortController().signal,
+    client:{generateText:async()=>({ok:true,text:'OK',metrics:{inputTokens:20,completionTokens:2,modelMatches:++n!==2}})}});
+  assert.equal(row.audit.checks.find(c=>c.name==='Usage').status,'unknown');
+  assert.equal(row.audit.checks.find(c=>c.name==='Returned model').status,'fail');
+});
 test('same-family and prefix lookalikes never establish the advertised version', () => {
   for (const name of ['gpt-4o', 'gpt-6.2-astra', 'gpt-6.3-astra-mini', 'gpt-6.3']) {
     assert.equal(v.classifyVerificationMismatch(claim, candidate(name), null), 'family');
@@ -124,7 +156,23 @@ test('verification transport binds the server route, caps and serializes Respons
   const route=await svc.route(m);assert.equal(route.ok,true);assert.doesNotMatch(JSON.stringify(route),/private-fixture/);
   const call=()=>svc.generate({model:m,prompt:'test',verification:{probe:'fingerprint',routeFingerprint:route.routeFingerprint}});
   const out=await Promise.all([call(),call()]);assert.equal(peak,1);assert.equal(out[0].text,'test');assert.equal(out[1].metrics.inputTokens,36);
+  assert.deepEqual(out,JSON.parse(JSON.stringify(out)),'OpenCode validates JSON before serialization');
   p.settings.apiKey='changed';assert.equal((await call()).ok,false);assert.equal(count,2);
+  const changed=await call();assert.deepEqual(changed,JSON.parse(JSON.stringify(changed)));
+});
+
+test('429 stops the queue for the provider, respects Retry-After and keeps RPC data JSON-safe',async t=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const model={providerID:'limited',id:'m'};
+  const p={id:'limited',package:'@opencode/ai/providers/openai-compatible',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'fixture'}};
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>({data:[model]})}},new AbortController().signal);
+  const {routeFingerprint}=await svc.route(model);
+  let calls=0;
+  t.mock.method(global,'fetch',async()=>{calls++;return new Response('private',{status:429,headers:{'Retry-After':'120'}})});
+  const run=()=>svc.generate({model,prompt:'ping',verification:{probe:'protocol',routeFingerprint}});
+  const both=await Promise.all([run(),run()]);
+  assert.equal(calls,1);assert.equal(both[0].error.retryAfterMs,120000);assert.ok(both[1].error.retryAfterMs>118000);
+  assert.doesNotMatch(JSON.stringify(both),/private/);
 });
 
 test('public evidence is opt-in, exact-host and credential-free',async t=>{

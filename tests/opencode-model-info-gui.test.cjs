@@ -997,8 +997,8 @@ test('Check model pill hydrates saved verification into its popover and opens th
   } });
   h.ctx.dialogs.open(() => pill.menu(current));
   await flush();
-  assert.equal(pill.show(current).label, 'Reference 75%');
-  assert.equal(pill.show(current).tone, 'success');
+  assert.equal(pill.show(current).label, 'Insufficient evidence');
+  assert.equal(pill.show(current).tone, 'warning');
   assert.match(h.root.textContent, /Reference/);
   assert.match(h.root.textContent, /75%/);
   await click(button(h.root, 'Open Studio'));

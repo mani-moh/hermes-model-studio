@@ -39,6 +39,7 @@ import type {
   StyleClassificationResult,
   StyleTemplate,
   VerificationMethod,
+  VerificationOptions,
   VerificationProvenance,
   VerificationRecord,
   WorkloadConfig,
@@ -46,7 +47,8 @@ import type {
 import { STYLE_VECTOR_DIM } from "../../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../../shared/style-seed-bank.js";
 import { runCcfpCheck } from "./ccfpDetector.js";
-import { isConfirmedFreeModel } from "../../shared/verification.js";
+import { isConfirmedFreeModel, verificationBudget } from "../../shared/verification.js";
+import { runAudit } from './verificationAudit.js';
 import { checkFailureMessage, extractFailureReason, runVerificationCheck } from "./detector.js";
 import { runStyleCheck } from "./styleDetector.js";
 import { createQuickTests } from "./quickTests.js";
@@ -153,10 +155,14 @@ export interface StudioClientState extends ReturnType<typeof createQuickTests> {
   setFilters: (next: ExplorerFilters | ((prev: ExplorerFilters) => ExplorerFilters)) => void;
   resetFilters: () => void;
   setWorkload: (next: WorkloadConfig | ((prev: WorkloadConfig) => WorkloadConfig)) => void;
+  readonly supportsAudits:boolean;
+  cancelAudit:(ref:string)=>void;
+  publicEvidence:(input:{host?:string;free?:boolean})=>Promise<{status:string;items:{title:string;detail:string;url:string}[]}>;
   verifyModel: (
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
      source: "manual" | "pill",
     method?: VerificationMethod,
+    options?:VerificationOptions,
   ) => Promise<VerificationRecord | null>;
   enrollStyleReference: (
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
@@ -714,12 +720,15 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }));
   }
 
+  const runs = new Map<string,AbortController>();
+  const supportsAudits = !(sessionLike.server.client as any).studioVerification && typeof client.verificationRoute==='function';
   async function verifyModel(
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
     source: "manual" | "pill",
     method: VerificationMethod = "dubias",
-    signal = verificationSignal(),
+    options:VerificationOptions = {},
   ): Promise<VerificationRecord | null> {
+    const signal = options.signal ? AbortSignal.any([options.signal,verificationLifetime.signal]) : verificationSignal();
     const ref = modelRef(model);
     if (catalog()?.models.some(m => m.missingFromProvider && modelRef(m) === ref)) return null;
     const cancelled = () => {
@@ -728,6 +737,41 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       return true;
     };
     if (cancelled()) return null;
+    if (supportsAudits) {
+      if (runs.has(ref)) return null;
+      const controller=new AbortController();
+      const runSignal=AbortSignal.any([signal,controller.signal]);
+      runs.set(ref,controller);
+      const previous=verifications[ref];
+      const {providerID,id,variant}=model;
+      try {
+        const route=method==='rescore' ? {ok:true,routeFingerprint:previous?.provenance?.route,endpoint:previous?.audit?.endpoint,credentialLabel:previous?.audit?.credentialLabel}
+          : await client.verificationRoute({providerID,modelID:id,variant},locationOpt);
+        if (!route?.ok || !route.routeFingerprint) throw Error('Verification route unavailable. Check that the server and UI versions match.');
+        if (options.expectedRoute && options.expectedRoute !== route.routeFingerprint) throw Error('Verification route changed. Monitoring stopped.');
+        if (runSignal.aborted) return null;
+        const budget=verificationBudget(method,options.contextChars);
+        const price=model.price;
+        const cost=price.input!=null && price.output!=null ? `Estimated ${price.currency ?? 'USD'} ${((budget.inputTokens*price.input+budget.outputTokens*price.output)/1e6).toFixed(4)} at catalog rates.` : 'Price unavailable.';
+        const confirm=(sessionLike.server.client as any).confirmAudit;
+        const monitor=options.monitorMinutes && method==='both' ? Math.max(15,Math.min(1440,options.monitorMinutes)) : 0;
+        if (budget.requests && confirm && !(options.expectedRoute && monitor) && !await confirm({title:`Verify ${providerID}/${id}?`,confirm:monitor?'Start monitoring':'Run verification',description:
+          `${monitor?`Three Standard runs at ${monitor}-minute intervals, up to 36 requests. Per run: `:''}${route.endpoint} · ${route.credentialLabel} · ${variant || 'default effort'}. Up to ${budget.requests} requests, one at a time. Estimated input ${budget.inputTokens} tokens, output budget ${budget.outputTokens}. ${cost} Actual usage may vary. ${options.retainSamples || method==='resume'?'Keep numeric samples on the server.':''}`})) return null;
+        if (runSignal.aborted) return null;
+        const result=await runAudit({...options,model,method,ref,source,client,route,previous,signal:runSignal,directory:sessionLike.directory,
+          free:isConfirmedFreeModel(model),styleBank:styleBank(),onProgress:p=>setActiveChecks(ref,p)});
+        if (runSignal.aborted) return null;
+        const saved=await client.verificationSave({ref,entry:result},locationOpt);
+        if (!saved?.ok || !saved.record) throw Error(saved?.message || 'Verification was not saved.');
+        if (runSignal.aborted) return null;
+        setVerifications(ref,reconcile(saved.record));
+        return saved.record;
+      } catch (err) {
+        if (runSignal.aborted) return null;
+        throw err;
+      } finally {runs.delete(ref);setActiveChecks(ref,undefined!);}
+    }
+    if (!['ccfp','dubias','style','both'].includes(method)) throw Error('This mode requires the OpenCode server plugin.');
     const beginVerification = (sessionLike.server.client as unknown as {
       studioVerification?: (model: { providerID: string; id: string; variant?: string }, signal: AbortSignal) => Promise<{
         provenance: VerificationProvenance; session: { directory: string; server: { client: any } };
@@ -937,7 +981,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     if (signal.aborted) return null;
     let style = existingStyle;
     if (!style || style.vector.length !== STYLE_VECTOR_DIM || style.probesAnswered < 4) {
-      const rec = await verifyModel(model, "manual", "style", signal);
+      const rec = await verifyModel(model, "manual", "style", {signal});
       if (signal.aborted || !rec) return null;
       style = rec.style;
     }
@@ -1208,7 +1252,8 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     setFilters,
     resetFilters,
     setWorkload,
-    verifyModel,
+    verifyModel, supportsAudits, cancelAudit:ref=>runs.get(ref)?.abort(),
+    publicEvidence:input=>client.publicEvidence(input,locationOpt),
     enrollStyleReference,
     removeStyleReference,
     clearVerifications,

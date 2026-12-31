@@ -2,7 +2,7 @@ import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, onCle
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, formatBenchmarkLabel, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import type { EnrichedModel, ExplorerFilters, TaskPreset } from "../../shared/types.js";
-import { isConfirmedFreeModel } from "../../shared/verification.js";
+import { isConfirmedFreeModel, verificationVerdict } from "../../shared/verification.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, type StudioClientState } from "../services/studioStore.js";
 import { CompareModal } from "./CompareModal.js";
@@ -464,7 +464,7 @@ export function ModelsTab(props: {
 
   const activeComposerModel = () => props.screen.composer.model();
   const mismatchCount = createMemo(() =>
-    Object.values(props.store.verifications).filter((r) => r.mismatch === "mismatch").length,
+    Object.values(props.store.verifications).filter((r) => verificationVerdict(r).kind === "mismatch").length,
   );
   const aaMatchedCount = createMemo(() => props.store.rankedModels().filter((m) => m.analysis).length);
   const scoredCount = createMemo(() => props.store.rankedModels().filter((m) =>

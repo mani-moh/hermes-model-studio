@@ -1,3 +1,4 @@
+import {verificationVerdict} from "../../shared/verification.js";
 import { For, Show, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
@@ -135,7 +136,7 @@ export function CheckModelPopover(props: {
             <Show when={record()}>
               {(rec) => (
                 <>
-                  <Show when={rec().mismatch === "mismatch"}>
+                  <Show when={verificationVerdict(rec()).kind === "mismatch"}>
                     <div class="ms-alert ms-alert-danger">
                       Advertised <strong>{cur().modelID}</strong>, but fingerprint matches{" "}
                       <strong>{rec().label ?? "another model"}</strong>.
@@ -192,8 +193,8 @@ export function CheckModelPopover(props: {
                               <div class="ms-prob-track">
                                 <div
                                   class="ms-prob-fill"
-                                  data-top={isTop && rec().mismatch !== "mismatch" ? "true" : undefined}
-                                  data-mismatch={isTop && rec().mismatch === "mismatch" ? "true" : undefined}
+                                  data-top={isTop && verificationVerdict(rec()).kind === "exact" ? "true" : undefined}
+                                  data-mismatch={isTop && verificationVerdict(rec()).kind === "mismatch" ? "true" : undefined}
                                   style={{ width: `${Math.max(2, pct)}%` }}
                                 />
                               </div>

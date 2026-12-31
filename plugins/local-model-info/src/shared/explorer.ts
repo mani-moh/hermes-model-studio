@@ -1,3 +1,4 @@
+import {verificationVerdict} from "./verification.js";
 import type {
   AAMatchResult,
   AAModelRecord,
@@ -717,8 +718,8 @@ export function filterModels<T extends EnrichedModel>(
     if (filters.paretoOnly && model.isParetoOptimal !== true) return false;
     if (filters.verification && verifications) {
       const rec = verifications[ref];
-      if (filters.verification === "verified" && !(rec?.label && Number.isFinite(rec.probability))) return false;
-      if (filters.verification === "mismatch" && rec?.mismatch !== "mismatch") return false;
+      if (filters.verification === "verified" && (!rec || verificationVerdict(rec).kind !== "exact")) return false;
+      if (filters.verification === "mismatch" && (!rec || verificationVerdict(rec).kind !== "mismatch")) return false;
       if (filters.verification === "unverified" && rec != null) return false;
       if (filters.verification === "failed" && rec?.decision !== "failed") return false;
       if (filters.verification === "not_model" && rec?.decision !== "not_model") return false;
@@ -1025,8 +1026,8 @@ export function groupModelsByCanonical<T extends EnrichedModel>(
     const metricMap = new Map<T, ModelMetrics>();
     for (const r of routes) metricMap.set(r, metrics(r, workload, benchmark));
     routes.sort((a, b) => {
-      const av = verifications?.[modelRef(a)]?.mismatch === "match" ? 1 : 0;
-      const bv = verifications?.[modelRef(b)]?.mismatch === "match" ? 1 : 0;
+      const av = verifications?.[modelRef(a)] && verificationVerdict(verifications[modelRef(a)]).kind === "exact" ? 1 : 0;
+      const bv = verifications?.[modelRef(b)] && verificationVerdict(verifications[modelRef(b)]).kind === "exact" ? 1 : 0;
       if (av !== bv) return bv - av;
       const ac = metricMap.get(a)?.taskCost;
       const bc = metricMap.get(b)?.taskCost;

@@ -4,7 +4,7 @@ import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, formatBenchmarkLabel
 import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import { isCliEndpointMode, type ModelEndpointMode } from "../../shared/endpoints.js";
-import { isConfigZeroUnverified } from "../../shared/verification.js";
+import { isConfigZeroUnverified,verificationVerdict } from "../../shared/verification.js";
 import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
@@ -251,17 +251,9 @@ export function ModelInspector(props: {
         method,
       );
       if (rec) {
-        const isMismatch = rec.mismatch === "mismatch" || rec.style?.decision === "mismatch";
-        props.ctx.toast.show({
-          variant: isMismatch ? "error" : "success",
-          title: isMismatch ? "Possible model mismatch" : "Model check finished",
-          description:
-            rec.label && rec.probability != null
-              ? `Dubias: ${rec.label} (${Math.round(rec.probability * 100)}%)${rec.style?.topDisplayName ? ` · Style: ${rec.style.topDisplayName} (${Math.round((rec.style.topSimilarity ?? 0) * 100)}%)` : ""}`
-              : rec.style?.topDisplayName
-                ? `Style: ${rec.style.topDisplayName} (${Math.round((rec.style.topSimilarity ?? 0) * 100)}%, ${rec.style.decision})`
-                : `${props.model.providerID}/${props.model.id} checked (${rec.decision ?? "done"}).`,
-        });
+        const verdict = verificationVerdict(rec);
+        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : 'success',title:verdict.label,
+          description:rec.errorMessage ?? `Saved check for ${props.model.providerID}/${props.model.id}.`});
       }
     } catch (error: any) {
       props.ctx.toast.show({
@@ -293,7 +285,7 @@ export function ModelInspector(props: {
       provider: providerMeta() ?? null,
       verification: verification() ?? null,
     };
-    const text = JSON.stringify(payload, null, 2);
+    const text = JSON.stringify(payload, (key,value)=>key==='samples'?undefined:value, 2);
     return text.length > 63900 ? `${text.slice(0, 63900)}\n[Additional metadata omitted]` : text;
   };
 
@@ -554,7 +546,7 @@ export function ModelInspector(props: {
             </div>
           </Show>
 
-          <Show when={verification()?.mismatch === "mismatch"}>
+          <Show when={verification() && verificationVerdict(verification()!).kind === "mismatch"}>
             <div class="ms-alert ms-alert-danger">
               Advertised as <strong>{props.model.id}</strong>, but Dubias sampled outputs match{" "}
               <strong>{verification()!.label}</strong> ({Math.round((verification()!.probability ?? 0) * 100)}%).
@@ -610,17 +602,17 @@ export function ModelInspector(props: {
               <For each={matches()}>
                 {(m, idx) => {
                   const pct = m.probability != null ? m.probability * 100 : 0;
-                  const isMismatchTop = idx() === 0 && verification()?.mismatch === "mismatch";
+                  const isMismatchTop = idx() === 0 && verification() && verificationVerdict(verification()!).kind === "mismatch";
                   return (
                     <div class="ms-prob-row">
                       <div class="ms-prob-label">
                         <span>{m.label}</span>
-                        <span style={{ "font-weight": 600 }}>{pct.toFixed(1)}%</span>
+                        <span style={{ "font-weight": 600 }}>{m.probability == null ? 'Rank only' : `${pct.toFixed(1)}%`}</span>
                       </div>
                       <div class="ms-prob-track">
                         <div
                           class="ms-prob-fill"
-                          data-top={idx() === 0 && !isMismatchTop ? "true" : undefined}
+                          data-top={idx() === 0 && verification() && verificationVerdict(verification()!).kind === 'exact' ? "true" : undefined}
                           data-mismatch={isMismatchTop ? "true" : undefined}
                           style={{ width: `${Math.max(2, Math.min(100, pct))}%` }}
                         />
@@ -634,13 +626,13 @@ export function ModelInspector(props: {
 
           <Show when={!verification() && !progress()}>
             <div style={{ "font-size": "12px", color: "var(--ms-muted)" }}>
-              Not checked yet. Runs 3 stateless numeric probes without altering your chat.
+              Not checked yet. Verification runs separately from your chat.
             </div>
           </Show>
 
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
             <span style={{ "font-size": "11px", color: "var(--ms-faint)" }}>
-              {verification() ? `Checked ${formatRelativeTime(verification()!.checkedAt)}` : "Dubias (83) + CCFP (47)"}
+              {verification() ? `Checked ${formatRelativeTime(verification()!.checkedAt)}` : "Dubias + CCFingerprint"}
             </span>
             <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
               <button

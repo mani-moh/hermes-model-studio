@@ -178,7 +178,7 @@ export function evaluateCcfpCheck(rawAnswer: string, check: CcfpCheckRule): bool
  * - 3 dated knowledge probes spanning 2024-10 -> 2026-02 -> latest 2026
  * - 4 tiered capability probes (1 Tier 1, 1 Tier 2, 2 Tier 3)
  */
-export function selectCcfpProbes(dataset: CcfpDataset): CcfpSelectedProbe[] {
+export function selectCcfpProbes(dataset: CcfpDataset, expanded = false): CcfpSelectedProbe[] {
   const out: CcfpSelectedProbe[] = [];
 
   const selfProbe = dataset.self_declare.find((p) => p.id === "model_id") ?? dataset.self_declare[0];
@@ -197,7 +197,7 @@ export function selectCcfpProbes(dataset: CcfpDataset): CcfpSelectedProbe[] {
   if (sortedK.length > 0) pickedK.push(sortedK[0]);
   if (sortedK.length > 2) pickedK.push(sortedK[Math.floor(sortedK.length / 2)]);
   if (sortedK.length > 1) pickedK.push(sortedK[sortedK.length - 1]);
-  for (const k of pickedK) {
+  for (const k of expanded ? dataset.knowledge : pickedK) {
     out.push({
       id: `know:${k.id}`,
       kind: "knowledge",
@@ -214,7 +214,7 @@ export function selectCcfpProbes(dataset: CcfpDataset): CcfpSelectedProbe[] {
     ...byTier(3).slice(0, 2),
   ];
   const capList = pickedC.length >= 3 ? pickedC : dataset.capability.slice(0, 4);
-  for (const c of capList) {
+  for (const c of expanded ? dataset.capability : capList) {
     out.push({
       id: `cap:${c.id}`,
       kind: "capability",

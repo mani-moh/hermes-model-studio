@@ -1,3 +1,4 @@
+import { sha256Hex } from "./checksum.js";
 import { generateChallenges, decodeDetector, analyzeSharedOutputs, parseNumbers } from "../../../dubias-detector.cjs";
 import type { CheckProgress, VerificationMatch, VerificationMismatch, VerificationRecord } from "../../shared/types.js";
 import { classifyVerificationMismatch } from "../../shared/verification.js";
@@ -24,6 +25,7 @@ export interface DetectorBankModel {
 export interface VerifiedDetector {
   readonly sha256: string;
   readonly compressedBytes: number;
+  readonly raw?: boolean;
   readonly detector: ReturnType<typeof decodeDetector>;
   readonly bank: { readonly built_at: string; readonly models: DetectorBankModel[] };
   readonly stale?: boolean;
@@ -160,7 +162,7 @@ async function idbWriteAll(method: "put" | "delete", value?: unknown): Promise<v
 }
 
 function detectorModels(models: unknown): DetectorBankModel[] {
-  if (!Array.isArray(models)) throw new Error("Detector data unavailable: invalid model list");
+  if (!Array.isArray(models) || !models.length || models.length > 2000 || new Set(models.map(m => m?.id)).size !== models.length) throw new Error("Detector data unavailable: invalid model list");
   return models.map((model: any) => {
     if (
       !model ||
@@ -175,13 +177,6 @@ function detectorModels(models: unknown): DetectorBankModel[] {
     }
     return model as DetectorBankModel;
   });
-}
-
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function detectorIntegrity(compressed: Uint8Array, meta: { built_at: string; models: DetectorBankModel[] }): Promise<string> {
@@ -209,7 +204,7 @@ async function detectorFromCompressed(compressed: Uint8Array, meta: any): Promis
   if (digest !== meta.sha256) throw new Error("Detector data unavailable: integrity check failed");
   const copy = new Uint8Array(compressed.byteLength);
   copy.set(compressed);
-  const decompressed = await readBytes(new Blob([copy]).stream().pipeThrough(new DecompressionStream("gzip")), 24 * 1024 * 1024);
+  const decompressed = meta.raw ? copy : await readBytes(new Blob([copy]).stream().pipeThrough(new DecompressionStream("gzip")), 24 * 1024 * 1024);
   const detector = decodeDetector(decompressed);
   const models = detectorModels(meta.models);
   if (
@@ -220,12 +215,13 @@ async function detectorFromCompressed(compressed: Uint8Array, meta: any): Promis
   ) {
     throw new Error("Detector data unavailable: artifact does not match the reference list");
   }
-  return { sha256: digest, compressedBytes: compressed.byteLength, detector, bank: { built_at: meta.built_at, models } };
+  return { raw: !!meta.raw, sha256: digest, compressedBytes: compressed.byteLength, detector, bank: { built_at: meta.built_at, models } };
 }
 
 async function persistDetector(entry: VerifiedDetector, compressed: Uint8Array): Promise<void> {
   const integrity = await detectorIntegrity(compressed, { built_at: entry.bank.built_at, models: entry.bank.models });
   const record = {
+    raw: entry.raw,
     key: DETECTOR_CACHE_KEY,
     sha256: entry.sha256,
     compressedBytes: entry.compressedBytes,
@@ -245,12 +241,13 @@ async function persistDetector(entry: VerifiedDetector, compressed: Uint8Array):
   }
   try {
     if (typeof localStorage === "undefined") return;
+    if (compressed.length > DETECTOR_LS_LIMIT * .75) return;
     const data = bytesToBase64(compressed);
     if (data.length > DETECTOR_LS_LIMIT) return;
     localStorage.setItem(
       DETECTOR_LS_KEY,
       JSON.stringify({
-        v: 1,
+        v: 1, raw: entry.raw,
         sha256: entry.sha256,
         compressedBytes: entry.compressedBytes,
         integrity,
@@ -335,7 +332,7 @@ function isTransient(error: any, signal?: AbortSignal): boolean {
   return false;
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortError());
@@ -453,15 +450,43 @@ async function loadFreshDetector(signal?: AbortSignal): Promise<VerifiedDetector
   return verifiedDetector;
 }
 
+// The upstream manifest hashes the uncompressed detector; its byte count is for
+// compressed parts. Use the same binary from the fixed upstream repository.
+async function upstream(signal?: AbortSignal) {
+  const read = async (url: string, limit: number) => {
+    const response = await fetch(url, { signal, cache: "no-cache", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" });
+    if (!response.ok) throw Error("Reference download unavailable");
+    return readBytes(response.body, limit);
+  };
+  const bundle = JSON.parse(new TextDecoder().decode(await read("https://lm.ikale.io/data/bundle.json", 1024 * 1024)));
+  const file = bundle.files?.["shared_detector.bin"];
+  if (bundle.schema !== "lmfpd-data-v1" || bundle.detector_schema !== DETECTOR_CACHE_KEY ||
+      !Number.isFinite(Date.parse(bundle.built_at)) || !/^[a-f0-9]{64}$/.test(file?.sha256) ||
+      !Number.isSafeInteger(file.bytes) || file.bytes <= 0 || file.bytes > 16 * 1024 * 1024) throw Error("Invalid manifest");
+  const models = detectorModels(bundle.models);
+  const cached = verifiedDetector;
+  if (cached && Date.parse(cached.bank.built_at) > Date.parse(bundle.built_at)) throw Error("Older reference bank");
+  if (cached?.sha256 === file.sha256 && cached && cached.bank.built_at === bundle.built_at &&
+      JSON.stringify(cached.bank.models) === JSON.stringify(models)) return cached;
+  const bytes = await read("https://raw.githubusercontent.com/Ikaleio/dubias/main/data/shared_detector.bin", 16 * 1024 * 1024);
+  const bank = {built_at:bundle.built_at, models};
+  const entry = await detectorFromCompressed(bytes, {...bank, raw:true, compressedBytes:bytes.length,
+    sha256:file.sha256, integrity:await detectorIntegrity(bytes,bank)});
+  signal?.throwIfAborted();
+  verifiedDetector = entry;
+  await persistDetector(entry,bytes).catch(() => {});
+  return entry;
+}
+
 export async function loadCurrentDetector(signal?: AbortSignal): Promise<VerifiedDetector> {
+  verifiedDetector ??= await readPersistedDetector().catch(() => null) ?? undefined;
+  signal?.throwIfAborted();
   try {
-    return await loadFreshDetector(signal);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    if (verifiedDetector) return { ...verifiedDetector, stale: true };
-    const cached = await readPersistedDetector().catch(() => null);
-    if (cached) return { ...cached, stale: true };
-    throw error;
+    return await upstream(AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(60000)]));
+  } catch {
+    signal?.throwIfAborted();
+    const fallback = verifiedDetector ?? await loadFreshDetector(signal);
+    return {...fallback, stale:true};
   }
 }
 
@@ -474,6 +499,10 @@ const HINT_LABELS: Record<string, string> = {
   billing_required: "Provider billing / quota exhausted",
   rate_limited: "Upstream rate limit (HTTP 429)",
   timeout: "Request timed out",
+  incomplete: "Incomplete or truncated response",
+  route_changed: "Route changed; start a fresh check",
+  transport: "Provider transport failed",
+  unsupported: "Check unsupported on this route",
   auth_failed: "Provider authentication failed",
   not_found: "Model not found on provider",
   server_error: "Upstream provider server error",
@@ -592,8 +621,6 @@ export async function sampleModel(
     onProgress?.({ method: "dubias", stage: "sampling", samplesDone: 0, samplesTotal: 3, staleDetector: Boolean(current.stale) });
 
     const generateText = resolveGenerateText(session);
-    // Use minimal reasoning effort by default so thinking models don't spend 60s+ reasoning about random integers.
-    let useMinimalVariant = !model.variant;
     const callRpc = async (prompt: string, targetModel: { readonly providerID: string; readonly id: string; readonly variant?: string }) => {
       const result = await generateText(
         { prompt, model: targetModel },
@@ -616,82 +643,12 @@ export async function sampleModel(
       throw failure;
     };
 
-    const generate = async (prompt: string, countProgress = true) => {
-      const activeModel = useMinimalVariant
-        ? { providerID: model.providerID, id: model.id, variant: "minimal" }
-        : model;
-      try {
-        const res = await callRpc(prompt, activeModel);
-        if (countProgress) {
-          doneCount = Math.min(3, doneCount + 1);
-          onProgress?.({ method: "dubias", stage: "sampling", samplesDone: doneCount, samplesTotal: 3, staleDetector: Boolean(current.stale) });
-        }
-        return res;
-      } catch (err) {
-        if (useMinimalVariant && isVariantRejection(err)) {
-          useMinimalVariant = false;
-          const res = await callRpc(prompt, { providerID: model.providerID, id: model.id });
-          if (countProgress) {
-            doneCount = Math.min(3, doneCount + 1);
-            onProgress?.({ method: "dubias", stage: "sampling", samplesDone: doneCount, samplesTotal: 3, staleDetector: Boolean(current.stale) });
-          }
-          return res;
-        }
-        throw err;
-      }
-    };
-
-    const challenges = generateChallenges(3);
-    const usedCounts = challenges.map((c) => c.expected_count);
-    const siblingController = new AbortController();
-    const combined = AbortSignal.any([signal, siblingController.signal]);
-    const runChallenge = async (challenge: (typeof challenges)[number]) => {
-      try {
-        const res = await withRetry(
-          async () => {
-            if (combined.aborted) throw abortError();
-            return generate(challenge.prompt, true);
-          },
-          combined,
-        );
-        const text = typeof res?.text === "string" ? res.text : "";
-        const minNeeded = Math.max(80, Math.ceil((challenge.expected_count || 0) * 0.55));
-        const parsed = parseNumbers(text).length;
-        // If a sample returned too few integers (e.g. non-English confusion or truncation), retry once.
-        if (parsed < minNeeded && !combined.aborted) {
-          const [retryCh] = generateChallenges(1, usedCounts);
-          usedCounts.push(retryCh.expected_count);
-          const retryRes = await generate(retryCh.prompt, false).catch(() => null);
-          const retryText = typeof retryRes?.text === "string" ? retryRes.text : "";
-          if (parseNumbers(retryText).length > parsed) {
-            return { text: retryText, expected_count: retryCh.expected_count };
-          }
-        }
-        return { text, expected_count: challenge.expected_count };
-      } catch (err) {
-        siblingController.abort();
-        throw err;
-      }
-    };
-
-    const outputs: Array<{ text: string; expected_count: number }> = [];
-    const concurrency = options?.sequential ? 1 : 2;
-    if (concurrency === 1) {
-      for (const challenge of challenges) {
-        outputs.push(await runChallenge(challenge));
-      }
-    } else {
-      const queue = challenges.map((c, idx) => ({ c, idx }));
-      const slots: Array<{ text: string; expected_count: number }> = new Array(challenges.length);
-      await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (queue.length && !combined.aborted) {
-            const item = queue.shift()!;
-            slots[item.idx] = await runChallenge(item.c);
-          }
-        }),
-      );
-      outputs.push(...slots);
+    const outputs: Array<{text:string;expected_count:number}> = [];
+    for (const challenge of generateChallenges(3)) {
+      signal.throwIfAborted();
+      const res = await callRpc(challenge.prompt,model);
+      outputs.push({text:res.text ?? "",expected_count:challenge.expected_count});
+      onProgress?.({method:"dubias",stage:"sampling",samplesDone:++doneCount,samplesTotal:3,staleDetector:!!current.stale});
     }
     if (signal.aborted) throw abortError();
 

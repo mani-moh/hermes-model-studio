@@ -383,6 +383,7 @@ export interface VerificationOptions {
   readonly contextChars?: number;
   readonly requestLimit?: number;
   readonly expectedRoute?: string;
+  readonly monitorMinutes?: number;
 }
 
 export interface VerificationEvidence {

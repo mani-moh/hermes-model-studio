@@ -8,9 +8,9 @@ import {
   type CcfpResult,
 } from "../../shared/ccfingerprint.js";
 import type { CheckProgress } from "../../shared/types.js";
-import { extractFailureReason, isVariantRejection, resolveGenerateText } from "./detector.js";
+import { extractFailureReason, resolveGenerateText } from "./detector.js";
 
-const CCFP_TIMEOUT_MS = 90_000;
+const CCFP_TIMEOUT_MS = 8 * 150_000;
 const CCFP_CACHE_KEY = "local-model-info:ccfp-dataset:v1";
 const CCFP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -36,7 +36,7 @@ async function loadCcfpDataset(signal?: AbortSignal): Promise<CcfpDataset> {
   }
 
   try {
-    const res = await fetch(CCFP_DATASET_URL, { signal });
+    const res = await fetch(CCFP_DATASET_URL, { signal, credentials:"omit", redirect:"error", referrerPolicy:"no-referrer" });
     if (res.ok) {
       const valid = validateCcfpDataset(await res.json());
       if (valid) {
@@ -55,28 +55,6 @@ async function loadCcfpDataset(signal?: AbortSignal): Promise<CcfpDataset> {
 
   cachedDataset = { dataset: BUNDLED_CCFP_DATASET, fetchedAt: now };
   return BUNDLED_CCFP_DATASET;
-}
-
-function isTransientStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener?.("abort", onAbort, { once: true });
-  });
 }
 
 export async function runCcfpCheck(options: {
@@ -99,40 +77,13 @@ export async function runCcfpCheck(options: {
   }, CCFP_TIMEOUT_MS);
 
   const generateText = resolveGenerateText(session);
-  let useMinimalVariant = !model.variant;
   let doneCount = 0;
-
   const callProbe = async (prompt: string): Promise<string> => {
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      if (signal.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-      const activeModel = useMinimalVariant
-        ? { providerID: model.providerID, id: model.id, variant: "minimal" }
-        : model;
-      const res = await generateText(
-        { prompt, model: activeModel },
-        { location: { directory: session.directory }, signal },
-      );
-      if (res?.ok) {
-        return typeof res.text === "string" ? res.text.trim() : "";
-      }
-      const err: any = new Error("CCFingerprint probe failed");
-      if (res?.error?.tag) err._tag = res.error.tag;
-      if (res?.error?.hint) err.hint = res.error.hint;
-      if (res?.error?.detail) err.detail = res.error.detail;
-      if (Number.isFinite(res?.error?.status)) err.status = res.error.status;
-      if (Number.isFinite(res?.error?.causeStatus)) err.causeStatus = res.error.causeStatus;
-      if (useMinimalVariant && isVariantRejection(err)) {
-        useMinimalVariant = false;
-        continue;
-      }
-      const status = Number(err.status ?? err.causeStatus ?? 0);
-      if (attempt < 2 && isTransientStatus(status)) {
-        await sleep(1200 * (attempt + 1), signal);
-        continue;
-      }
-      throw err;
-    }
-    return "";
+    signal.throwIfAborted();
+    const { providerID, id, variant } = model;
+    const res = await generateText({ prompt, model:{providerID,id,variant} }, {location:{directory:session.directory},signal});
+    if (!res?.ok) throw Object.assign(new Error("Probe failed"),res?.error);
+    return typeof res.text === "string" ? res.text.trim() : "";
   };
 
   try {
@@ -150,32 +101,26 @@ export async function runCcfpCheck(options: {
     const responses: Record<string, string> = {};
     let firstError: string | undefined;
     const queue = [...probes];
-    const concurrency = 3;
-
-    await Promise.all(
-      Array.from({ length: concurrency }, async () => {
-        while (queue.length && !signal.aborted) {
-          const probe = queue.shift()!;
-          try {
-            const text = await callProbe(probe.prompt);
-            if (text) responses[probe.id] = text;
-            else if (!firstError) firstError = "Model returned empty response";
-          } catch (err: any) {
-            if (!firstError) firstError = extractFailureReason(err, "model");
-          } finally {
-            doneCount++;
-            options.onProgress?.({
-              ref,
-              method: "ccfp",
-              stage: "sampling",
-              samplesDone: doneCount,
-              samplesTotal: probes.length,
-              startedAt,
-            });
-          }
-        }
-      }),
-    );
+    for (const probe of queue) {
+      try {
+        const text = await callProbe(probe.prompt);
+        if (text) responses[probe.id] = text;
+        else if (!firstError) firstError = "Model returned empty response";
+      } catch (err: any) {
+        if (!firstError) firstError = extractFailureReason(err, "model");
+        break;
+      } finally {
+        doneCount++;
+        options.onProgress?.({
+          ref,
+          method: "ccfp",
+          stage: "sampling",
+          samplesDone: doneCount,
+          samplesTotal: probes.length,
+          startedAt,
+        });
+      }
+    }
 
     if (timedOut) {
       throw Object.assign(new Error("CCFingerprint check timed out"), { checkTimeout: true, checkStage: "model" });

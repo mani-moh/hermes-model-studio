@@ -615,7 +615,10 @@ test('groupModelsByCanonical collapses duplicate providers and picks verified/ch
   const cheap = { id: 'shared-1', name: 'Shared 1', providerID: 'cheap', provider: 'Cheap', price: { input: 1, output: 2, currency: 'USD' }, limit: {}, variants: [], analysis: rec };
   const verified = { id: 'shared-1', name: 'Shared 1', providerID: 'verified', provider: 'Verified', price: { input: 3, output: 6, currency: 'USD' }, limit: {}, variants: [], analysis: rec };
   const groups = explorer.groupModelsByCanonical([expensive, cheap, verified], { input: 1000, output: 500, currency: 'USD' }, DEFAULT_BENCHMARK, {
-    [explorer.modelRef(verified)]: { mismatch: 'match' },
+    [explorer.modelRef(expensive)]: { mismatch:'match', label:'Legacy', probability:1 },
+    [explorer.modelRef(verified)]: { modelID:verified.id, mismatch:'match', label:verified.id, probability:.96,
+      matches:[{model:verified.id,label:verified.id,probability:.96}],provenance:{host:'opencode',route:'c'.repeat(64)},
+      evidence:{bankDate:'2026-12-30',bankSize:90,sha256:'a'.repeat(64),covered:true,valid:3,secondLabel:verified.id,secondProbability:.94}},
   });
   assert.equal(groups.length, 1);
   assert.equal(groups[0].providerCount, 3);

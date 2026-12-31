@@ -4,7 +4,8 @@ import { EMBED_SCRIPT } from "./embed.js";
 import { webApps } from "../src/shared/web-tasks.js";
 import { summarizeQuickTest } from "../src/shared/quick-test.js";
 import { DEFAULT_BENCHMARK, buildAAIndex, matchAnalysis, metrics, modelRef, toCSV } from "../src/shared/explorer.js";
-import { extractFailureReason, runVerificationCheck } from "../src/gui/services/detector.js";
+import { runAudit } from "../src/gui/services/verificationAudit.js";
+import { verificationVerdict,verificationBudget } from "../src/shared/verification.js";
 import { runCcfpCheck } from "../src/gui/services/ccfpDetector.js";
 import { runStyleCheck } from "../src/gui/services/styleDetector.js";
 
@@ -380,7 +381,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const method = message.method;
     try {
       let result: any;
-      const taskRpc = method === "rpc" && message.input?.method === "webTasks";
+      const taskRpc = method === "rpc" && ["webTasks","verificationRoute","verificationSave","publicEvidence"].includes(message.input?.method) || (method === "rpc" && !!message.input?.input?.verification);
       if (taskRpc || method === "openWebPane" || method === "openWebApp") {
         const routed = Sessions?.Routed?.();
         if (!embedID || embed !== embedID || !routed || routed.id !== embedSession || routed.directory !== embedDirectory
@@ -453,14 +454,14 @@ module.exports = plugin.defineWindow((ctx) => {
           timeout: 300,
         };
         let response = await serverRpcCall(String(input.method), input.input || {}, requestOptions);
-        if (!response?.ok && response.status === 400 && input.server && input.method !== "webTasks") {
+        if (!response?.ok && response.status === 400 && input.server && !["webTasks","generateText","verificationRoute","verificationSave","verificationCancel","publicEvidence"].includes(input.method)) {
           response = await serverRpcCall(String(input.method), input.input || {}, {
             directory: input.directory || directoryFor(),
             timeout: 300,
           });
         }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
-        if (message.catalogChunks === true && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method)) {
+        if (message.catalogChunks === true && ["catalog", "analysis", "quickTestList", "verificationList", "settingsGet", "settingsUpdate", "webTasks"].includes(input.method)) {
           const text = typeof response.text === "string" && response.text.length
             ? response.text : JSON.stringify(response.json ?? response);
           postCatalog(embed, requestID, text);
@@ -601,8 +602,9 @@ module.exports = plugin.defineWindow((ctx) => {
       const text = model.searchText ?? `${model.name || ""} ${model.id} ${model.provider || ""} ${model.providerID}`.toLowerCase();
       const record = state.verifications?.[ref];
       const free = model.price?.input === 0 && model.price?.output === 0;
-      const verified = Boolean(record?.label && Number.isFinite(record?.probability));
-      const suspect = record?.mismatch === "mismatch" || record?.decision === "failed" || record?.decision === "not_model";
+      const verdict = record && verificationVerdict(record);
+      const verified = verdict?.kind === 'exact';
+      const suspect = verdict?.tone === 'danger' || record?.decision === 'not_model';
       const matchesQuickView = modelQuickView === "all" ||
         (modelQuickView === "favorites" && favoriteRefs.has(ref)) ||
         (modelQuickView === "free" && free) ||
@@ -1126,92 +1128,22 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
     try {
       const ref = JSON.stringify([model.providerID, model.id]);
-      const previous = state.verifications?.[ref] || {};
-      const base = {
-        ...previous,
-        ref,
-        providerID: model.providerID,
-        modelID: model.id,
-        label: previous.label ?? null,
-        probability: previous.probability ?? null,
-        decision: previous.decision ?? null,
-        matches: previous.matches ?? [],
-        mismatch: previous.mismatch ?? "unknown",
-        free: typeof model.price?.input === "number" && model.price.input === 0 && model.price.output === 0,
-        source: "manual",
-        attempts: Number(previous.attempts || 0),
-        checkedAt: Date.now(),
-      };
-      const checkSession = {
-        key: `${Sessions?.Routed?.()?.serverId || "local"}\n${Sessions?.Routed?.()?.id || ""}`,
-        directory,
-        server: {
-          client: {
-            studioGenerateText: (input: AnyRecord) => rpc("generateText", input, directory),
-            rpc: () => ({
-              verificationSave: (input: AnyRecord) => rpc("verificationSave", input, directory),
-            }),
-          },
-        },
-      };
-      const onProgress = (progress: AnyRecord) => {
-        state.verificationProgress = { samplesDone: progress.samplesDone || 0, samplesTotal: progress.samplesTotal || 0, stage: progress.stage || "sampling" };
-        changed.Fire();
-      };
-      const method = (METHODS as readonly string[]).includes(state.verificationMethod) ? state.verificationMethod : "both";
-      let record = base;
-      if (method === "both" || method === "ccfp") {
-        try {
-          const ccfp = await runCcfpCheck({
-            session: checkSession,
-            model: { providerID: model.providerID, id: model.id, name: model.name },
-            ref,
-            source: "manual",
-            onProgress,
-          });
-          record = { ...record, ccfp, attempts: Number(record.attempts || 0) + 1, checkedAt: Date.now() };
-          if (method === "ccfp") {
-            await rpc("verificationSave", { ref, entry: record }, directory);
-            state.verifications[ref] = record;
-            state.verificationVersion++;
-          }
-        } catch (error: any) {
-          if (method === "ccfp") throw error;
-          state.message = `CCFingerprint was unavailable. Continuing with Dubias: ${extractFailureReason(error, error?.checkStage || "model")}`;
-        }
-      }
-      if (method === "style") {
-        const style = await runStyleCheck({
-          session: checkSession,
-          model: { providerID: model.providerID, id: model.id, name: model.name },
-          ref,
-          bank: state.styleBank || [],
-          source: "manual",
-          onProgress,
-        });
-        record = { ...record, style, attempts: Number(record.attempts || 0) + 1, checkedAt: Date.now() };
-        await rpc("verificationSave", { ref, entry: record }, directory);
-        state.verifications[ref] = record;
-        state.verificationVersion++;
-      } else if (method === "both" || method === "dubias") {
-        const dubias = await runVerificationCheck({
-          session: checkSession,
-          model: { providerID: model.providerID, id: model.id, name: model.name },
-          ref,
-          free: base.free,
-          source: "manual",
-          prevAttempts: record.attempts,
-          onProgress,
-        });
-        record = { ...dubias, ...(record.ccfp ? { ccfp: record.ccfp } : {}), ...(record.style ? { style: record.style } : {}) };
-        await rpc("verificationSave", { ref, entry: record }, directory);
-        state.verifications[ref] = record;
-        state.verificationVersion++;
-      }
-      state.message = method === "both" ? "Dubias and CCFingerprint checks saved." : `${method.toUpperCase()} check saved.`;
-      notify("Model check complete", state.message, "success");
-    } catch (error: any) {
-      state.error = extractFailureReason(error, error?.checkStage || "model");
+      const method = METHODS.includes(state.verificationMethod) ? state.verificationMethod : "both";
+      const route = await rpc('verificationRoute',{providerID:model.providerID,modelID:model.id},directory);
+      if (!route.ok) throw Error('Route unavailable');
+      const budget=verificationBudget(method);
+      if (!await Dialog?.ConfirmAsync?.({title:`Verify ${model.providerID}/${model.id}?`,body:`${route.endpoint} · ${route.credentialLabel} · up to ${budget.requests} sequential requests. Estimated ${budget.inputTokens} input, ${budget.outputTokens} output tokens. Charges may apply.`,confirmLabel:'Run verification'})) return;
+      const client={generateText:(input:AnyRecord)=>rpc('generateText',input,directory)};
+      const record=await runAudit({method,route,client,directory,model,ref,previous:state.verifications?.[ref],signal:new AbortController().signal,
+        source:'manual',styleBank:state.styleBank,onProgress:p=>{state.verificationProgress=p;changed.Fire();}});
+      const result=await rpc('verificationSave',{ref,entry:record},directory);
+      if (!result?.ok || !result.record) throw Error('Save failed');
+      state.verifications[ref]=result.record;
+      state.verificationVersion++;
+      state.message=verificationVerdict(record).label;
+      notify('Model check saved',state.message);
+    } catch {
+      state.error = 'Verification could not complete. Check the route and server plugin.';
       await loadVerifications(directory);
       notify("Model check failed", state.error, "error");
     } finally {
@@ -1235,8 +1167,8 @@ module.exports = plugin.defineWindow((ctx) => {
         ui.text(`Context ${displayNumber(model.limit?.context)} · Output ${displayNumber(model.limit?.output)} · In ${displayPrice(model.price?.input)} · Out ${displayPrice(model.price?.output)}${value.score != null ? ` · AI ${value.score.toFixed(1)}` : ""}`, { color: "text-weak", size: 11, truncate: true }),
       ]),
       model.price?.input === 0 && model.price?.output === 0 ? ui.badge({ text: "free", variant: "success" }) : null,
-      verification?.label ? ui.badge({ text: "verified", variant: "success" }) : null,
-      verification?.mismatch === "mismatch" ? ui.badge({ text: "suspect", variant: "danger" }) : null,
+      verification ? ui.badge({ text: verificationVerdict(verification).label, variant: "subtle" }) : null,
+      verification && verificationVerdict(verification).kind === "mismatch" ? ui.badge({ text: "suspect", variant: "danger" }) : null,
       model.capabilities?.reasoning ? ui.badge({ text: "reasoning", variant: "accent" }) : null,
       model.capabilities?.tools ? ui.badge({ text: "tools", variant: "subtle" }) : null,
       ui.button({ text: isFavorite ? "★" : "☆", variant: isFavorite ? "primary" : "ghost", help: isFavorite ? "Remove favorite" : "Add favorite", onPress: () => toggleFavorite(model) }),
@@ -1564,7 +1496,7 @@ module.exports = plugin.defineWindow((ctx) => {
         renderRow: (index: number) => {
           const record = records[index];
           return ui.frame({ direction: "col", gap: 3, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
-            ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: record.decision || "unknown", variant: record.mismatch === "mismatch" ? "danger" : "subtle" })]),
+            ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: verificationVerdict(record as any).label, variant: verificationVerdict(record as any).kind === "mismatch" ? "danger" : "subtle" })]),
             ui.text(fmtDate(record.checkedAt || Date.now()), { color: "text-weak", size: 11 }),
             record.ccfp ? ui.text(`CCFingerprint: ${record.ccfp.decision} · ${record.ccfp.probesAnswered}/${record.ccfp.probesTotal} probes`, { color: "text-weak", wrap: true }) : null,
             record.style ? ui.text(`Style: ${record.style.decision} · ${record.style.probesAnswered}/${record.style.probesTotal} probes`, { color: "text-weak", wrap: true }) : null,
@@ -1572,7 +1504,7 @@ module.exports = plugin.defineWindow((ctx) => {
           ]);
         },
       }) : records.length ? ui.col({ gap: 6 }, records.slice(0, 100).map((record) => ui.frame({ direction: "col", gap: 3, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
-        ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: record.decision || "unknown", variant: record.mismatch === "mismatch" ? "danger" : "subtle" })]),
+        ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: verificationVerdict(record as any).label, variant: verificationVerdict(record as any).kind === "mismatch" ? "danger" : "subtle" })]),
         ui.text(fmtDate(record.checkedAt || Date.now()), { color: "text-weak", size: 11 }),
         record.errorMessage ? ui.text(record.errorMessage, { color: "text-weak", wrap: true, selectable: true }) : null,
       ]))) : ui.text("No verification records yet.", { color: "text-weak" }),

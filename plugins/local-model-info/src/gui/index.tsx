@@ -1,3 +1,4 @@
+import {verificationVerdict} from "../shared/verification.js";
 import {
   Command,
   ComposerPill,
@@ -225,33 +226,10 @@ export default Plugin.define({
             title: `Verify ${active.providerID}/${active.modelID} with Dubias`,
           };
         }
-        let tone: ComposerPillTone | undefined;
-        let label = "Check model";
-        let title = `Verification for ${active.providerID}/${active.modelID}`;
-        if (rec.mismatch === "mismatch" || rec.ccfp?.decision === "mismatch") {
-          tone = "danger";
-          label = `Mismatch: ${rec.label ?? rec.ccfp?.declaredIdentity ?? "suspect"}`;
-          title = rec.ccfp?.reasons?.[0] || title;
-        } else if (rec.label) {
-          tone = rec.mismatch === "match" ? "success" : "warning";
-          const pct = rec.probability != null ? ` ${Math.round(rec.probability * 100)}%` : "";
-          label = `${rec.label}${pct}`;
-        } else if (rec.ccfp && rec.ccfp.decision !== "failed") {
-          tone = rec.ccfp.decision === "match" ? "success" : "warning";
-          const cap = rec.ccfp.capabilityScore != null ? `${Math.round(rec.ccfp.capabilityScore * 100)}%` : "OK";
-          label = `CCFP ${cap}${rec.ccfp.estimatedCutoff ? ` · ≥${rec.ccfp.estimatedCutoff}` : ""}`;
-        } else if (rec.errorStage || rec.decision === "failed") {
-          tone = "warning";
-          label = `Failed: ${shortFailureReason(rec.errorMessage, rec.errorStage)}`;
-          title = rec.errorMessage || title;
-        } else if (rec.decision === "unscorable") {
-          tone = "warning";
-          label = "Unscorable";
-          title = rec.errorMessage || "Model returned too few valid numbers for Dubias";
-        } else if (rec.decision === "not_model") {
-          tone = "warning";
-          label = "Unlisted model";
-        }
+        const result=verificationVerdict(rec);
+        const tone:ComposerPillTone=result.tone==='warn'?'warning':result.tone;
+        const label=result.label;
+        const title=`Verification for ${active.providerID}/${active.modelID}: ${rec.errorMessage || rec.label || label}`;
         return {
           icon: tone === "danger" ? "warning" : tone === "success" ? "circle-check" : "flask",
           tone,
