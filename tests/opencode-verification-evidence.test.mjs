@@ -2,9 +2,40 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as v from '../plugins/local-model-info/dist/shared/verification.js';
 import * as cc from '../plugins/local-model-info/dist/shared/ccfingerprint.js';
+import {buildSync} from '../plugins/local-model-info/node_modules/esbuild/lib/main.js';
 import {StudioStore,parseOptions} from '../plugins/local-model-info/dist/server/storage.js';
 
 const claim = {id:'gpt-6.3-astra'};
+function service(name) {
+  const {outputFiles}=buildSync({entryPoints:[`plugins/local-model-info/src/gui/services/${name}.ts`],bundle:true,platform:'node',format:'cjs',write:false});
+  const module={exports:{}};
+  new Function('module','exports',outputFiles[0].text)(module,module.exports);
+  return module.exports;
+}
+test('capability probes are sequential, use the selected variant and stop at a rate limit', async t=>{
+  const {runCcfpCheck}=service('ccfpDetector');
+  t.mock.method(global,'fetch',async()=>new Response(null,{status:503}));
+  const seen=[];
+  const session={directory:'/',server:{client:{studioGenerateText:async input=>{
+    seen.push(input.model.variant);await new Promise(setImmediate);
+    return {ok:false,error:{status:429}};
+  }}}};
+  await runCcfpCheck({model:{providerID:'p',id:claim.id},session,ref:'fixture',source:'manual'});
+  assert.deepEqual(seen,[undefined]);
+});
+
+test('Quick runs bounded diagnostics and no identity claim; a changed route blocks resume',async()=>{
+  const {runAudit}=service('verificationAudit');
+  const calls=[];
+  const options={model:{providerID:'p',id:claim.id,variant:'high'},source:'manual',ref:'fixture',method:'quick',signal:new AbortController().signal,
+    route:{routeFingerprint:'b'.repeat(64),endpoint:'responses',diagnostics:true},
+    client:{generateText:async input=>{calls.push(input);return {ok:true,text:'OK',metrics:{inputTokens:20,completionTokens:1}}}},directory:'/' };
+  const result=await runAudit(options);
+  assert.equal(calls.length,3);assert.equal(result.audit.requests,3);assert.equal(result.audit.inputTokens,60);
+  assert.equal(v.verificationVerdict(result).kind,'insufficient');assert.ok(calls.every(c=>c.model.variant==='high'));
+  await assert.rejects(runAudit({...options,method:'resume',previous:{provenance:{route:'a'.repeat(64)}}}),/route/i);
+  assert.equal(calls.length,3);
+});
 const candidate = (model, probability = .89) => ({model, label:model, probability});
 test('same-family and prefix lookalikes never establish the advertised version', () => {
   for (const name of ['gpt-4o', 'gpt-6.2-astra', 'gpt-6.3-astra-mini', 'gpt-6.3']) {
