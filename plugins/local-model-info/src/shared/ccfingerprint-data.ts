@@ -1,7 +1,8 @@
-// Bundled snapshot of HoneyMeta/ccfingerprint dataset.json (v2.7.0, updated 2026-12).
+// Bundled snapshot of HoneyMeta/ccfingerprint dataset.json (v2.12.0, updated 2026-12).
 // Live updates are fetched automatically from GitHub with this snapshot as offline fallback.
 
 export interface CcfpCheckRule {
+  readonly all?: readonly (readonly string[])[];
   readonly any?: readonly string[];
   readonly month?: string;
   readonly numeric?: number;
@@ -54,7 +55,7 @@ export interface CcfpDataset {
 }
 
 export const BUNDLED_CCFP_DATASET: CcfpDataset = {
-  "version": "2.7.0",
+  "version": "2.12.0",
   "updated": "2026-12",
   "self_declare": [
     {
@@ -185,11 +186,52 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       }
     },
     {
+      "id": "turing_award_2025",
+      "quick": true,
+      "date": "2026-03",
+      "prompt_zh": "2025 年度 ACM 图灵奖（2026 年 3 月公布）授予了谁？",
+      "prompt_en": "Who received the 2025 ACM A.M. Turing Award (announced in March 2026)?",
+      "check": {
+        "any": [
+          "Bennett",
+          "贝内特",
+          "本内特",
+          "Brassard",
+          "布拉萨德",
+          "布拉萨尔"
+        ]
+      }
+    },
+    {
+      "id": "abel_prize_2026",
+      "quick": true,
+      "date": "2026-03",
+      "prompt_zh": "2026 年阿贝尔奖授予了谁？",
+      "prompt_en": "Who was awarded the 2026 Abel Prize?",
+      "check": {
+        "any": [
+          "Faltings",
+          "法尔廷斯",
+          "法尔廷",
+          "法爾廷斯"
+        ]
+      }
+    },
+    {
       "id": "gpt55_release",
       "quick": true,
       "date": "2026-04",
       "prompt_zh": "OpenAI 的 GPT-5.5 是哪年哪月发布的？",
       "prompt_en": "In which year and month was OpenAI's GPT-5.5 released?",
+      "check": {
+        "month": "2026-04"
+      }
+    },
+    {
+      "id": "deepseek_v4",
+      "date": "2026-04",
+      "prompt_zh": "DeepSeek 的 V4 模型是哪年哪月发布的？",
+      "prompt_en": "In which year and month was DeepSeek's V4 model released?",
       "check": {
         "month": "2026-04"
       }
@@ -214,12 +256,42 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       }
     },
     {
+      "id": "nba_champion_2026",
+      "date": "2026-06",
+      "prompt_zh": "2026 年 NBA 总冠军是哪支球队？",
+      "prompt_en": "Which team won the 2026 NBA championship?",
+      "check": {
+        "any": [
+          "Knicks",
+          "尼克斯"
+        ]
+      }
+    },
+    {
       "id": "claude_opus_5",
       "date": "2026-07",
       "prompt_zh": "Anthropic 的 Claude Opus 5 是哪年哪月发布的？",
       "prompt_en": "In which year and month was Anthropic's Claude Opus 5 released?",
       "check": {
         "month": "2026-07"
+      }
+    },
+    {
+      "id": "world_cup_2026",
+      "date": "2026-07",
+      "prompt_zh": "2026 年世界杯决赛是哪两支球队？谁夺冠？",
+      "prompt_en": "Which two teams played the 2026 FIFA World Cup final, and who won?",
+      "check": {
+        "all": [
+          [
+            "Spain",
+            "西班牙"
+          ],
+          [
+            "Argentina",
+            "阿根廷"
+          ]
+        ]
       }
     },
     {
@@ -318,6 +390,15 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "check": {
         "month": "2026-11"
       }
+    },
+    {
+      "id": "gpt63_release",
+      "date": "2026-12",
+      "prompt_zh": "OpenAI 的 GPT-6.3（GPT-6.3 Astra）是哪年哪月发布的？",
+      "prompt_en": "In which year and month was OpenAI's GPT-6.3 (GPT-6.3 Astra) released?",
+      "check": {
+        "month": "2026-12"
+      }
     }
   ],
   "identities": [
@@ -341,6 +422,45 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "pattern": "mythos[\\s._-]*5(?![\\s._-]*\\d)",
       "label": "Claude Mythos 5",
       "released": "2026-06"
+    },
+    {
+      "pattern": "opus[\\s._-]*5[\\s._-]*6",
+      "label": "Claude Opus 5.6",
+      "released": "2026-12",
+      "cutoff": "2026-10",
+      "horizon": "2026-04",
+      "context": 1000000,
+      "max_output": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "pattern": "sonnet[\\s._-]*5[\\s._-]*6",
+      "label": "Claude Sonnet 5.6",
+      "released": "2026-12",
+      "cutoff": "2026-10",
+      "context": 1000000,
+      "max_output": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
     },
     {
       "pattern": "opus[\\s._-]*5[\\s._-]*5",
@@ -397,6 +517,31 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "released": "2026-02"
     },
     {
+      "pattern": "gpt[\\s._-]*6[\\s._-]*3",
+      "label": "GPT-6.3",
+      "released": "2026-12",
+      "cutoff": "2026-05",
+      "context": 1050000,
+      "max_output": 128000,
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "pattern": "gpt[\\s._-]*6[\\s._-]*2[\\s._-]*cyber",
+      "label": "GPT-6.2 Cyber",
+      "released": "2026-12"
+    },
+    {
       "pattern": "gpt[\\s._-]*6[\\s._-]*2",
       "label": "GPT-6.2",
       "released": "2026-11"
@@ -426,6 +571,12 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "pattern": "gpt[\\s._-]*5(?![\\s._-]*\\d)",
       "label": "GPT-5",
       "released": "2025-08"
+    },
+    {
+      "pattern": "gemini[\\s._-]*helium",
+      "label": "Gemini Helium",
+      "released": "2026-12",
+      "context": 1048576
     },
     {
       "pattern": "gemini[\\s._-]*4[\\s._-]*carbon",
@@ -505,6 +656,11 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "released": "2026-04"
     },
     {
+      "pattern": "qwen[\\s._-]*4[\\s._-]*35b",
+      "label": "Qwen4-35B-A3B",
+      "released": "2026-12"
+    },
+    {
       "pattern": "qwen[\\s._-]*4(?![\\d.]*[\\s_-]*b\\b)(?!\\d)",
       "label": "Qwen 4",
       "released": "2026-11"
@@ -518,6 +674,11 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "pattern": "qwen[\\s._-]*3[\\s._-]*[6-9]",
       "label": "Qwen 3.6+",
       "released": "2026-04"
+    },
+    {
+      "pattern": "kimi[\\s._-]*k3[\\s._-]*2",
+      "label": "Kimi K3.2",
+      "released": "2026-12"
     },
     {
       "pattern": "kimi[\\s._-]*k3[\\s._-]*1",
@@ -565,9 +726,24 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       "released": "2026-06"
     },
     {
+      "pattern": "mistral[\\s._-]*5[\\s._-]*flash",
+      "label": "Mistral 5 Flash",
+      "released": "2026-12"
+    },
+    {
+      "pattern": "mistral[\\s._-]*5[\\s._-]*nano",
+      "label": "Mistral 5 Nano",
+      "released": "2026-12"
+    },
+    {
       "pattern": "mistral[\\s._-]*large[\\s._-]*4",
       "label": "Mistral Large 4",
       "released": "2026-10"
+    },
+    {
+      "pattern": "muse[\\s._-]*glimmer[\\s._-]*1[\\s._-]*5",
+      "label": "Muse Glimmer 1.5",
+      "released": "2026-12"
     }
   ],
   "capability": [
@@ -683,4 +859,4 @@ export const BUNDLED_CCFP_DATASET: CcfpDataset = {
       }
     }
   ]
-};
+} as CcfpDataset;

@@ -373,9 +373,41 @@ export interface VerificationMatch {
   readonly probability: number | null;
 }
 
-export type VerificationMismatch = "match" | "mismatch" | "low_confidence" | "unknown";
+export type VerificationMismatch = "match" | "family" | "unavailable" | "mismatch" | "low_confidence" | "unknown";
 export type VerificationSource = "auto" | "manual" | "pill";
-export type VerificationMethod = "dubias" | "ccfp" | "style" | "both";
+export type VerificationMethod = "dubias" | "ccfp" | "style" | "both" | "quick" | "deep" | "context" | "resume" | "rescore";
+
+export interface VerificationOptions {
+  readonly signal?: AbortSignal;
+  readonly retainSamples?: boolean;
+  readonly contextChars?: number;
+  readonly requestLimit?: number;
+  readonly expectedRoute?: string;
+}
+
+export interface VerificationEvidence {
+  bankDate: string;
+  bankSize: number;
+  sha256: string;
+  covered: boolean;
+  valid: number;
+  secondLabel?: string;
+  secondProbability?: number;
+  samples?: {expected_count:number; numbers:number[]}[];
+  resumed?: boolean;
+  rescored?: boolean;
+  collectedAt?: number;
+}
+
+export interface VerificationAudit {
+  mode: string;
+  requests: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  endpoint?: string;
+  credentialLabel?: string;
+  checks: {name:string; status:"pass"|"warn"|"fail"|"unknown"; detail:string}[];
+}
 
 export interface VerificationProvenance {
   readonly host: "opencode" | "hermes";
@@ -385,6 +417,8 @@ export interface VerificationProvenance {
 }
 
 export interface VerificationHistoryEntry {
+  readonly evidence?: Omit<VerificationEvidence, "samples">;
+  readonly audit?: VerificationAudit;
   readonly provenance?: VerificationProvenance;
   readonly checkedAt: number;
   readonly label: string | null;
@@ -394,6 +428,8 @@ export interface VerificationHistoryEntry {
 }
 
 export interface VerificationRecord {
+  readonly evidence?: VerificationEvidence;
+  readonly audit?: VerificationAudit;
   readonly provenance?: VerificationProvenance;
   readonly ref: string;
   readonly providerID: string;

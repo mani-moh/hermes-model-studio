@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AAMatchPatch, ConfigScope, ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, QuickTestRecord, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, TokenLimits, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
-import { classifyVerificationMismatch } from "../shared/verification.js";
+import { classifyVerificationMismatch, validSamples } from "../shared/verification.js";
 import { stringArray } from "../shared/verification-arrays.js";
 import { isEndpointMode, type ModelEndpointMode } from "../shared/endpoints.js";
 import { modelRef } from "../shared/explorer.js";
@@ -291,6 +291,30 @@ function provenance(value: unknown): VerificationProvenance | undefined {
   };
 }
 
+function evidence(raw: any, retain = false): VerificationRecord['evidence'] {
+  if (!raw || typeof raw.covered !== 'boolean' || !/^[a-f0-9]{64}$/.test(raw.sha256) ||
+      typeof raw.bankDate !== 'string' || raw.bankDate.length > 32 || !Number.isFinite(Date.parse(raw.bankDate)) ||
+      !Number.isInteger(raw.bankSize) || raw.bankSize < 1 || raw.bankSize > 2000 || ![0,1,2,3].includes(raw.valid)) return;
+  return {bankDate:raw.bankDate, bankSize:raw.bankSize, sha256:raw.sha256, covered:raw.covered, valid:raw.valid,
+    ...(typeof raw.secondLabel === 'string' ? {secondLabel:raw.secondLabel.slice(0,128)} : {}),
+    ...(Number.isFinite(raw.secondProbability) && raw.secondProbability >= 0 && raw.secondProbability <= 1 ? {secondProbability:raw.secondProbability} : {}),
+    ...(Number.isSafeInteger(raw.collectedAt) ? {collectedAt:raw.collectedAt} : {}),
+    ...(raw.resumed === true ? {resumed:true} : {}), ...(raw.rescored === true ? {rescored:true} : {}),
+    ...(retain && validSamples(raw.samples) && raw.samples.length === raw.valid ? {samples:raw.samples.map(({numbers,expected_count}: {numbers:number[];expected_count:number}) => ({numbers:[...numbers],expected_count}))} : {})};
+}
+
+function audit(raw: any): VerificationRecord['audit'] {
+  if (!raw || !['quick','both','deep','context','dubias','ccfp','style','resume','rescore'].includes(raw.mode) ||
+      !Number.isInteger(raw.requests) || raw.requests < 0 || raw.requests > 50 || !Array.isArray(raw.checks)) return;
+  return {mode:raw.mode, requests:raw.requests,
+    ...(Number.isSafeInteger(raw.inputTokens) && raw.inputTokens >= 0 ? {inputTokens:raw.inputTokens} : {}),
+    ...(Number.isSafeInteger(raw.outputTokens) && raw.outputTokens >= 0 ? {outputTokens:raw.outputTokens} : {}),
+    ...(['responses','chat-completions','host','anthropic-messages'].includes(raw.endpoint) ? {endpoint:raw.endpoint} : {}),
+    ...(typeof raw.credentialLabel === 'string' && /^(?:host|key [a-f0-9]{8})$/.test(raw.credentialLabel) ? {credentialLabel:raw.credentialLabel} : {}),
+    checks:raw.checks.slice(0,20).filter((c:any) => ['pass','warn','fail','unknown'].includes(c?.status) && typeof c.name === 'string' && typeof c.detail === 'string')
+      .map((c:any) => ({name:c.name.slice(0,48),status:c.status,detail:c.detail.slice(0,180)}))};
+}
+
 function normalizeVerificationEntry(ref: string, raw: unknown): VerificationRecord | null {
   if (!isRecord(raw)) return null;
   let providerID = typeof raw.providerID === "string" ? raw.providerID : "";
@@ -325,13 +349,14 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
         .filter((h): h is Record<string, unknown> => isRecord(h) && typeof h.checkedAt === "number")
         .slice(0, HISTORY_LIMIT)
         .map((h) => ({
+          evidence:evidence(h.evidence), audit:audit(h.audit),
           ...(provenance(h.provenance) ? { provenance: provenance(h.provenance) } : {}),
           checkedAt: h.checkedAt as number,
           label: typeof h.label === "string" ? h.label : null,
           probability: typeof h.probability === "number" && Number.isFinite(h.probability) ? h.probability : null,
           decision: typeof h.decision === "string" ? h.decision : null,
           mismatch:
-            h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence"
+            h.mismatch === 'family' || h.mismatch === 'unavailable' || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence"
               ? h.mismatch
               : "unknown",
         }))
@@ -342,10 +367,8 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
   const probability = typeof raw.probability === "number" && Number.isFinite(raw.probability) ? raw.probability : null;
   const decision = typeof raw.decision === "string" ? raw.decision : null;
   const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : (label ? { label, model: label, probability } : null);
-  const mismatch =
-    raw.mismatch === "match" || raw.mismatch === "mismatch" || raw.mismatch === "low_confidence"
-      ? raw.mismatch
-      : classifyVerificationMismatch({ id: modelID }, topMatch, decision);
+  const bank = evidence(raw.evidence, true);
+  const mismatch = classifyVerificationMismatch({ id: modelID }, topMatch, decision, bank?.covered);
   const ccfp = isRecord(raw.ccfp) && typeof raw.ccfp.decision === "string"
     ? ({ ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) } as unknown as VerificationRecord["ccfp"])
     : undefined;
@@ -353,6 +376,7 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
 
   return {
     ref,
+    ...(bank ? {evidence:bank} : {}), ...(audit(raw.audit) ? {audit:audit(raw.audit)} : {}),
     ...(provenance(raw.provenance) ? { provenance: provenance(raw.provenance) } : {}),
     providerID,
     modelID,
@@ -659,14 +683,14 @@ export class StudioStore {
           }
         }
       } catch {
-        // start empty on read failure
+        throw new Error('Verification history could not be read. No changes were saved.');
       }
     }
     this.verificationCache = loaded;
     return { ...loaded };
   }
 
-  private pruneAndPersist(records: Record<string, VerificationRecord>): Promise<void> {
+  private async pruneAndPersist(records: Record<string, VerificationRecord>): Promise<void> {
     const refs = Object.keys(records);
     if (refs.length > VERIFICATION_LIMIT) {
       refs.sort((a, b) => (records[a]?.checkedAt ?? 0) - (records[b]?.checkedAt ?? 0));
@@ -674,9 +698,8 @@ export class StudioStore {
         delete records[stale];
       }
     }
+    if (this.backend) await this.backend.set(VERIFICATION_KEY, records);
     this.verificationCache = records;
-    if (!this.backend) return Promise.resolve();
-    return this.backend.set(VERIFICATION_KEY, records).catch(() => {});
   }
 
   async saveVerification(ref: string, entry: Partial<VerificationRecord>): Promise<VerificationRecord> {
@@ -692,6 +715,7 @@ export class StudioStore {
 
       const prevHistory = prev?.history ?? [];
       const newHistItem: VerificationHistoryEntry = {
+        evidence:evidence(normalized.evidence), audit:normalized.audit,
         ...(normalized.provenance ? { provenance: normalized.provenance } : {}),
         checkedAt: normalized.checkedAt,
         label: normalized.label,
@@ -735,12 +759,12 @@ export class StudioStore {
         await this.pruneAndPersist(records);
         return;
       }
-      this.verificationCache = {};
       if (this.backend?.remove) {
-        await this.backend.remove(VERIFICATION_KEY).catch(() => {});
+        await this.backend.remove(VERIFICATION_KEY);
       } else if (this.backend) {
-        await this.backend.set(VERIFICATION_KEY, {}).catch(() => {});
+        await this.backend.set(VERIFICATION_KEY, {});
       }
+      this.verificationCache = {};
     });
   }
 

@@ -78,7 +78,23 @@ export function validateCcfpDataset(raw: unknown): CcfpDataset | null {
   if (typeof raw.version !== "string" || typeof raw.updated !== "string") return null;
   if (!Array.isArray(raw.self_declare) || !Array.isArray(raw.knowledge)) return null;
   if (!Array.isArray(raw.identities) || !Array.isArray(raw.capability)) return null;
-  if (raw.knowledge.length < 3 || raw.capability.length < 3 || raw.identities.length < 5) return null;
+  if (!/^\d+\.\d+\.\d+$/.test(raw.version) || !/^\d{4}-\d\d/.test(raw.updated) ||
+      raw.knowledge.length < 3 || raw.capability.length < 4 || raw.identities.length < 5 || !raw.self_declare.length) return null;
+  const text = (s: unknown) => typeof s === 'string' && !!s.trim() && s.length <= 2048;
+  const list = (a: unknown) => Array.isArray(a) && a.length > 0 && a.length <= 64 && a.every(text);
+  for (const group of [raw.self_declare, raw.knowledge, raw.capability]) {
+    if (group.length > 256 || group.some(p => !text(p?.id) || !text(p.prompt_en)) || new Set(group.map(p => p.id)).size !== group.length) return null;
+  }
+  for (const {check:c} of [...raw.knowledge,...raw.capability]) {
+    if (!isRecord(c) || (c.reject && !list(c.reject)) || (c.any && !list(c.any)) ||
+        ![text(c.contains),text(c.exact),text(c.month),Number.isFinite(c.numeric),list(c.any),
+          Array.isArray(c.all) && c.all.length > 0 && c.all.every(list)].some(Boolean)) return null;
+  }
+  if (raw.capability.some(p => ![1,2,3].includes(p.tier) || !(p.weight > 0 && p.weight <= 10)) ||
+      raw.knowledge.some(p => !/^\d{4}-\d{2}$/.test(p.date))) return null;
+  // Never execute new regular expressions from a remote or locally edited dataset.
+  const known = BUNDLED_CCFP_DATASET.identities;
+  if (raw.identities.length > 256 || raw.identities.some(p => !known.some(k => k.pattern === p?.pattern && k.label === p.label))) return null;
   return {
     version: raw.version,
     updated: raw.updated,
@@ -115,10 +131,7 @@ export function evaluateCcfpCheck(rawAnswer: string, check: CcfpCheckRule): bool
   if (typeof check.numeric === "number") {
     const matches = answer.match(/-?\d+(?:\.\d+)?/g);
     if (!matches || matches.length === 0) return false;
-    // Prefer last number (models often show steps then final answer) or exact single number.
-    const last = Number(matches[matches.length - 1]);
-    const first = Number(matches[0]);
-    return last === check.numeric || first === check.numeric;
+    return matches.length === 1 && Number(matches[0]) === check.numeric;
   }
 
   if (typeof check.exact === "string") {
@@ -130,6 +143,9 @@ export function evaluateCcfpCheck(rawAnswer: string, check: CcfpCheckRule): bool
     return lower.includes(check.contains.toLowerCase());
   }
 
+  if (Array.isArray(check.all) && check.all.length) {
+    return check.all.every((group: string[]) => group.some(needle => lower.includes(needle.toLowerCase())));
+  }
   if (Array.isArray(check.any) && check.any.length > 0) {
     return check.any.some((needle) => lower.includes(needle.toLowerCase()));
   }
@@ -272,13 +288,7 @@ export function scoreCcfpResponses(
     }
 
     if (!answer || !probe.check) {
-      outcomes.push({ id: probe.id, kind: probe.kind, passed: false, date: probe.date, tier: probe.tier });
-      if (probe.kind === "capability") {
-        capTotal++;
-        capWeightedTotal += probe.weight ?? 1;
-      } else {
-        knowTotal++;
-      }
+      outcomes.push({ id: probe.id, kind: probe.kind, passed: null, date: probe.date, tier: probe.tier });
       continue;
     }
 
@@ -324,9 +334,17 @@ export function scoreCcfpResponses(
     reasons.push(`Low Tier 1–3 capability score (${Math.round(capabilityScore * 100)}%) for a flagship model`);
   }
 
+  const declaration = responses[probes.find(p => p.kind === "self_declare")?.id ?? ""] ?? "";
+  const tier = /\b(astra|sol|mini|nano)\b/i.exec(claimedModelId)?.[1];
+  if (answered.length !== probes.length || (decision === "match" &&
+      (!claimedProfile || claimedProfile.label !== declaredProfile?.label || (tier && !declaration.toLowerCase().includes(tier.toLowerCase())) ||
+       capTotal < 4 || (capabilityScore ?? 0) < .75 || knowPassed < 2))) {
+    decision = "unknown";
+    reasons.push("Incomplete or conflicting declaration, capabilities or dated knowledge.");
+  }
   if (reasons.length === 0) {
     const capTxt = capabilityScore != null ? `${Math.round(capabilityScore * 100)}% capability (${capPassed}/${capTotal})` : null;
-    const cutTxt = latestCutoff ? `cutoff ≥ ${latestCutoff}` : knowTotal > 0 ? `0/${knowTotal} dated knowledge` : null;
+    const cutTxt = latestCutoff ? `Latest dated answer: ${latestCutoff}` : knowTotal > 0 ? `0/${knowTotal} dated knowledge` : null;
     if (capTxt) reasons.push(capTxt);
     if (cutTxt) reasons.push(cutTxt);
   }
