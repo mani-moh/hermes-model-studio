@@ -49,6 +49,16 @@ async function studio(catalog, records = {}, chunked = false, globals = {}) {
   return { body, calls, results, press: label => click(button(body, label)) };
 }
 
+test('verification exposes bounded modes, keeps paid probes and public lookup idle, and downgrades legacy matches', async () => {
+  const ref = '["p","atlas"]';
+  const h = await studio(compact, { [ref]: { ref,providerID:'p',modelID:'atlas',label:'gpt-4o',probability:0.9,mismatch:'match',matches:[] } });
+  await click(elements(h.body).find(n=>n.localName==='button' && /^Verification/.test(n.textContent)));
+  assert.match(h.body.textContent,/Insufficient evidence/);
+  assert.match(h.body.textContent,/Context audit/);
+  assert.match(h.body.textContent,/Public reports/);
+  assert.ok(!h.calls.some(x=>['generateText','publicEvidence'].includes(x.input?.method)));
+});
+
 test('Web tasks keeps the prompt on the server until copy and shares only the selected reply', async () => {
   const { body, calls, results, press } = await studio(compact, {}, true);
   results.webTasks = { tasks: [] };

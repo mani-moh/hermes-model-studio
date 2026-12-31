@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as v from '../plugins/local-model-info/dist/shared/verification.js';
 import * as cc from '../plugins/local-model-info/dist/shared/ccfingerprint.js';
+import {StudioStore,parseOptions} from '../plugins/local-model-info/dist/server/storage.js';
 
 const claim = {id:'gpt-6.3-astra'};
 const candidate = (model, probability = .89) => ({model, label:model, probability});
@@ -35,4 +36,52 @@ test('conflicting rounds and missing references are explicit and conservative', 
   assert.equal(v.verificationVerdict({...current,evidence:{...evidence,covered:false}}).kind,'unavailable');
   assert.equal(v.verificationVerdict({...current,evidence:{...evidence,secondLabel:'gpt-4o'}}).kind,'inconsistent');
   assert.equal(v.verificationVerdict({...current,evidence,decision:'failed'}).kind,'failed');
+});
+
+test('durable history rejects write failures and drops malformed samples', async () => {
+  let state, fail = true;
+  const backend = {get:async()=>state, set:async(_,v)=>{ if(fail)throw Error('offline');state=v; }};
+  const store = new StudioStore(backend,parseOptions({}));
+  const ref = JSON.stringify(['12zx',claim.id]);
+  const row = {label:'gpt-4o',probability:.99,mismatch:'match',evidence:{bankDate:'2026-12-30',bankSize:90,sha256:'a'.repeat(64),covered:true,valid:3,samples:[{expected_count:300,numbers:[-3,'secret']}]}};
+  await assert.rejects(store.saveVerification(ref,row));
+  assert.deepEqual(await store.listVerifications(),{});
+  fail=false;
+  await store.saveVerification(ref,row);
+  const saved=(await new StudioStore(backend,parseOptions({})).listVerifications())[ref];
+  assert.equal(saved.history[0].evidence.bankSize,90);
+  assert.equal(saved.mismatch,'family');
+  assert.equal(saved.evidence.samples,undefined);
+});
+
+test('verification transport binds the server route, caps and serializes Responses',async t=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const p={id:'12zx',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'private-fixture'}};
+  const m={...claim,providerID:p.id,modelID:'actual-model',package:'@opencode/ai/providers/openai-compatible/responses'};
+  const ctx={model:{list:async()=>({data:[m]})},provider:{list:async()=>({data:[p]})}};
+  let inFlight=0,peak=0,count=0;
+  t.mock.method(global,'fetch',async(url,init)=>{
+    count++;peak=Math.max(peak,++inFlight);await new Promise(setImmediate);inFlight--;
+    assert.equal(String(url),'https://fixture.invalid/v1/responses');
+    assert.equal(init.redirect,'error');
+    const body=JSON.parse(init.body);
+    assert.equal(body.model,'actual-model');assert.equal(body.max_output_tokens,4096);
+    return new Response('data: '+JSON.stringify({type:'response.completed',response:{status:'completed',model:'actual-model',output:[{content:[{type:'output_text',text:'test'}]}],usage:{input_tokens:36,output_tokens:3}}})+'\n\n');
+  });
+  const svc=verificationTransport(ctx,new AbortController().signal);
+  const route=await svc.route(m);assert.equal(route.ok,true);assert.doesNotMatch(JSON.stringify(route),/private-fixture/);
+  const call=()=>svc.generate({model:m,prompt:'test',verification:{probe:'fingerprint',routeFingerprint:route.routeFingerprint}});
+  const out=await Promise.all([call(),call()]);assert.equal(peak,1);assert.equal(out[0].text,'test');assert.equal(out[1].metrics.inputTokens,36);
+  p.settings.apiKey='changed';assert.equal((await call()).ok,false);assert.equal(count,2);
+});
+
+test('public evidence is opt-in, exact-host and credential-free',async t=>{
+  const {publicEvidence}=await import('../plugins/local-model-info/dist/server/provider-evidence.js');
+  let count=0;
+  t.mock.method(global,'fetch',async(url,init)=>{
+    count++;assert.equal(url,'https://mozhenzhen.com/api/mzz/mcp');assert.equal(init.credentials,'omit');
+    return Response.json({result:{structuredContent:{found:true,provider:{official_url:'https://unrelated.example/',slug:'test'}}}});
+  });
+  assert.equal((await publicEvidence({host:'localhost'})).status,'unknown');assert.equal(count,0);
+  assert.equal((await publicEvidence({host:'example.com'})).status,'unknown');assert.equal(count,1);
 });
