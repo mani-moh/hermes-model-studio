@@ -2,6 +2,13 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.2.0 — 2026-12-31
+
+- Verify Dubias reference updates against the upstream manifest and mark fallback data. Distinguish strong exact matches from family similarity, missing references and insufficient evidence.
+- Add Quick, Standard, Deep and context checks in the OpenCode Verification tab, with cost estimates, cancellation, opt-in monitoring and optional numeric sample retention for resume and rescoring.
+- Serialize verification requests per provider, respect rate limits on direct routes, and fix missing usage fields that could cause OpenCode to reject RPC results.
+- Show capability, protocol, reported usage and public provider reports separately. See [the verification guide](docs/OPENCODE.md#checking-a-providers-model) for limits and privacy details.
+
 ## 1.1.1 — 2026-12-29
 
 - Fixed automatic withdrawal of models absent from complete provider inventories, including configured aliases, host registry disabling, persistence and restoration.
