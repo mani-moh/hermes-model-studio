@@ -75,11 +75,23 @@ export const StudioRpc = Rpc.define({
     },
     analysis: rpc.methods.analysis,
     connectAnalysis: rpc.methods.connectAnalysis,
+    verificationRoute: {
+      input: {type:'object',properties:{providerID:{type:'string'},modelID:{type:'string'},variant:{type:'string'}},required:['providerID','modelID'],additionalProperties:false},
+      output: {type:'object'},
+    },
+    verificationCancel: {
+      input: {type:'object',properties:{requestID:{type:'string',maxLength:80}},required:['requestID'],additionalProperties:false},output:{type:'object'},
+    },
+    publicEvidence: {
+      input:{type:'object',properties:{host:{type:'string',maxLength:253},free:{type:'boolean'}},additionalProperties:false},output:{type:'object'},
+    },
     generateText: {
       input: {
         ...rpc.methods.generateText.input,
         properties: {
           ...rpc.methods.generateText.input.properties,
+          prompt:{type:'string',maxLength:33000},
+          verification:{type:'object',properties:{probe:{type:'string',enum:['fingerprint','capability','style','protocol','tokenizer','cache','tool','structured','image','context']},routeFingerprint:{type:'string',maxLength:64},requestID:{type:'string',maxLength:80}},required:['probe','routeFingerprint'],additionalProperties:false},
           maxOutputTokens: { type: "integer", minimum: 1, maximum: 32 },
         },
       },

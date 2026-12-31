@@ -13,6 +13,8 @@ import type { Plugin } from "@opencode/plugin";
 import { createHistoryHooks, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
+import {verificationTransport} from './verification-transport.js';
+import {publicEvidence} from './provider-evidence.js';
 
 export { rpc, StudioRpc };
 
@@ -192,6 +194,7 @@ const plugin = {
   id: "local-model-info",
   async setup(ctx: any) {
     const lifetime = new AbortController();
+    const checks = verificationTransport(ctx,lifetime.signal);
     const options = parseOptions(ctx.options);
     const store = new StudioStore(ctx.storage, options);
     const directory = ctx.location?.directory ?? ctx.directory;
@@ -349,11 +352,15 @@ const plugin = {
           return { connected: false, status: "Could not save AA key. Check the key and try again." };
         }
       },
+      verificationRoute: checks.route,
+      verificationCancel: ({requestID}:{requestID:string}) => checks.cancel(requestID),
+      publicEvidence: (input:{host?:string;free?:boolean}) => publicEvidence(input,lifetime.signal),
       async generateText(
-        input: { prompt: string; model: { providerID: string; id: string; variant?: string } },
+        input: Parameters<typeof checks.generate>[0],
         context?: { signal?: AbortSignal },
       ) {
         const signal = context?.signal ? AbortSignal.any([lifetime.signal, context.signal]) : lifetime.signal;
+        if (input.verification || input.maxOutputTokens != null) return checks.generate(input,signal);
         try {
           const generate = ctx.experimental?.generate?.text ?? ctx.generate?.text;
           if (typeof generate !== "function") {
@@ -461,6 +468,12 @@ const plugin = {
       },
       async verificationSave(input: { ref: string; entry: Partial<VerificationRecord> }) {
         const entry = { ...input.entry };
+        if (entry.provenance?.host === 'opencode' && entry.provenance.route && !entry.evidence?.rescored) {
+          const route = await checks.route({providerID:entry.providerID!,modelID:entry.modelID,variant:entry.variant});
+          if (!route.ok || route.routeFingerprint !== entry.provenance.route || input.ref !== JSON.stringify([entry.providerID,entry.modelID])) {
+            return {ok:false,message:'Verification route changed before save. Run a new check.'};
+          }
+        }
         if (!entry.mismatch && entry.modelID) {
           entry.mismatch = classifyVerificationMismatch(
             { id: entry.modelID },
