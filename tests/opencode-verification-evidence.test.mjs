@@ -57,6 +57,16 @@ test('Quick runs bounded diagnostics and no identity claim; a changed route bloc
   await assert.rejects(runAudit({...options,method:'resume',previous:{provenance:{route:'a'.repeat(64)}}}),/route/i);
   assert.equal(calls.length,3);
 });
+
+test('audits retain the route fingerprint used by stale-route badges and exact verdicts', async () => {
+  const {runAudit}=service('verificationAudit');
+  const routeFingerprint='c'.repeat(64);
+  const row=await runAudit({model:{providerID:'p',id:claim.id},source:'manual',ref:'fixture',method:'quick',
+    signal:new AbortController().signal,route:{routeFingerprint,endpoint:'responses',diagnostics:true},
+    client:{generateText:async()=>({ok:true,text:'OK',metrics:{inputTokens:2,completionTokens:1,totalTokens:3}})},directory:'/'});
+  assert.equal(row.provenance?.routeFingerprint,routeFingerprint);
+  assert.equal(row.provenance?.route,undefined);
+});
 const candidate = (model, probability = .89) => ({model, label:model, probability});
 test('audit cancellation targets only its pending request and stops before the next probe',async()=>{
   const {runAudit}=service('verificationAudit');
