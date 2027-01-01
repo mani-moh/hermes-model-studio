@@ -25,7 +25,9 @@ export async function boundedText(response:Response, limit=2_000_000) {
 }
 
 function decode(raw:string, responses:boolean, model:string, probe:string) {
-  let text = '', usage:any, toolName = '', args = '', reported:string | undefined, completed = false;
+  let text = '', usage:any, toolName = '', args = '', completed = false;
+  const reportedModels = new Set<string>();
+  const toolCalls:any[] = [];
   const sse = /^data:/m.test(raw);
   const frames = sse ? raw.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim()) : [raw];
   for (const line of frames) {
@@ -33,7 +35,7 @@ function decode(raw:string, responses:boolean, model:string, probe:string) {
     const frame = JSON.parse(line);
     if (frame.error || ['response.failed','response.incomplete','error'].includes(frame.type)) return failure('incomplete');
     const data = frame.response ?? frame;
-    if (typeof data.model === 'string') reported = data.model;
+     if (typeof data.model === 'string') reportedModels.add(data.model);
     usage = data.usage ?? usage;
     if (responses) {
       if (frame.type === 'response.output_text.delta') text += frame.delta;
@@ -41,23 +43,32 @@ function decode(raw:string, responses:boolean, model:string, probe:string) {
       completed = data.status === 'completed';
       const output = data.output ?? [];
       text = output.flatMap((item:any)=>item.content ?? []).filter((c:any)=>c.type === 'output_text').map((c:any)=>c.text).join('') || text;
-      const call = output.find((item:any)=>item.type === 'function_call');
-      if (call) {toolName = call.name; args = call.arguments;}
+       for (const call of output.filter((item:any)=>item.type === 'function_call')) {
+         toolCalls.push(call);
+         if (!toolName) {toolName = call.name; args = call.arguments;}
+       }
     } else {
       const choice = data.choices?.[0];
       const msg = choice?.delta ?? choice?.message;
       if (typeof msg?.content === 'string') text += msg.content;
-      const call = msg?.tool_calls?.[0]?.function;
-      if (call) {toolName += call.name ?? ''; args += call.arguments ?? '';}
+       for (const item of msg?.tool_calls ?? []) {
+         const call=item?.function;
+         if (!call) continue;
+         toolCalls.push(call);
+         toolName += call.name ?? ''; args += call.arguments ?? '';
+       }
       if (choice?.finish_reason) completed = ['stop','tool_calls'].includes(choice.finish_reason);
     }
   }
   if (!completed || (!text && !toolName)) return failure('incomplete');
-  let tool = false;
-  if (probe === 'tool' && toolName === 'record_answer') {
+   let tool = false;
+   if (probe === 'tool' && toolCalls.length === 1 && toolName === 'record_answer') {
     try { const obj = JSON.parse(args); tool = obj.answer === 17 && Object.keys(obj).length === 1; } catch { /* malformed call */ }
   }
-  return {ok:true as const,text,metrics:{tool,modelMatches:reported ? reported === model : undefined,
+   const modelMatches=reportedModels.size ? reportedModels.size === 1 && reportedModels.has(model) : undefined;
+   const streamConsistent=(reportedModels.size <= 1 && (probe !== 'tool' || toolCalls.length === 1)) &&
+     (!reportedModels.size || reportedModels.has(model));
+   return {ok:true as const,text,metrics:{tool,modelMatches,streamConsistent,
     inputTokens:count(usage?.input_tokens ?? usage?.prompt_tokens),completionTokens:count(usage?.output_tokens ?? usage?.completion_tokens),
     cachedTokens:count(usage?.input_tokens_details?.cached_tokens ?? usage?.prompt_tokens_details?.cached_tokens),
     totalTokens:count(usage?.total_tokens),outputLimitApplied:true}};
@@ -99,6 +110,17 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
   }
   async function route(target:Target) {
     try { return (await resolve(target)).info; } catch {return {ok:false as const,message:'Selected provider route unavailable. Refresh the catalog.'};}
+  }
+  async function reviewRoutes(records:Record<string,any>) {
+    const reviewed:Record<string,any>={};
+    for (const [ref,record] of Object.entries(records ?? {})) {
+      const savedRoute=record?.provenance?.routeFingerprint ?? record?.provenance?.route;
+      const current=await route({providerID:record?.providerID,id:record?.modelID,variant:record?.variant});
+      reviewed[ref]=(!savedRoute || !current.ok || current.routeFingerprint !== savedRoute)
+        ? {...record,routeStale:true}
+        : record;
+    }
+    return reviewed;
   }
   async function dispatch(input:Request, signal:AbortSignal) {
     const {model:target,verification:binding,prompt} = input;
@@ -175,5 +197,5 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     tails.set(provider,tail);
     return job;
   }
-  return {route,generate,cancel:(id:string)=>{pending.get(id)?.abort();return {ok:true};}};
+  return {route,reviewRoutes,generate,cancel:(id:string)=>{pending.get(id)?.abort();return {ok:true};}};
 }

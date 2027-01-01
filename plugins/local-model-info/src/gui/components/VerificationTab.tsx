@@ -2,7 +2,7 @@ import { For, Show, createMemo, createSignal, onMount, onCleanup, createEffect }
 import {sleep} from '../services/detector.js';
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { modelRef } from "../../shared/explorer.js";
-import { verificationVerdict } from '../../shared/verification.js';
+import { monitorCanContinue, verificationVerdict } from '../../shared/verification.js';
 import { stringArray, styleMatches, verificationMatches } from "../../shared/verification-arrays.js";
 import type { VerificationMethod, VerificationRecord } from "../../shared/types.js";
 import { formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
@@ -48,8 +48,8 @@ export function VerificationTab(props: {
         if(i) await sleep(minutes*60000,signal);
         if(signal.aborted || selection()!==target) break;
         const result=await props.store.verifyModel({...model,variant:current.variant},'manual','both',{signal,monitorMinutes:minutes,expectedRoute});
-        if(!result?.provenance?.route || result.decision==='failed' || result.evidence?.valid!==3) break;
-        expectedRoute=result.provenance.route;
+         if(!result || !monitorCanContinue(result)) break;
+         expectedRoute=result.provenance?.routeFingerprint ?? result.provenance?.route;
       }
     } catch(err:any) { if(!signal.aborted) props.ctx.toast.show({variant:'error',title:'Monitoring stopped',description:err.message}); }
     finally {monitoring=undefined;setMonitor(false);}
@@ -96,7 +96,7 @@ export function VerificationTab(props: {
     return ref ? props.store.verifications[ref] ?? null : null;
   });
 
-  async function verifyActiveModel(method: VerificationMethod = "both") {
+  async function verifyActiveModel(method: VerificationMethod = "both", extra: {contextSteps?:number} = {}) {
     const active = props.screen.composer.model();
     if (!active) {
       props.ctx.toast.show({ variant: "error", title: "No active model", description: "Select a model first." });
@@ -117,7 +117,7 @@ export function VerificationTab(props: {
         },
         "manual",
         method,
-        {retainSamples:retain(),contextChars:contextChars()},
+         {retainSamples:retain(),contextChars:contextChars(),...extra},
       );
       if (rec) setSelectedRef(rec.ref);
     } catch (error: any) {
@@ -212,8 +212,9 @@ export function VerificationTab(props: {
               <button class="ms-btn ms-btn-sm ms-btn-primary" onClick={()=>void verifyActiveModel('both')}>Standard · 12</button>
               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('deep')}>Deep · 50</button>
               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('dubias')}>Dubias · up to 5</button>
-              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('style')}>Style · 6</button>
-              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context')}>Context audit · 1</button>
+               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('style')}>Style · 6</button>
+               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context')}>Context audit · 1</button>
+               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context',{contextSteps:3})}>Progressive context · 3</button>
               <label>Padding characters <input type="number" min="1024" max="32000" value={contextChars()} onChange={e=>setContextChars(Math.min(32000,Math.max(1024,Number(e.currentTarget.value)||8192)))} /></label>
             </div>
             <small>Quick checks protocol and usage. Standard adds identity and capabilities. Deep repeats fingerprinting and checks the tokenizer, cache, schema, tools and an image. Counts are maximum requests.</small>
@@ -461,9 +462,12 @@ export function VerificationTab(props: {
                 >
                   {(cf) => (
                     <>
-                      <Show when={cf().errorMessage}>
-                        <div class="ms-alert ms-alert-danger">{cf().errorMessage}</div>
-                      </Show>
+                       <Show when={cf().errorMessage}>
+                         <div class="ms-alert ms-alert-danger">{cf().errorMessage}</div>
+                       </Show>
+                       <Show when={cf().decision === "unknown"}>
+                         <div class="ms-alert ms-alert-warn">Capabilities inconclusive; this result does not establish model identity.</div>
+                       </Show>
                       <div class="ms-kv" style={{ "font-size": "11.5px" }}>
                         <span class="ms-kv-k">Database</span>
                         <span class="ms-kv-v">v{cf().datasetVersion} ({cf().datasetUpdated})</span>

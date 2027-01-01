@@ -306,13 +306,24 @@ function evidence(raw: any, retain = false): VerificationRecord['evidence'] {
 function audit(raw: any): VerificationRecord['audit'] {
   if (!raw || !['quick','both','deep','context','dubias','ccfp','style','resume','rescore'].includes(raw.mode) ||
       !Number.isInteger(raw.requests) || raw.requests < 0 || raw.requests > 50 || !Array.isArray(raw.checks)) return;
+  const probes = Array.isArray(raw.probes) ? raw.probes.slice(0,50).filter((probe:any) => probe && typeof probe.probe === 'string' && (probe.status === 'completed' || probe.status === 'failed')).map((probe:any) => ({
+    probe:probe.probe.slice(0,48), status:probe.status,
+    ...(Number.isSafeInteger(probe.inputTokens) && probe.inputTokens >= 0 ? {inputTokens:probe.inputTokens} : {}),
+    ...(Number.isSafeInteger(probe.outputTokens) && probe.outputTokens >= 0 ? {outputTokens:probe.outputTokens} : {}),
+    ...(Number.isSafeInteger(probe.totalTokens) && probe.totalTokens >= 0 ? {totalTokens:probe.totalTokens} : {}),
+    ...(Number.isSafeInteger(probe.cachedTokens) && probe.cachedTokens >= 0 ? {cachedTokens:probe.cachedTokens} : {}),
+    ...(typeof probe.modelMatches === 'boolean' ? {modelMatches:probe.modelMatches} : {}),
+    ...(typeof probe.streamConsistent === 'boolean' ? {streamConsistent:probe.streamConsistent} : {}),
+    ...(Number.isSafeInteger(probe.elapsedMs) && probe.elapsedMs >= 0 ? {elapsedMs:probe.elapsedMs} : {}),
+  })) : undefined;
   return {mode:raw.mode, requests:raw.requests,
     ...(Number.isSafeInteger(raw.inputTokens) && raw.inputTokens >= 0 ? {inputTokens:raw.inputTokens} : {}),
     ...(Number.isSafeInteger(raw.outputTokens) && raw.outputTokens >= 0 ? {outputTokens:raw.outputTokens} : {}),
     ...(['responses','chat-completions','host','anthropic-messages'].includes(raw.endpoint) ? {endpoint:raw.endpoint} : {}),
     ...(typeof raw.credentialLabel === 'string' && /^(?:host|key [a-f0-9]{8})$/.test(raw.credentialLabel) ? {credentialLabel:raw.credentialLabel} : {}),
-    checks:raw.checks.slice(0,20).filter((c:any) => ['pass','warn','fail','unknown'].includes(c?.status) && typeof c.name === 'string' && typeof c.detail === 'string')
-      .map((c:any) => ({name:c.name.slice(0,48),status:c.status,detail:c.detail.slice(0,180)}))};
+     ...(probes?.length ? {probes} : {}),
+     checks:raw.checks.slice(0,20).filter((c:any) => ['pass','warn','fail','unknown'].includes(c?.status) && typeof c.name === 'string' && typeof c.detail === 'string')
+       .map((c:any) => ({name:c.name.slice(0,48),status:c.status,detail:c.detail.slice(0,180)}))};
 }
 
 function scalarFields(raw: Record<string,unknown>, fields:string) {
@@ -369,8 +380,8 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
           label: typeof h.label === "string" ? h.label : null,
           probability: typeof h.probability === "number" && Number.isFinite(h.probability) ? h.probability : null,
           decision: typeof h.decision === "string" ? h.decision : null,
-          mismatch:
-            h.mismatch === 'family' || h.mismatch === 'unavailable' || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence"
+           mismatch:
+             h.mismatch === 'family' || h.mismatch === 'unavailable' || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "inconsistent" || h.mismatch === "low_confidence"
               ? h.mismatch
               : "unknown",
         }))
@@ -412,6 +423,7 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
     free: raw.free === true,
     source: raw.source === "auto" || raw.source === "pill" ? raw.source : "manual",
     ...(raw.staleDetector === true ? { staleDetector: true } : {}),
+    ...(raw.routeStale === true ? { routeStale: true } : {}),
     attempts: typeof raw.attempts === "number" && Number.isFinite(raw.attempts) ? Math.max(1, raw.attempts) : 1,
     checkedAt: typeof raw.checkedAt === "number" && Number.isFinite(raw.checkedAt) ? raw.checkedAt : Date.now(),
     ...(typeof raw.errorStage === "string" ? { errorStage: raw.errorStage } : {}),

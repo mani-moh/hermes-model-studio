@@ -750,11 +750,12 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         if (!route?.ok || !route.routeFingerprint) throw Error('Verification route unavailable. Check that the server and UI versions match.');
         if (options.expectedRoute && options.expectedRoute !== route.routeFingerprint) throw Error('Verification route changed. Monitoring stopped.');
         if (runSignal.aborted) return null;
-        const budget=verificationBudget(method,options.contextChars);
+         const budget=verificationBudget(method,options.contextChars,options.contextSteps);
         const price=model.price;
         const cost=price.input!=null && price.output!=null ? `Estimated ${price.currency ?? 'USD'} ${((budget.inputTokens*price.input+budget.outputTokens*price.output)/1e6).toFixed(4)} at catalog rates.` : 'Price unavailable.';
-        const confirm=(sessionLike.server.client as any).confirmAudit;
-        const monitor=options.monitorMinutes && method==='both' ? Math.max(15,Math.min(1440,options.monitorMinutes)) : 0;
+         const confirm=(sessionLike.server.client as any).confirmAudit;
+         if (!confirm) throw Error('Verification confirmation is required before sending probes.');
+         const monitor=options.monitorMinutes && method==='both' ? Math.max(15,Math.min(1440,options.monitorMinutes)) : 0;
         if (budget.requests && confirm && !(options.expectedRoute && monitor) && !await confirm({title:`Verify ${providerID}/${id}?`,confirm:monitor?'Start monitoring':'Run verification',description:
           `${monitor?`Three Standard runs at ${monitor}-minute intervals, up to 36 requests. Per run: `:''}${route.endpoint} · ${route.credentialLabel} · ${variant || 'default effort'}. Up to ${budget.requests} requests, one at a time. Estimated input ${budget.inputTokens} tokens, output budget ${budget.outputTokens}. ${cost} Actual usage may vary. ${options.retainSamples || method==='resume'?'Keep numeric samples on the server.':''}`})) return null;
         if (runSignal.aborted) return null;
