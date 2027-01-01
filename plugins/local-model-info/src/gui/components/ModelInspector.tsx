@@ -513,6 +513,9 @@ export function ModelInspector(props: {
           </div>
           <Show when={endpoint()?.supportsCli}>
             <div class="ms-muted">Codex routes send Responses traffic directly to the selected provider. Codex ACP also supports OpenCode tool handoff and common image attachments; it starts a fresh provider session for each model call. Claude Code routes currently accept text only.</div>
+            <Show when={(endpoint()?.effective === "codex-cli" || endpoint()?.effective === "codex-acp") && !endpoint()?.codexResponsesAdvertised}>
+              <div class="ms-alert ms-alert-warn">The provider's Responses compatibility is unknown. The selected native Codex route will be tried directly; unsupported routes fail without translation or fallback.</div>
+            </Show>
             <For each={["codex-cli", "codex-acp", "claude-cli"] as const}>{(mode) => {
               const status = () => endpoint()?.cli?.[mode]?.status;
                return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? mode === "codex-cli" || mode === "codex-acp" ? "Ready for direct provider routing" : "Ready" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Proxy/provider credential unavailable" : "Availability unknown"}</div>;

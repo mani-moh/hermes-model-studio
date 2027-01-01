@@ -1334,6 +1334,11 @@ module.exports = plugin.defineWindow((ctx) => {
              onChange: (event: any) => { if (inspected && event.value) void setModelEndpoint(inspected, event.value, directoryFor(props)); },
           }),
           ui.text(`${endpoint.source || "provider"}${endpoint.detected ? ` · detected ${endpoint.detected}` : ""}`, { color: "text-weak", size: 11 }),
+          endpoint.effective === "codex-cli" || endpoint.effective === "codex-acp"
+            ? endpoint.codexResponsesAdvertised
+              ? null
+              : ui.text("Responses support is not advertised for this provider. Codex sends native Responses requests directly and fails without translation or fallback if unsupported.", { color: "status-warning", wrap: true })
+            : null,
         ]) : null,
       ]) : null,
       comparedModels.length ? ui.frame({ direction: "col", gap: 4, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1, minH: 0 }, [
