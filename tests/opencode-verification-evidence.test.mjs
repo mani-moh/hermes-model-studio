@@ -305,3 +305,40 @@ test('Responses detects inconsistent streamed output, identity switches and extr
   const result=await svc.generate({model,prompt:'tool',verification:{probe:'tool',routeFingerprint}});
   assert.equal(result.metrics.modelMatches,false);assert.equal(result.metrics.streamConsistent,false);assert.equal(result.metrics.tool,false);
 });
+
+test('stream text disagreement alone fails the audit; non-streaming replies make no stream claim',async t=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const model={id:'m',providerID:'text'};
+  const p={id:'text',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'fixture'},package:'@opencode/ai/providers/openai-compatible/responses'};
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>({data:[model]})}},new AbortController().signal);
+  const route=await svc.route(model);
+  const response={status:'completed',model:'m',output:[{content:[{type:'output_text',text:'OK'}]}]};
+  let delta='different';
+  t.mock.method(global,'fetch',async()=>delta?new Response([{type:'response.output_text.delta',delta},{type:'response.completed',response}].map(f=>`data: ${JSON.stringify(f)}\n\n`).join('')):Response.json(response));
+  const run=()=>service('verificationAudit').runAudit({model,method:'quick',route,client:{generateText:input=>svc.generate(input)},signal:new AbortController().signal});
+  const result=await run();
+  assert.ok(result.audit.checks.some(c=>c.name==='Stream consistency' && c.status==='fail'));
+  delta='OK';assert.equal((await run()).audit.probes[0].streamConsistent,true);
+  delta='';assert.equal((await run()).audit.probes[0].streamConsistent,undefined);
+});
+
+test('review uses one catalog snapshot, legacy evidence stays inconclusive and stale reviews are reversible',async()=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const p={id:'relay',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'fixture'},package:'@opencode/ai/providers/openai-compatible/responses'};
+  let reads=0;const models=[claim.id,'other'].map(id=>({id,providerID:p.id}));
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>{reads++;return {data:models}}}},new AbortController().signal);
+  const {routeFingerprint}=await svc.route(strong);
+  const other=JSON.stringify(['relay','other']);
+  const reviewed=await svc.reviewRoutes({[strong.ref]:{...strong,routeStale:true,provenance:{host:'opencode',routeFingerprint}},[other]:{...strong,ref:other,modelID:'other'},legacy:{...strong,provenance:undefined}});
+  assert.equal(reads,2);assert.equal(v.verificationVerdict(reviewed[strong.ref]).kind,'exact');
+  assert.equal(reviewed[other].routeStale,true);assert.equal(v.verificationVerdict(reviewed.legacy).kind,'family');
+});
+
+test('monitor stops on conflicting history; stale fallback history cannot cause a conflict after restart',async()=>{
+  const older={...strong,checkedAt:5,label:'other',matches:[candidate('other')],evidence:{...strong.evidence,secondLabel:'other'}};
+  assert.equal(v.monitorCanContinue({...strong,history:[older]}),false);
+  let state;const backend={get:async()=>state,set:async(_,v)=>{state=v}};
+  const store=new StudioStore(backend,parseOptions({}));
+  await store.saveVerification(strong.ref,{...older,staleDetector:true});await store.saveVerification(strong.ref,strong);
+  assert.equal(v.verificationVerdict((await new StudioStore(backend,parseOptions({})).listVerifications())[strong.ref]).kind,'exact');
+});
