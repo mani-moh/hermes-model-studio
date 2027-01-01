@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 import harness from './model-studio-harness.cjs';
 
 const { createDocument, click, elements, button, byLabel } = harness;
@@ -58,6 +59,52 @@ test('verification exposes bounded modes, keeps paid probes and public lookup id
   assert.match(h.body.textContent,/Context audit/);
   assert.match(h.body.textContent,/Public reports/);
   assert.ok(!h.calls.some(x=>['generateText','publicEvidence'].includes(x.input?.method)));
+});
+
+// A minimal valid Dubias header lets us exercise challenge generation without
+// network access, a scoring bank, or replacing the bundled challenge generator.
+function detectorFixture() {
+  const built_at = '2026-12-30', schema = 'shared-detector-v2';
+  const header = Buffer.from(JSON.stringify({schema,bank_built_at:built_at,model_ids:['atlas'],response_counts:[108]}));
+  const bytes = Buffer.alloc(4 + Math.ceil(header.length / 4) * 4);
+  bytes.writeUInt32LE(header.length); header.copy(bytes,4);
+  const bundle = {schema:'lmfpd-data-v1',detector_schema:schema,built_at,
+    models:[{id:'atlas',display_name:'Atlas',family:'test',family_name:'Test',response_count:108}],
+    files:{'shared_detector.bin':{bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}}};
+  return async url => new Response(url.endsWith('bundle.json') ? JSON.stringify(bundle) : bytes);
+}
+
+async function recheckInEmbed(webCrypto) {
+  const ref='["p","atlas"]';
+  const record={ref,providerID:'p',modelID:'atlas',decision:'failed',errorStage:'model',errorMessage:'The selected provider or model could not complete the request.',audit:{mode:'both',requests:0,checks:[]}};
+  const h=await studio(compact,{[ref]:record},false,{crypto:webCrypto,fetch:detectorFixture()});
+  let saved;
+  Object.assign(h.results,{verificationRoute:{ok:true,endpoint:'responses',diagnostics:true,routeFingerprint:'a'.repeat(64)},
+    generateText:{ok:false,error:{status:429,hint:'rate_limited'}},confirm:true,
+    verificationSave:({entry})=>{saved=entry;return {ok:true,record:entry}}});
+  await click(elements(h.body).find(n=>n.localName==='tr' && n.textContent.includes('atlas')));
+  const before=byLabel(h.body,'Model inspector').textContent;
+  await h.press('Re-check');
+  await harness.until(()=>saved);
+  assert.equal(saved.evidence?.covered,true,'bank was validated before challenge generation');
+  return {before,saved,probes:h.calls.filter(x=>x.input?.method==='generateText')};
+}
+
+test('inspector Re-check reaches Dubias in a WebView without randomUUID or subtle', async () => {
+  const {saved,probes}=await recheckInEmbed({getRandomValues:crypto.getRandomValues.bind(crypto)});
+  assert.equal(probes.length,1,saved.errorMessage);
+  assert.equal(probes[0].input.input.verification.probe,'fingerprint');
+  assert.equal(saved.audit.requests,1);
+  assert.match(saved.errorMessage,/429/);
+});
+
+test('inspector labels a zero-request failure as local, including previously saved checks', async () => {
+  const {saved,probes,before}=await recheckInEmbed({});
+  assert.equal(probes.length,0);
+  assert.equal(saved.errorStage,'preparation');
+  assert.match(saved.errorMessage,/no provider request/i);
+  assert.match(before,/no provider request/i);
+  assert.doesNotMatch(before,/selected provider or model could not/i);
 });
 
 test('embedded Quick confirms first, preserves selected effort, then saves one bounded result', async () => {
