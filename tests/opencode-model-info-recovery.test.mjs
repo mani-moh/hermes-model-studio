@@ -328,3 +328,13 @@ test('model panel shows detailed diagnostics and copies only safe facts; table k
   assert.doesNotMatch(JSON.stringify(calls), /private-fixture/);
   assert.equal(calls.filter(c => c.input.method === 'generateText').length, 1);
 });
+
+test('context preflight covers three lengths and inconclusive capabilities stay neutral',async()=>{
+ const ref=JSON.stringify(['p','atlas']);const h=await studio(compact,{[ref]:{ref,providerID:'p',modelID:'atlas',ccfp:{decision:'unknown'}}},false,{}, {providerID:'p',modelID:'atlas'});
+ h.results.verificationRoute={ok:true,routeFingerprint:'a'.repeat(64),diagnostics:true,endpoint:'responses'};h.results.confirm=false;
+ await click(elements(h.body).find(n=>n.localName==='button' && /^Verification/.test(n.textContent)));
+ assert.match(h.body.textContent,/Capabilities inconclusive/);
+ await h.press('Progressive context · 3');
+ assert.match(h.calls.find(c=>c.method==='confirm').input.description,/3 requests/);
+ assert.equal(h.calls.filter(x=>x.input?.method==='generateText').length,0);
+});

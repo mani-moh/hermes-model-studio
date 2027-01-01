@@ -222,3 +222,86 @@ test('store only projects supported fields, omitting probe text even inside nest
     style:{decision:'failed',signals:{identitySample:'private text'},matches:[{raw:'private text'}]}});
   assert.doesNotMatch(JSON.stringify(saved),/private text/);
 });
+
+const fingerprint='1'.repeat(64);
+const strong = {ref:JSON.stringify(['relay',claim.id]),providerID:'relay',modelID:claim.id,checkedAt:100,source:'manual',
+  matches:[candidate(claim.id)],label:claim.id,probability:.89,provenance:{host:'opencode',routeFingerprint:fingerprint},
+  evidence:{covered:true,valid:3,bankSize:90,bankDate:'2026-12-30',sha256:'b'.repeat(64),secondLabel:claim.id,secondProbability:.93}};
+
+test('historical route cannot qualify as current, including old route field and key rotation',async()=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const p={id:'relay',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'first'},package:'@opencode/ai/providers/openai-compatible/responses'};
+  let reads=0;
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>{reads++;return {data:[{providerID:p.id,id:claim.id}]}}}},new AbortController().signal);
+  const {routeFingerprint}=await svc.route(strong);
+  const rec={...strong,provenance:{host:'opencode',route:routeFingerprint}};
+  const list=async()=> (await svc.reviewRoutes({[strong.ref]:rec}))[strong.ref];
+  assert.equal(v.verificationVerdict(await list()).kind,'exact');
+  p.settings.apiKey='second';
+  const stale=await list();assert.equal(v.verificationVerdict(stale).kind,'historical');assert.equal(reads,3);
+  assert.doesNotMatch(JSON.stringify(stale),/first|second"/);assert.equal(rec.routeStale,undefined);
+  p.settings.apiKey='first';assert.equal(v.verificationVerdict(await list()).kind,'exact');
+});
+
+test('repeat checks compare only calibrated recent predictions from this route and bank',async()=>{
+  const first={...strong,checkedAt:1,label:'gpt-6.2-astra',evidence:{...strong.evidence,secondLabel:undefined}};
+  const next={...strong,history:[strong,first]};
+  assert.equal(v.verificationVerdict(next).kind,'inconsistent');
+  for (const other of [{...first,provenance:{host:'opencode',routeFingerprint:'a'.repeat(64)}},{...first,probability:.6},
+    {...first,evidence:{...first.evidence,sha256:'c'.repeat(64)}},{...first,staleDetector:true},{...first,decision:'failed'},
+    {...first,evidence:{...first.evidence,rescored:true}}]) assert.equal(v.verificationVerdict({...strong,history:[other]}).kind,'exact');
+  let state;const backend={get:async()=>state,set:async(_,v)=>{state=v}};
+  const store=new StudioStore(backend,parseOptions({}));await store.saveVerification(first.ref,first);await store.saveVerification(strong.ref,strong);
+  assert.equal(v.verificationVerdict((await new StudioStore(backend,parseOptions({})).listVerifications())[strong.ref]).kind,'inconsistent');
+});
+
+test('monitor stops for failed checks, stale or incomplete evidence and conflicting runs',()=>{
+  assert.equal(v.monitorCanContinue(strong),true);
+  for(const row of [{...strong,staleDetector:true},{...strong,decision:'failed'},{...strong,ccfp:{decision:'degraded'}},
+    {...strong,audit:{checks:[{name:'Returned model',status:'fail'}]}},{...strong,evidence:{...strong.evidence,valid:2}},
+    {...strong,evidence:{...strong.evidence,secondLabel:'other'}}])assert.equal(v.monitorCanContinue(row),false);
+});
+
+test('a higher version with weak capability scores is not a downgrade; contradictory reports preclude green',()=>{
+  assert.equal(v.verificationVerdict({...strong,modelID:'gpt-6.2-astra',ccfp:{decision:'degraded'}}).kind,'degraded');
+  assert.notEqual(v.verificationVerdict({...strong,provenance:{host:'opencode',route:'unbound'}}).kind,'exact');
+  assert.notEqual(v.verificationVerdict({...strong,evidence:{...strong.evidence,secondProbability:1.2}}).kind,'exact');
+  assert.notEqual(v.verificationVerdict({...strong,label:'another model'}).kind,'exact');
+});
+
+test('context steps stay within declared budget, report actual lengths and stop after a miss',async()=>{
+  const {runAudit}=service('verificationAudit');
+  const calls=[];
+  const options={model:{id:claim.id,providerID:'relay'},method:'context',contextChars:16000,contextSteps:3,route:{diagnostics:true,routeFingerprint:fingerprint},
+    signal:new AbortController().signal,client:{generateText:async({prompt})=>{calls.push(prompt.length);return {ok:true,text:calls.length===2?'wrong':prompt.match(/marker: (\S+)/)[1],metrics:{inputTokens:500,completionTokens:3,totalTokens:503}}}}};
+  const result=await runAudit(options);assert.equal(calls.length,2);assert.ok(calls[0]<calls[1]);assert.equal(result.audit.requests,2);
+  assert.match(result.audit.checks[0].detail,/500 input tokens/);assert.equal(result.audit.checks[1].status,'fail');
+  assert.equal(v.verificationBudget('context',16000,3).requests,3);
+  assert.equal(v.verificationBudget('context',16000,3).outputTokens,768);
+});
+
+test('a zero tokenizer delta and an impossible cached count are never positive evidence',async()=>{
+  const {runAudit}=service('verificationAudit');let i=0;
+  const row=await runAudit({method:'quick',model:{id:claim.id,providerID:'relay'},signal:new AbortController().signal,route:{diagnostics:true,routeFingerprint:fingerprint},client:{generateText:async()=>{
+    const n=[20,31,17][i++];return {ok:true,text:'OK',metrics:{inputTokens:n,completionTokens:1,totalTokens:n+1,cachedTokens:50}};
+  }}});
+  assert.equal(row.audit.checks.find(c=>c.name==='Usage').status,'warn');
+  assert.equal(row.audit.checks.find(c=>c.name==='Tokenizer deltas').status,'warn');
+  assert.equal(row.audit.probes.length,3);assert.equal(row.audit.probes[1].inputTokens,31);
+  const saved=await new StudioStore(undefined,parseOptions({})).saveVerification(strong.ref,{...row,audit:{...row.audit,probes:row.audit.probes.map(x=>({...x,prompt:'private text'}))}});
+  assert.equal(saved.audit.probes.length,3);assert.doesNotMatch(JSON.stringify(saved),/private text/);
+});
+
+test('Responses detects inconsistent streamed output, identity switches and extra tool calls',async t=>{
+  const {verificationTransport}=await import('../plugins/local-model-info/dist/server/verification-transport.js');
+  const model={id:'m',providerID:'stream'};
+  const p={id:'stream',settings:{baseURL:'https://fixture.invalid/v1',apiKey:'fixture'},package:'@opencode/ai/providers/openai-compatible/responses'};
+  const svc=verificationTransport({provider:{list:async()=>({data:[p]})},model:{list:async()=>({data:[model]})}},new AbortController().signal);
+  const {routeFingerprint}=await svc.route(model);
+  const call={type:'function_call',name:'record_answer',arguments:'{"answer":17}'};
+  const frames=[{type:'response.created',response:{model:'other'}},{type:'response.output_text.delta',delta:'other'},
+    {type:'response.completed',response:{status:'completed',model:'m',output:[{content:[{type:'output_text',text:'OK'}]},call,call]}}];
+  t.mock.method(global,'fetch',async()=>new Response(frames.map(f=>'data: '+JSON.stringify(f)+'\n\n').join('')));
+  const result=await svc.generate({model,prompt:'tool',verification:{probe:'tool',routeFingerprint}});
+  assert.equal(result.metrics.modelMatches,false);assert.equal(result.metrics.streamConsistent,false);assert.equal(result.metrics.tool,false);
+});
