@@ -2,6 +2,11 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.2.3 — 2027-01-01
+
+- Allow explicit Codex CLI and ACP selection for OpenAI-compatible providers whose automatic default is Chat Completions. Codex still sends native Responses requests to the selected provider and fails closed when the route is unsupported.
+- Warn in both Studio interfaces when Responses compatibility is not advertised.
+
 ## 1.2.2 — 2027-01-01
 
 - Fix Dubias challenge preparation in embedded browsers without `crypto.randomUUID()`.

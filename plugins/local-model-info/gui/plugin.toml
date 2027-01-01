@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "local-model-info"
 name = "Model Studio"
-version = "1.2.2"
+version = "1.2.3"
 contract = "1.22"
 entry = "init.js"
 description = "Explore models, manage providers and endpoints, and run manual model checks."
