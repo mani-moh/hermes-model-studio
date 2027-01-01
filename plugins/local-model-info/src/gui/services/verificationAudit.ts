@@ -59,7 +59,7 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
   async function request(probe:string,prompt:string):Promise<Reply> {
     signal.throwIfAborted();
     if (audit.requests>=limit) throw Error('Probe budget reached');
-    const requestID=uid();
+    const requestID=uid(), probeStarted=Date.now();
     const cancel=()=>{void client.verificationCancel?.({requestID},location)?.catch(()=>{});};
     signal.addEventListener('abort',cancel,{once:true});
     try {
@@ -72,7 +72,6 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
         throw Object.assign(Error('Verification request failed'),{status,hint,retryAfterMs});
       }
       const m:Metrics=result.metrics ?? {};
-      const probeStarted=Date.now();
       if (m.inputTokens==null || m.completionTokens==null || m.totalTokens==null) missingUsage=true;
       if (m.inputTokens!=null && m.completionTokens!=null) {
         audit.inputTokens=(audit.inputTokens ?? 0)+m.inputTokens;
@@ -86,7 +85,8 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
         ...(m.streamConsistent == null ? {} : {streamConsistent:m.streamConsistent}),elapsedMs:Math.max(1,Date.now()-probeStarted)});
       return {text:result.text?.trim() ?? '',metrics:m};
     } catch (error) {
-      audit.probes!.push({probe,status:'failed'});
+      missingUsage=true;
+      audit.probes!.push({probe,status:'failed',elapsedMs:Math.max(1,Date.now()-probeStarted)});
       throw error;
     } finally { signal.removeEventListener('abort',cancel); }
   }
@@ -159,7 +159,8 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
     const prompt=`Reply only OK. Ignore this padding: ${'anchor '.repeat(1500)}`;
     const first=await request('cache',prompt),second=await request('cache',prompt);
     const cache=second.metrics.cachedTokens;
-    check('Cache reporting',cache?'pass':'unknown',`Identical inputs: ${first.metrics.cachedTokens ?? '—'} → ${cache ?? '—'} cached tokens. Billing unverified.`);
+    const impossible=[first,second].some(({metrics:m})=>m.inputTokens!=null && (m.cachedTokens ?? 0)>m.inputTokens);
+    check('Cache reporting',impossible?'warn':cache && second.metrics.inputTokens!=null?'pass':'unknown',`Identical inputs: ${first.metrics.cachedTokens ?? '—'} → ${cache ?? '—'} cached tokens. Billing unverified.`);
     const tool=await optional('tool','Call record_answer once with integer answer 17.');
     if (tool) check('Tool call',tool.metrics.tool?'pass':'fail','Checked function name and arguments only. No tool executed.');
     const json=await optional('structured','Output JSON with one integer field answer equal to 17.');
@@ -181,9 +182,9 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
     if (method==='context') {
       if (!route.diagnostics) throw Object.assign(Error(),{hint:'unsupported'});
       const length=Math.max(1024,Math.min(32000,Math.floor(o.contextChars || 8192)));
-      const steps=Math.min(3,Math.max(1,Math.trunc(o.contextSteps ?? 1) || 1));
+      const steps=budget.requests;
       for (let step=1;step<=steps;step++) {
-        const stepLength=Math.max(1024,Math.min(32000,Math.floor(length*step/steps)));
+        const stepLength=Math.floor(length*step/steps);
         const marker=uid().slice(0,12);
         const reply=await request('context',`Remember this marker: ${marker}\n${'sample '.repeat(Math.ceil(stepLength/7)).slice(0,stepLength)}\nReturn only the marker from the beginning.`);
         const ok=reply.text===marker;
@@ -203,6 +204,11 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
   }
   if (audit.requests) check('Usage',inconsistentUsage?'warn':missingUsage||record.errorStage?'unknown':'pass',inconsistentUsage?'Totals disagree with component counts.':missingUsage||record.errorStage?'Partial or missing usage.':'Reported counts internally consistent. Invoiced cost unverified.');
   if (differentModel) check('Returned model','fail','Returned ID differs from selected upstream ID; check aliases.');
+  const compared=audit.probes!.filter(p=>p.streamConsistent!=null);
+  if (compared.length) {
+    const disagreed=compared.some(p=>!p.streamConsistent);
+    check('Stream consistency',disagreed?'fail':'pass',disagreed?'Streamed text or model identity changed before completion.':`Streamed text agreed with the final response on ${compared.length} probes.`);
+  }
   signal.throwIfAborted(); progress('scoring');
   return {...record,checkedAt:Date.now()};
 }

@@ -48,8 +48,13 @@ export function VerificationTab(props: {
         if(i) await sleep(minutes*60000,signal);
         if(signal.aborted || selection()!==target) break;
         const result=await props.store.verifyModel({...model,variant:current.variant},'manual','both',{signal,monitorMinutes:minutes,expectedRoute});
-         if(!result || !monitorCanContinue(result)) break;
-         expectedRoute=result.provenance?.routeFingerprint ?? result.provenance?.route;
+        if(!result) break;
+        if(!monitorCanContinue(result)) {
+          setSelectedRef(result.ref);
+          props.ctx.toast.show({variant:'info',title:'Monitoring stopped',description:verificationVerdict(result).label});
+          break;
+        }
+        expectedRoute=result.provenance?.routeFingerprint ?? result.provenance?.route;
       }
     } catch(err:any) { if(!signal.aborted) props.ctx.toast.show({variant:'error',title:'Monitoring stopped',description:err.message}); }
     finally {monitoring=undefined;setMonitor(false);}
@@ -117,7 +122,7 @@ export function VerificationTab(props: {
         },
         "manual",
         method,
-         {retainSamples:retain(),contextChars:contextChars(),...extra},
+        {retainSamples:retain(),contextChars:contextChars(),...extra},
       );
       if (rec) setSelectedRef(rec.ref);
     } catch (error: any) {
@@ -212,15 +217,15 @@ export function VerificationTab(props: {
               <button class="ms-btn ms-btn-sm ms-btn-primary" onClick={()=>void verifyActiveModel('both')}>Standard · 12</button>
               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('deep')}>Deep · 50</button>
               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('dubias')}>Dubias · up to 5</button>
-               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('style')}>Style · 6</button>
-               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context')}>Context audit · 1</button>
-               <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context',{contextSteps:3})}>Progressive context · 3</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('style')}>Style · 6</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context')}>Context audit · 1</button>
+              <button class="ms-btn ms-btn-sm" onClick={()=>void verifyActiveModel('context',{contextSteps:3})}>Progressive context · 3</button>
               <label>Padding characters <input type="number" min="1024" max="32000" value={contextChars()} onChange={e=>setContextChars(Math.min(32000,Math.max(1024,Number(e.currentTarget.value)||8192)))} /></label>
             </div>
             <small>Quick checks protocol and usage. Standard adds identity and capabilities. Deep repeats fingerprinting and checks the tokenizer, cache, schema, tools and an image. Counts are maximum requests.</small>
             <label><input type="checkbox" checked={retain()} onChange={e=>setRetain(e.currentTarget.checked)}/> Save numeric samples on this server for resume and rescoring. Only the latest run keeps samples.</label>
             <details><summary>Monitor consistency{monitor()?' · running':''}</summary>
-              <p>Run Standard three times on this route. Stops when you leave this tab, switch models, change routes or encounter a failed check. Numeric samples are discarded.</p>
+              <p>Run Standard up to three times on this route. Stops on conflicting or incomplete evidence, a failed check, a route or model change, or leaving this tab. Numeric samples are discarded.</p>
               <label>Minutes between runs <input type="number" min="15" max="1440" value={intervalMinutes()} disabled={monitor()} onChange={e=>setIntervalMinutes(Math.min(1440,Math.max(15,Number(e.currentTarget.value)||60)))}/></label>
               <button class="ms-btn ms-btn-sm" disabled={!active() && !monitor()} onClick={()=>monitor()?monitoring?.abort():void monitorActive()}>{monitor()?'Stop monitoring':'Monitor · up to 36 requests'}</button>
             </details>
@@ -427,6 +432,9 @@ export function VerificationTab(props: {
                 <span>{a().endpoint} · {a().credentialLabel} · {rec().variant ?? 'default effort'}</span>
                 <span>Reported tokens: {a().inputTokens ?? '—'} in / {a().outputTokens ?? '—'} out</span>
                 <For each={a().checks}>{c=><div><strong>{c.name} · {c.status}</strong> {c.detail}</div>}</For>
+                <Show when={a().probes?.length}><details><summary>Probe details</summary>
+                  <For each={a().probes}>{(p,i)=><div>{i()+1}. {p.probe} · {p.status} · {p.elapsedMs ?? '—'} ms · {p.inputTokens ?? '—'} in / {p.outputTokens ?? '—'} out · {p.cachedTokens ?? '—'} cached{p.modelMatches===false?' · model changed':''}{p.streamConsistent===false?' · inconsistent stream':''}</div>}</For>
+                </details></Show>
               </div>}</Show>
               <Show when={rec().evidence}>{e=><div class="ms-card ms-audit-controls">
                 <strong>Dubias · {e().bankSize} references · {e().bankDate.slice(0,10)} {rec().staleDetector?'(fallback)':''}</strong>

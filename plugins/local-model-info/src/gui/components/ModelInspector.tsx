@@ -528,14 +528,14 @@ export function ModelInspector(props: {
             <VerificationBadge
               record={verification()}
               progress={progress()}
-              currentRouteFingerprint={managedProvider()?.routeFingerprint}
+              currentRouteFingerprint={verification()?.provenance?.host==='hermes' ? managedProvider()?.routeFingerprint : undefined}
               compact
             />
           </div>
 
-          <Show when={Boolean(verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
+          <Show when={verification()?.routeStale || (verification()?.provenance?.host==='hermes' && verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
             <div class="ms-alert ms-alert-warn">
-              <strong>Stale route:</strong> Provider endpoint, active API key, or protocol changed since this model was last verified. Run a fresh check to confirm identity.
+              <strong>Historical evidence:</strong> The original route changed or could not be confirmed. Run a fresh check on the current route.
             </div>
           </Show>
 

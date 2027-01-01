@@ -1,6 +1,6 @@
 {
   "name": "local-model-info",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Model Studio for OpenCode and Hermes: model exploration, provider management, endpoint controls, and manual model verification.",
   "type": "module",

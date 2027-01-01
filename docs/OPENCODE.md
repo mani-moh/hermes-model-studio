@@ -82,7 +82,12 @@ In the OpenCode Studio **Verification** tab, select the model in the composer. R
 | Standard | 12 | Three Dubias samples, eight CCFingerprint probes and one protocol check. |
 | Deep | 50 | Two fingerprint rounds, 36 identity, knowledge and capability probes, tokenizer and cache comparisons, constrained JSON, a tool-call schema and image recognition. The tool is never executed. |
 | Context audit | 1 | Recall of a marker before 1,024–32,000 padding characters. This measures one input length. |
-| Monitor consistency | 36 | Three Standard runs, 15–1,440 minutes apart, while the Verification tab stays open. Stops on failure or route change. |
+| Progressive context | 3 | Repeat marker recall at one third, two thirds and all of the selected padding. Stop after the first miss. Results show padding characters and reported input tokens. This cannot establish the full context window. |
+| Monitor consistency | 36 | Up to three Standard runs, 15–1,440 minutes apart, while the Verification tab stays open. Stops on failure, conflicting predictions, missing evidence or a route change. |
+
+When you load history, Studio checks each saved OpenCode route against the current host configuration. A changed or unavailable route shows **Historical route evidence**. Returning to the original route restores the original assessment. Strong predictions from the same route and reference bank within seven days are compared across the ten latest history entries. A conflict warns of inconsistent results; it cannot prove why a prediction changed.
+
+Open a result and expand **Probe details** to see reported token counts, elapsed time and discrepancies. On Responses streams Studio compares text deltas with the completed output when both are available, and checks for changes in the reported model. It retains these measurements without the text. A non-streaming response supplies no evidence of stream consistency.
 
 Studio serializes verification requests per provider. Other applications and ordinary chat can still consume the provider's concurrency allowance. An HTTP 429 stops the run. Direct verification honors `Retry-After` and otherwise waits 30 seconds before allowing another attempt. Direct diagnostics require a supported OpenAI-compatible Responses or Chat Completions route. Other routes use host generation for supported probes and may lack usage details. Studio checks whether reported token counts agree; invoices and actual cache discounts remain unverified.
 

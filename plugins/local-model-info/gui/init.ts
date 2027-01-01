@@ -1140,7 +1140,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!result?.ok || !result.record) throw Error('Save failed');
       state.verifications[ref]=result.record;
       state.verificationVersion++;
-      state.message=verificationVerdict(record).label;
+      state.message=verificationVerdict(result.record).label;
       notify('Model check saved',state.message);
     } catch {
       state.error = 'Verification could not complete. Check the route and server plugin.';

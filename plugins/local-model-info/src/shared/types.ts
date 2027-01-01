@@ -432,6 +432,7 @@ export interface VerificationProvenance {
 }
 
 export interface VerificationHistoryEntry {
+  readonly staleDetector?: boolean;
   readonly evidence?: Omit<VerificationEvidence, "samples">;
   readonly audit?: VerificationAudit;
   readonly provenance?: VerificationProvenance;

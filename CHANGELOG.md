@@ -2,6 +2,12 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.2.1 — 2027-01-01
+
+- Recheck saved routes, compare recent strong predictions on the same route and detector bank, and stop monitoring when evidence conflicts.
+- Add progressive context recall and per-probe timing, usage and stream diagnostics. Require confirmation before sending verification probes.
+- Preserve legacy fingerprints for resume and rescoring and show inconclusive capability results separately from failures.
+
 ## 1.2.0 — 2026-12-31
 
 - Verify Dubias reference updates against the upstream manifest and mark fallback data. Distinguish strong exact matches from family similarity, missing references and insufficient evidence.
