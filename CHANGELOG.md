@@ -2,6 +2,11 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.2.2 — 2027-01-01
+
+- Fix Dubias challenge preparation in embedded browsers without `crypto.randomUUID()`.
+- Identify checks that stopped before sending a provider request, including older failed checks in the inspector.
+
 ## 1.2.1 — 2027-01-01
 
 - Recheck saved routes, compare recent strong predictions on the same route and detector bank, and stop monitoring when evidence conflicts.

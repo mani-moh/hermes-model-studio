@@ -4,12 +4,14 @@ Verified 2026-12-11 without model calls. No identity accuracy claims follow from
 
 ## Dubias
 
-The committed `plugins/local-model-info/dubias-detector.cjs` is reproducible from [mani-moh/dubias revision 5bce80e08041488a7b1e25764867c4995f6f35d0](https://github.com/mani-moh/dubias/tree/5bce80e08041488a7b1e25764867c4995f6f35d0). Its [build recipe](https://github.com/mani-moh/dubias/blob/5bce80e08041488a7b1e25764867c4995f6f35d0/cli/build-opencode-plugin.ts) bundles `shared/opencode-plugin.ts` for the browser in CJS format with minification. Rebuilding its six-source closure in memory with Bun 1.4.4 produced the exact committed Git blob.
+The upstream baseline for `plugins/local-model-info/dubias-detector.cjs` is reproducible from [mani-moh/dubias revision 5bce80e08041488a7b1e25764867c4995f6f35d0](https://github.com/mani-moh/dubias/tree/5bce80e08041488a7b1e25764867c4995f6f35d0). Its [build recipe](https://github.com/mani-moh/dubias/blob/5bce80e08041488a7b1e25764867c4995f6f35d0/cli/build-opencode-plugin.ts) bundles `shared/opencode-plugin.ts` for the browser in CJS format with minification. Rebuilding its six-source closure in memory with Bun 1.4.4 produced the original Git blob.
 
 - Committed/reproduced bytes: 36,271.
 - SHA-256: `9d150033d1348917481b110c760c599ba5ff073a30e7d75899fd975f3708e7ad`.
 - Git blob: `5d67f65d4b96481c03f497ad068d2163deb1a608`.
 - Windows checkout may convert the final LF to CRLF; the 36,272-byte working copy then hashes to `781871baf401cdcf4a67c5d2def88a20ff3051101ca7698ff931154782d5b39b`.
+
+Studio 1.2.2 applies one compatibility edit to the baseline: replace the sole `crypto.randomUUID()` expression with `typeof crypto.randomUUID==="function"?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("")`. Only the local challenge identifier changes in WebViews without `randomUUID`. The patched LF file has SHA-256 `f62beba73c6f12398879d8aecacf825262d2602adbeb52a11cad35ab4f3bd689`.
 
 The historical generation checkout is not uniquely provable: upstream revision `1b67000065592c53a6870bab39ccc8e46ce13ef5` has identical relevant source files, build recipe and license. The reproducible pinned source is established; a unique historical origin is not claimed.
 

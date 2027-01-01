@@ -487,7 +487,16 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       if (res?.records && typeof res.records === "object" && !Array.isArray(res.records)) {
         const valid = Object.entries<VerificationRecord>(res.records).filter(([, record]) =>
           record && typeof record === "object" && !Array.isArray(record));
-        setVerifications(reconcile(Object.fromEntries(valid)));
+        // Older embeds blamed the provider when Dubias failed to prepare its first challenge.
+        // Correct only the view; leave the saved audit and previous attempts intact.
+        const display = Object.fromEntries(valid.map(([ref,record]) => {
+          if (record.decision === 'failed' && record.errorStage === 'model' && record.audit?.requests === 0 &&
+              ['both','deep','dubias','resume'].includes(record.audit.mode) && !record.evidence?.valid) {
+            return [ref,{...record,errorStage:'preparation',errorMessage:checkFailureMessage({},'preparation')}];
+          }
+          return [ref,record];
+        }));
+        setVerifications(reconcile(display));
       }
     } catch {
       // ignore

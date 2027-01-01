@@ -199,6 +199,7 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
     }
   } catch (err:any) {
     signal.throwIfAborted();
+    if (stage==='model' && !audit.requests && !err.hint && method!=='rescore') stage='preparation';
     const retry=err.retryAfterMs>0?` Retry after ${Math.ceil(err.retryAfterMs/1000)}s.`:'';
     Object.assign(record,{decision:'failed',errorStage:stage,errorMessage:extractFailureReason({hint:err.hint,status:err.status},stage)+retry});
   }

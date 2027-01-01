@@ -252,7 +252,7 @@ export function ModelInspector(props: {
       );
       if (rec) {
         const verdict = verificationVerdict(rec);
-        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : 'success',title:verdict.label,
+        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : verdict.tone === 'warn' ? 'info' : 'success',title:verdict.label,
           description:rec.errorMessage ?? `Saved check for ${props.model.providerID}/${props.model.id}.`});
       }
     } catch (error: any) {
