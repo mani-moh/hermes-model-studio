@@ -555,6 +555,7 @@ export function extractFailureReason(error: any, stage: string): string {
 }
 
 export function checkFailureMessage(error: any, stage: string): string {
+  if (stage === 'preparation') return 'Studio could not prepare the check. No provider request was sent. Reload Model Studio and try again.';
   const status = errorStatus(error) || Number(error?.causeStatus ?? 0);
   const hintLabel = typeof error?.hint === "string" ? HINT_LABELS[error.hint] : undefined;
   if (error?.checkTimeout) return "Check timed out. Try again when the detector and selected provider are available.";
@@ -610,13 +611,13 @@ export async function sampleModel(
   onProgress?: (progress: Omit<CheckProgress, "ref" | "startedAt">) => void,
   options?: { readonly sequential?: boolean },
 ): Promise<SampleModelResult> {
-  let stage: "detector" | "model" | "response" = "detector";
+  let stage: "detector" | "preparation" | "model" | "response" = "detector";
   try {
     onProgress?.({ method: "dubias", stage: "detector", samplesDone: 0, samplesTotal: 3 });
     const current = await loadCurrentDetector(signal);
     if (signal.aborted) throw abortError();
 
-    stage = "model";
+    stage = "preparation";
     let doneCount = 0;
     onProgress?.({ method: "dubias", stage: "sampling", samplesDone: 0, samplesTotal: 3, staleDetector: Boolean(current.stale) });
 
@@ -646,6 +647,7 @@ export async function sampleModel(
     const outputs: Array<{text:string;expected_count:number}> = [];
     for (const challenge of generateChallenges(3)) {
       signal.throwIfAborted();
+      stage = "model";
       const res = await callRpc(challenge.prompt,model);
       outputs.push({text:res.text ?? "",expected_count:challenge.expected_count});
       onProgress?.({method:"dubias",stage:"sampling",samplesDone:++doneCount,samplesTotal:3,staleDetector:!!current.stale});

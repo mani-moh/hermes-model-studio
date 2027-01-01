@@ -13,7 +13,7 @@ interface AuditOptions extends VerificationOptions {
 }
 type Sample = NonNullable<VerificationEvidence['samples']>[number];
 type Check = VerificationAudit['checks'][number];
-type Metrics = { inputTokens?:number; completionTokens?:number; cachedTokens?:number; totalTokens?:number; modelMatches?:boolean; tool?:boolean };
+type Metrics = { inputTokens?:number; completionTokens?:number; cachedTokens?:number; totalTokens?:number; modelMatches?:boolean; tool?:boolean; streamConsistent?:boolean };
 type Reply = {text:string; metrics:Metrics};
 const uid = () => Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16)).join('-');
 
@@ -41,16 +41,16 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
   const {method,route,model,previous,signal,client,ref} = o;
   const {id,providerID,variant} = model;
   const replay = method==='resume' || method==='rescore';
-  if (method==='resume' && previous?.provenance?.route!==route.routeFingerprint) throw Error('Route changed. Start a new check.');
+  if (method==='resume' && (previous?.provenance?.routeFingerprint ?? previous?.provenance?.route)!==route.routeFingerprint) throw Error('Route changed. Start a new check.');
   const prior = previous?.evidence;
   if (replay && (!validSamples(prior?.samples) || previous?.ref!==ref || (method==='resume' && prior.samples.length===3))) throw Error('No suitable saved samples for this operation.');
   const startedAt=Date.now();
-  const budget=verificationBudget(method,o.contextChars);
+  const budget=verificationBudget(method,o.contextChars,o.contextSteps);
   const limit=Math.min(budget.requests,o.requestLimit ?? budget.requests);
-  const audit:VerificationAudit={mode:method,requests:0,checks:[],endpoint:route.endpoint,credentialLabel:route.credentialLabel};
+  const audit:VerificationAudit={mode:method,requests:0,checks:[],probes:[],endpoint:route.endpoint,credentialLabel:route.credentialLabel};
   const record:VerificationRecord={ref,providerID,modelID:id,variant,source:o.source,free:!!o.free,attempts:(previous?.attempts ?? 0)+1,
     checkedAt:startedAt,decision:null,mismatch:'unknown',matches:[],label:null,probability:null,audit,
-    provenance:method==='rescore' ? previous?.provenance : {host:'opencode',route:route.routeFingerprint,
+    provenance:method==='rescore' ? previous?.provenance : {host:'opencode',routeFingerprint:route.routeFingerprint,
       ...(route.endpoint==='responses'||route.endpoint==='chat-completions'?{endpoint:route.endpoint}:{})}};
   const progress = (stage:CheckProgress['stage'])=>o.onProgress?.({ref,startedAt,method,stage,samplesDone:audit.requests,samplesTotal:limit});
   const check=(name:string,status:Check['status'],detail:string)=>audit.checks.push({name,status,detail});
@@ -59,7 +59,7 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
   async function request(probe:string,prompt:string):Promise<Reply> {
     signal.throwIfAborted();
     if (audit.requests>=limit) throw Error('Probe budget reached');
-    const requestID=uid();
+    const requestID=uid(), probeStarted=Date.now();
     const cancel=()=>{void client.verificationCancel?.({requestID},location)?.catch(()=>{});};
     signal.addEventListener('abort',cancel,{once:true});
     try {
@@ -79,7 +79,15 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
         if ((m.totalTokens!=null && m.totalTokens!==m.inputTokens+m.completionTokens) || (m.cachedTokens ?? 0)>m.inputTokens) inconsistentUsage=true;
       }
       differentModel ||= m.modelMatches===false;
+      audit.probes!.push({probe,status:'completed',...(m.inputTokens == null ? {} : {inputTokens:m.inputTokens}),
+        ...(m.completionTokens == null ? {} : {outputTokens:m.completionTokens}),...(m.totalTokens == null ? {} : {totalTokens:m.totalTokens}),
+        ...(m.cachedTokens == null ? {} : {cachedTokens:m.cachedTokens}),...(m.modelMatches == null ? {} : {modelMatches:m.modelMatches}),
+        ...(m.streamConsistent == null ? {} : {streamConsistent:m.streamConsistent}),elapsedMs:Math.max(1,Date.now()-probeStarted)});
       return {text:result.text?.trim() ?? '',metrics:m};
+    } catch (error) {
+      missingUsage=true;
+      audit.probes!.push({probe,status:'failed',elapsedMs:Math.max(1,Date.now()-probeStarted)});
+      throw error;
     } finally { signal.removeEventListener('abort',cancel); }
   }
   async function optional(probe:string,prompt:string) {
@@ -139,13 +147,20 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
   }
   async function diagnostics() {
     const counts=[];
-    for (const s of tokenizerStrings.slice(0,method==='deep'?3:2)) counts.push((await request('tokenizer',`Reply with OK.\n<<<\n${s}\n>>>`)).metrics.inputTokens);
-    audit.checks.push(tokenizerCheck(counts));
+    let impossibleCache=false;
+    for (const s of tokenizerStrings.slice(0,method==='deep'?3:2)) {
+      const reply=await request('tokenizer',`Reply with OK.\n<<<\n${s}\n>>>`);
+      counts.push(reply.metrics.inputTokens);
+      impossibleCache ||= reply.metrics.cachedTokens != null && reply.metrics.inputTokens != null && reply.metrics.cachedTokens > reply.metrics.inputTokens;
+    }
+    const tokenizer=tokenizerCheck(counts);
+    audit.checks.push(impossibleCache ? {...tokenizer,status:'warn',detail:`${tokenizer.detail} Cached tokens exceeded input tokens.`} : tokenizer);
     if (method!=='deep') return;
     const prompt=`Reply only OK. Ignore this padding: ${'anchor '.repeat(1500)}`;
     const first=await request('cache',prompt),second=await request('cache',prompt);
     const cache=second.metrics.cachedTokens;
-    check('Cache reporting',cache?'pass':'unknown',`Identical inputs: ${first.metrics.cachedTokens ?? '—'} → ${cache ?? '—'} cached tokens. Billing unverified.`);
+    const impossible=[first,second].some(({metrics:m})=>m.inputTokens!=null && (m.cachedTokens ?? 0)>m.inputTokens);
+    check('Cache reporting',impossible?'warn':cache && second.metrics.inputTokens!=null?'pass':'unknown',`Identical inputs: ${first.metrics.cachedTokens ?? '—'} → ${cache ?? '—'} cached tokens. Billing unverified.`);
     const tool=await optional('tool','Call record_answer once with integer answer 17.');
     if (tool) check('Tool call',tool.metrics.tool?'pass':'fail','Checked function name and arguments only. No tool executed.');
     const json=await optional('structured','Output JSON with one integer field answer equal to 17.');
@@ -167,9 +182,15 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
     if (method==='context') {
       if (!route.diagnostics) throw Object.assign(Error(),{hint:'unsupported'});
       const length=Math.max(1024,Math.min(32000,Math.floor(o.contextChars || 8192)));
-      const marker=uid().slice(0,12);
-      const reply=await request('context',`Remember this marker: ${marker}\n${'sample '.repeat(Math.ceil(length/7)).slice(0,length)}\nReturn only the marker from the beginning.`);
-      check('Context recall',reply.text===marker?'pass':'fail',`Marker before ${length} padding characters. This tests one length only.`);
+      const steps=budget.requests;
+      for (let step=1;step<=steps;step++) {
+        const stepLength=Math.floor(length*step/steps);
+        const marker=uid().slice(0,12);
+        const reply=await request('context',`Remember this marker: ${marker}\n${'sample '.repeat(Math.ceil(stepLength/7)).slice(0,stepLength)}\nReturn only the marker from the beginning.`);
+        const ok=reply.text===marker;
+        check(`Context recall ${step}`,ok?'pass':'fail',`Marker before ${stepLength} padding characters; ${reply.metrics.inputTokens ?? 'unknown'} input tokens.`);
+        if (!ok) break;
+      }
     }
     if (method==='style') {
       const session={directory:o.directory,server:{client:{studioGenerateText:async({prompt}:{prompt:string})=>({ok:true,...await request('style',prompt)})}}};
@@ -178,11 +199,17 @@ export async function runAudit(o:AuditOptions):Promise<VerificationRecord> {
     }
   } catch (err:any) {
     signal.throwIfAborted();
+    if (stage==='model' && !audit.requests && !err.hint && method!=='rescore') stage='preparation';
     const retry=err.retryAfterMs>0?` Retry after ${Math.ceil(err.retryAfterMs/1000)}s.`:'';
     Object.assign(record,{decision:'failed',errorStage:stage,errorMessage:extractFailureReason({hint:err.hint,status:err.status},stage)+retry});
   }
   if (audit.requests) check('Usage',inconsistentUsage?'warn':missingUsage||record.errorStage?'unknown':'pass',inconsistentUsage?'Totals disagree with component counts.':missingUsage||record.errorStage?'Partial or missing usage.':'Reported counts internally consistent. Invoiced cost unverified.');
   if (differentModel) check('Returned model','fail','Returned ID differs from selected upstream ID; check aliases.');
+  const compared=audit.probes!.filter(p=>p.streamConsistent!=null);
+  if (compared.length) {
+    const disagreed=compared.some(p=>!p.streamConsistent);
+    check('Stream consistency',disagreed?'fail':'pass',disagreed?'Streamed text or model identity changed before completion.':`Streamed text agreed with the final response on ${compared.length} probes.`);
+  }
   signal.throwIfAborted(); progress('scoring');
   return {...record,checkedAt:Date.now()};
 }

@@ -51,6 +51,13 @@ export function CcfpBadge(props: {
             </span>
           );
         }
+        if (res.decision === "unknown") {
+          return (
+            <span class="ms-badge ms-badge-warn" title={tip}>
+              Capabilities inconclusive
+            </span>
+          );
+        }
         return (
           <span class="ms-badge ms-badge-danger" title={tip}>
             {`Failed: ${shortFailureReason(res.errorMessage)}`}

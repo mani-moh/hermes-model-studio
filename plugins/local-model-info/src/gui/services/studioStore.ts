@@ -477,18 +477,38 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
+  let verificationRevision=0;
   async function loadVerifications() {
+    const revision=++verificationRevision;
     await migrateLegacyVerificationsIfNeeded();
     try {
       const res = await client.verificationList({}, locationOpt);
+      if (revision!==verificationRevision) return;
       if (res?.records && typeof res.records === "object" && !Array.isArray(res.records)) {
         const valid = Object.entries<VerificationRecord>(res.records).filter(([, record]) =>
           record && typeof record === "object" && !Array.isArray(record));
-        setVerifications(reconcile(Object.fromEntries(valid)));
+        // Older embeds blamed the provider when Dubias failed to prepare its first challenge.
+        // Correct only the view; leave the saved audit and previous attempts intact.
+        const display = Object.fromEntries(valid.map(([ref,record]) => {
+          if (record.decision === 'failed' && record.errorStage === 'model' && record.audit?.requests === 0 &&
+              ['both','deep','dubias','resume'].includes(record.audit.mode) && !record.evidence?.valid) {
+            return [ref,{...record,errorStage:'preparation',errorMessage:checkFailureMessage({},'preparation')}];
+          }
+          return [ref,record];
+        }));
+        setVerifications(reconcile(display));
       }
     } catch {
       // ignore
     }
+  }
+
+  async function recheckRoutes(providerID?:string) {
+    if (!supportsAudits) return;
+    const rows=Object.values(verifications).filter(r=>r.provenance?.host==='opencode' && (!providerID || providerID===r.providerID));
+    if (!rows.length) return;
+    for (const row of rows) setVerifications(row.ref,'routeStale',true);
+    await loadVerifications();
   }
 
   async function loadStyleBank() {
@@ -721,6 +741,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }
 
   const runs = new Map<string,AbortController>();
+  const approvals = new WeakMap<AbortSignal,{route:string;minutes:number;remaining:number}>();
   const supportsAudits = !(sessionLike.server.client as any).studioVerification && typeof client.verificationRoute==='function';
   async function verifyModel(
     model: Pick<CatalogModel, "providerID" | "id" | "name" | "price" | "metadata"> & { readonly variant?: string },
@@ -745,18 +766,27 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       const previous=verifications[ref];
       const {providerID,id,variant}=model;
       try {
-        const route=method==='rescore' ? {ok:true,routeFingerprint:previous?.provenance?.route,endpoint:previous?.audit?.endpoint,credentialLabel:previous?.audit?.credentialLabel}
+        const route=method==='rescore' ? {ok:true,routeFingerprint:previous?.provenance?.routeFingerprint ?? previous?.provenance?.route,endpoint:previous?.audit?.endpoint,credentialLabel:previous?.audit?.credentialLabel}
           : await client.verificationRoute({providerID,modelID:id,variant},locationOpt);
         if (!route?.ok || !route.routeFingerprint) throw Error('Verification route unavailable. Check that the server and UI versions match.');
         if (options.expectedRoute && options.expectedRoute !== route.routeFingerprint) throw Error('Verification route changed. Monitoring stopped.');
         if (runSignal.aborted) return null;
-        const budget=verificationBudget(method,options.contextChars);
+        const budget=verificationBudget(method,options.contextChars,options.contextSteps);
         const price=model.price;
         const cost=price.input!=null && price.output!=null ? `Estimated ${price.currency ?? 'USD'} ${((budget.inputTokens*price.input+budget.outputTokens*price.output)/1e6).toFixed(4)} at catalog rates.` : 'Price unavailable.';
         const confirm=(sessionLike.server.client as any).confirmAudit;
+        if (budget.requests && typeof confirm!=='function') throw Error('Verification confirmation is required before sending probes.');
         const monitor=options.monitorMinutes && method==='both' ? Math.max(15,Math.min(1440,options.monitorMinutes)) : 0;
-        if (budget.requests && confirm && !(options.expectedRoute && monitor) && !await confirm({title:`Verify ${providerID}/${id}?`,confirm:monitor?'Start monitoring':'Run verification',description:
-          `${monitor?`Three Standard runs at ${monitor}-minute intervals, up to 36 requests. Per run: `:''}${route.endpoint} · ${route.credentialLabel} · ${variant || 'default effort'}. Up to ${budget.requests} requests, one at a time. Estimated input ${budget.inputTokens} tokens, output budget ${budget.outputTokens}. ${cost} Actual usage may vary. ${options.retainSamples || method==='resume'?'Keep numeric samples on the server.':''}`})) return null;
+        if (monitor && options.expectedRoute) {
+          const approval=options.signal && approvals.get(options.signal);
+          if (!approval || approval.route!==route.routeFingerprint || approval.minutes!==monitor || !approval.remaining || options.retainSamples) throw Error('Monitoring confirmation expired.');
+          approval.remaining--;
+        } else if (budget.requests) {
+          const approved=await confirm({title:`Verify ${providerID}/${id}?`,confirm:monitor?'Start monitoring':'Run verification',description:
+            `${monitor?`Three Standard runs at ${monitor}-minute intervals, up to 36 requests. Per run: `:''}${route.endpoint} · ${route.credentialLabel ?? 'host'} · ${variant || 'default effort'}. Up to ${budget.requests} request${budget.requests===1?'':'s'}, one at a time. Estimated input ${budget.inputTokens} tokens, output budget ${budget.outputTokens}. ${cost} Actual usage may vary. ${options.retainSamples || method==='resume'?'Keep numeric samples on the server.':''}`});
+          if (approved!==true) return null;
+          if (monitor && options.signal) approvals.set(options.signal,{route:route.routeFingerprint,minutes:monitor,remaining:2});
+        }
         if (runSignal.aborted) return null;
         const result=await runAudit({...options,model,method,ref,source,client,route,previous,signal:runSignal,directory:sessionLike.directory,
           free:isConfirmedFreeModel(model),styleBank:styleBank(),onProgress:p=>setActiveChecks(ref,p)});
@@ -764,6 +794,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         const saved=await client.verificationSave({ref,entry:result},locationOpt);
         if (!saved?.ok || !saved.record) throw Error(saved?.message || 'Verification was not saved.');
         if (runSignal.aborted) return null;
+        ++verificationRevision;
         setVerifications(ref,reconcile(saved.record));
         return saved.record;
       } catch (err) {
@@ -1012,6 +1043,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   }
 
   async function clearVerifications(ref?: string) {
+    ++verificationRevision;
     if (ref) setVerifications(ref, undefined!);
     else {
       for (const key of Object.keys(verifications)) setVerifications(key, undefined!);
@@ -1026,7 +1058,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function addProviderKey(input: { readonly providerID: string; readonly label: string; readonly apiKey: string; readonly activate?: boolean }) {
     const res = (await client.providerKeyAdd(input, locationOpt)) as ProviderKeyResult;
     if (res?.ok) {
-      await loadProviders();
+      await Promise.all([loadProviders(),recheckRoutes(input.providerID)]);
     }
     return res;
   }
@@ -1034,7 +1066,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function selectProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
     const res = (await client.providerKeySelect(input, locationOpt)) as ProviderKeyResult;
     if (res?.ok) {
-      await loadProviders();
+      await Promise.all([loadProviders(),recheckRoutes(input.providerID)]);
     }
     return res;
   }
@@ -1042,7 +1074,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   async function removeProviderKey(input: { readonly providerID: string; readonly keyId: string }) {
     const res = (await client.providerKeyRemove(input, locationOpt)) as ProviderKeyResult;
     if (res?.ok) {
-      await loadProviders();
+      await Promise.all([loadProviders(),recheckRoutes(input.providerID)]);
     }
     return res;
   }
@@ -1053,7 +1085,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     readonly activateFirst?: boolean;
   }) {
     const res = (await client.providerKeysImport(input, locationOpt)) as ProviderKeyResult;
-    if (res?.ok) await loadProviders();
+    if (res?.ok) await Promise.all([loadProviders(),recheckRoutes(input.providerID)]);
     return res;
   }
 
@@ -1069,7 +1101,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     readonly cooldownSeconds?: number;
   }) {
     const res = (await client.providerKeyRotate(input, locationOpt)) as ProviderKeyResult;
-    if (res?.ok) await loadProviders();
+    if (res?.ok) await Promise.all([loadProviders(),recheckRoutes(input.providerID)]);
     return res;
   }
 
@@ -1081,6 +1113,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
 
   const endpointCache = new Map<string, Promise<ModelEndpointInfo | null>>();
   function invalidateEndpointCache(providerID?: string, modelID?: string) {
+    void recheckRoutes(providerID);
     if (providerID && modelID) endpointCache.delete(JSON.stringify([providerID, modelID]));
     else endpointCache.clear();
     setEndpointRevision(revision => revision + 1);

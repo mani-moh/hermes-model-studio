@@ -373,7 +373,7 @@ export interface VerificationMatch {
   readonly probability: number | null;
 }
 
-export type VerificationMismatch = "match" | "family" | "unavailable" | "mismatch" | "low_confidence" | "unknown";
+export type VerificationMismatch = "match" | "family" | "unavailable" | "mismatch" | "inconsistent" | "low_confidence" | "unknown";
 export type VerificationSource = "auto" | "manual" | "pill";
 export type VerificationMethod = "dubias" | "ccfp" | "style" | "both" | "quick" | "deep" | "context" | "resume" | "rescore";
 
@@ -381,6 +381,7 @@ export interface VerificationOptions {
   readonly signal?: AbortSignal;
   readonly retainSamples?: boolean;
   readonly contextChars?: number;
+  readonly contextSteps?: number;
   readonly requestLimit?: number;
   readonly expectedRoute?: string;
   readonly monitorMinutes?: number;
@@ -407,7 +408,20 @@ export interface VerificationAudit {
   outputTokens?: number;
   endpoint?: string;
   credentialLabel?: string;
+  probes?: VerificationProbe[];
   checks: {name:string; status:"pass"|"warn"|"fail"|"unknown"; detail:string}[];
+}
+
+export interface VerificationProbe {
+  readonly probe: string;
+  readonly status: "completed" | "failed";
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+  readonly cachedTokens?: number;
+  readonly modelMatches?: boolean;
+  readonly elapsedMs?: number;
+  readonly streamConsistent?: boolean;
 }
 
 export interface VerificationProvenance {
@@ -418,6 +432,7 @@ export interface VerificationProvenance {
 }
 
 export interface VerificationHistoryEntry {
+  readonly staleDetector?: boolean;
   readonly evidence?: Omit<VerificationEvidence, "samples">;
   readonly audit?: VerificationAudit;
   readonly provenance?: VerificationProvenance;
@@ -444,6 +459,7 @@ export interface VerificationRecord {
   readonly free: boolean;
   readonly source: VerificationSource;
   readonly staleDetector?: boolean;
+  readonly routeStale?: boolean;
   readonly attempts: number;
   readonly checkedAt: number;
   readonly errorStage?: string;

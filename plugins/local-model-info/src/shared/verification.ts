@@ -144,6 +144,8 @@ const verdicts = {
   insufficient: ["Insufficient evidence", "warn"], downgrade: ["Possible downgrade", "warn"],
   inconsistent: ["Inconsistent rounds", "warn"], mismatch: ["Cross-family mismatch", "danger"],
   degraded: ["Capability discrepancy", "warn"], failed: ["Verification failed", "danger"],
+  historical: ["Historical route evidence", "warn"],
+  preparation: ["Check did not start", "warn"],
 } as const;
 
 function verdict(kind: keyof typeof verdicts) {
@@ -154,20 +156,43 @@ function verdict(kind: keyof typeof verdicts) {
 /** A detector score is conditional on the bank. Require independent corroboration for green. */
 export function verificationVerdict(record: VerificationRecord) {
   const {evidence, matches, decision, ccfp} = record;
+  if (record.routeStale) return verdict("historical");
+  if (decision === 'failed' && record.errorStage === 'preparation') return verdict('preparation');
   if (decision === "failed" || record.lastErrorStage || (!record.label && ccfp?.decision === "failed")) return verdict("failed");
   if (evidence?.covered === false) return verdict("unavailable");
   if (!evidence?.covered || evidence.valid !== 3 || record.staleDetector || decision === "partial" || !matches?.[0] ||
-      !/^[a-f0-9]{64}$/.test(evidence.sha256) || !Number.isFinite(Date.parse(evidence.bankDate)) || !evidence.bankSize) return verdict("insufficient");
+      !/^[a-f0-9]{64}$/.test(evidence.sha256) || !Number.isFinite(Date.parse(evidence.bankDate)) || !evidence.bankSize ||
+      (evidence.secondProbability != null && (!Number.isFinite(evidence.secondProbability) || evidence.secondProbability < 0 || evidence.secondProbability > 1))) return verdict("insufficient");
   const top = matches[0];
   if (!record.modelID || typeof top.label !== 'string' || typeof top.model !== 'string' || evidence.rescored) return verdict('insufficient');
+  if (record.label && record.label !== top.label) return verdict('inconsistent');
   const classification = classifyVerificationMismatch({id:record.modelID}, top, decision);
   const second = evidence.secondLabel;
+  const currentRoute = record.provenance?.routeFingerprint ?? record.provenance?.route;
+  const hasRoute = typeof currentRoute === "string" && /^[a-f0-9]{64}$/.test(currentRoute);
+  const currentBank = evidence.sha256;
+  const history = Array.isArray(record.history) ? record.history : [];
+  const conflicting = hasRoute && (top.probability ?? 0) >= .8 && history.some((entry) => {
+    if (!entry || entry.checkedAt >= record.checkedAt || record.checkedAt-entry.checkedAt > 7*86400000) return false;
+    const route = entry.provenance?.routeFingerprint ?? entry.provenance?.route;
+    return entry.provenance?.host === record.provenance?.host && route === currentRoute && entry.evidence?.sha256 === currentBank &&
+      entry.evidence?.covered === true && entry.evidence.valid === 3 &&
+      !entry.evidence.rescored && entry.probability != null && entry.probability >= .8 && entry.probability <= 1 &&
+      !['failed','not_model','partial','unscorable'].includes(entry.decision ?? '') && !entry.staleDetector &&
+      !entry.audit?.checks?.some(c=>c.status==='fail') && entry.label && entry.label !== top.label;
+  });
+  if (conflicting) return verdict("inconsistent");
   if (second && second !== top.label) return verdict("inconsistent");
   if (classification === "unknown" || classification === "low_confidence") return verdict("insufficient");
   const repeated = second === top.label && (evidence.secondProbability ?? 0) >= .8;
   const strong = (top.probability ?? 0) >= .8;
   if (classification === "mismatch") return verdict(repeated && strong ? "mismatch" : "insufficient");
-  if (classification === 'family' && repeated && strong && ccfp?.decision === 'degraded') return verdict('downgrade');
+  if (classification === 'family' && repeated && strong && ccfp?.decision === 'degraded') {
+    const version = (id:string) => normalizedSlug(id).match(/^gpt-(\d+)-(\d+)-(astra|sol)$/);
+    const advertised=version(record.modelID), detected=version(top.model);
+    if (advertised && detected && advertised[3]===detected[3] &&
+        (+detected[1]<+advertised[1] || (detected[1]===advertised[1] && +detected[2]<+advertised[2]))) return verdict('downgrade');
+  }
   if (ccfp?.decision === "degraded" || ccfp?.decision === "mismatch") return verdict("degraded");
   if (classification === "family") {
     if (top.label.includes("/") || normalizedSlug(matches[1]?.model) === normalizedSlug(record.modelID)) return verdict("ambiguous");
@@ -177,16 +202,30 @@ export function verificationVerdict(record: VerificationRecord) {
   if (ccfp?.decision === "failed" || ccfp?.decision === "unknown") return verdict("family");
   const complete = ccfp?.decision === "match" && ccfp.probesAnswered === ccfp.probesTotal && ccfp.probesTotal >= 8 &&
     ccfp.capabilityPassed >= 3 && ccfp.knowledgePassed >= 2 && !!ccfp.claimedIdentity && ccfp.claimedIdentity === ccfp.declaredIdentity;
-  return verdict(record.provenance?.route && (repeated || complete) ? "exact" : "family");
+  return verdict(hasRoute && (repeated || complete) ? "exact" : "family");
 }
 
 /** Upper bound on probe dispatches including retries, and indicative token budgets. */
-export function verificationBudget(method: VerificationMethod, contextChars = 8192) {
+export function verificationBudget(method: VerificationMethod, contextChars = 8192, contextSteps = 1) {
   const chars = Math.min(32000, Math.max(1024, Math.trunc(contextChars) || 8192));
   const [requests, inputTokens, outputTokens] = ({
     quick: [3, 300, 768], both: [12, 3500, 16640], deep: [50, 16000, 45056],
     context: [1, Math.ceil(chars / 2) + 100, 256], rescore: [0,0,0], resume: [4,2400,16384],
     dubias: [5,3000,20480], style: [6,3000,3072], ccfp: [8,1800,4096],
   } as const)[method];
+  if (method === "context") {
+    const steps = Math.min(3, Math.max(1, Math.trunc(contextSteps) || 1));
+    return {requests:steps, inputTokens:inputTokens * steps, outputTokens:outputTokens * steps};
+  }
   return {requests, inputTokens, outputTokens};
+}
+
+export function monitorCanContinue(record: VerificationRecord): boolean {
+  if (!['exact','family'].includes(verificationVerdict(record).kind) || (record.probability ?? 0)<.8 ||
+      !/^[a-f0-9]{64}$/.test(record.provenance?.routeFingerprint ?? record.provenance?.route ?? '')) return false;
+  if (record.routeStale || record.decision === "failed" || record.staleDetector) return false;
+  if (!record.evidence?.covered || record.evidence.valid !== 3 || record.evidence.rescored) return false;
+  if (record.evidence.secondLabel && record.evidence.secondLabel !== record.label) return false;
+  if (record.ccfp?.decision === "degraded" || record.ccfp?.decision === "mismatch" || record.ccfp?.decision === "failed") return false;
+  return !record.audit?.checks?.some((check) => check.status === "fail");
 }

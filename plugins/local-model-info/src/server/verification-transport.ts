@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {packageProtocol} from '../shared/endpoints.js';
 import {resolveProviderSecret} from './cli-provider.js';
 import {checkBaseURL} from './secure.js';
+import type {VerificationRecord} from '../shared/types.js';
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const blue = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdNvJ8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ2oPcf88OIhvJ6vAAAAAElFTkSuQmCC';
@@ -25,7 +26,10 @@ export async function boundedText(response:Response, limit=2_000_000) {
 }
 
 function decode(raw:string, responses:boolean, model:string, probe:string) {
-  let text = '', usage:any, toolName = '', args = '', reported:string | undefined, completed = false;
+  let text = '', usage:any, toolName = '', args = '', completed = false;
+  const reportedModels = new Set<string>();
+  const toolCalls = new Set<number>();
+  let streamConsistent:boolean|undefined;
   const sse = /^data:/m.test(raw);
   const frames = sse ? raw.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim()) : [raw];
   for (const line of frames) {
@@ -33,31 +37,39 @@ function decode(raw:string, responses:boolean, model:string, probe:string) {
     const frame = JSON.parse(line);
     if (frame.error || ['response.failed','response.incomplete','error'].includes(frame.type)) return failure('incomplete');
     const data = frame.response ?? frame;
-    if (typeof data.model === 'string') reported = data.model;
+    if (typeof data.model === 'string') reportedModels.add(data.model);
     usage = data.usage ?? usage;
     if (responses) {
       if (frame.type === 'response.output_text.delta') text += frame.delta;
       if (frame.type !== 'response.completed' && sse) continue;
       completed = data.status === 'completed';
       const output = data.output ?? [];
-      text = output.flatMap((item:any)=>item.content ?? []).filter((c:any)=>c.type === 'output_text').map((c:any)=>c.text).join('') || text;
-      const call = output.find((item:any)=>item.type === 'function_call');
-      if (call) {toolName = call.name; args = call.arguments;}
+      const finalText = output.flatMap((item:any)=>item.content ?? []).filter((c:any)=>c.type === 'output_text').map((c:any)=>c.text).join('');
+      if (sse && text) streamConsistent = text === finalText;
+      text = finalText || text;
+      for (const call of output.filter((item:any)=>item.type === 'function_call')) {
+        toolCalls.add(toolCalls.size);
+        if (!toolName) {toolName = call.name; args = call.arguments;}
+      }
     } else {
       const choice = data.choices?.[0];
       const msg = choice?.delta ?? choice?.message;
       if (typeof msg?.content === 'string') text += msg.content;
-      const call = msg?.tool_calls?.[0]?.function;
-      if (call) {toolName += call.name ?? ''; args += call.arguments ?? '';}
+      for (const [index,item] of (msg?.tool_calls ?? []).entries()) {
+        toolCalls.add(sse ? item.index ?? index : index);
+        toolName += item.function?.name ?? ''; args += item.function?.arguments ?? '';
+      }
       if (choice?.finish_reason) completed = ['stop','tool_calls'].includes(choice.finish_reason);
     }
   }
   if (!completed || (!text && !toolName)) return failure('incomplete');
   let tool = false;
-  if (probe === 'tool' && toolName === 'record_answer') {
+  if (probe === 'tool' && toolCalls.size === 1 && toolName === 'record_answer') {
     try { const obj = JSON.parse(args); tool = obj.answer === 17 && Object.keys(obj).length === 1; } catch { /* malformed call */ }
   }
-  return {ok:true as const,text,metrics:{tool,modelMatches:reported ? reported === model : undefined,
+  const modelMatches=reportedModels.size ? reportedModels.size === 1 && reportedModels.has(model) : undefined;
+  if (sse && reportedModels.size > 1) streamConsistent=false;
+  return {ok:true as const,text,metrics:{tool,modelMatches,streamConsistent,
     inputTokens:count(usage?.input_tokens ?? usage?.prompt_tokens),completionTokens:count(usage?.output_tokens ?? usage?.completion_tokens),
     cachedTokens:count(usage?.input_tokens_details?.cached_tokens ?? usage?.prompt_tokens_details?.cached_tokens),
     totalTokens:count(usage?.total_tokens),outputLimitApplied:true}};
@@ -70,17 +82,28 @@ const tails = new Map<string,Promise<void>>();
 const cooldown = new Map<string,number>();
 export function verificationTransport(ctx:any, lifetime:AbortSignal) {
   const pending = new Map<string,AbortController>();
-  async function resolve(target:Target) {
+  async function snapshot() {
+    const [models,providers] = await Promise.all([ctx.model.list(),ctx.provider.list()]);
+    const byModel = new Map<string,any>();
+    for (const m of models.data) byModel.set(JSON.stringify([m.providerID,m.id]),m);
+    const credentials = new Map<string,Promise<{connection:any;key:string|undefined}>>();
+    return {byModel, providers:providers.data, credentials};
+  }
+  async function resolve(target:Target, snapshotData?:Awaited<ReturnType<typeof snapshot>>) {
     const {providerID,variant} = target;
     const id = target.id ?? target.modelID;
-    const [models,providers] = await Promise.all([ctx.model.list(),ctx.provider.list()]);
-    const m = models.data.find((row:any)=>row.providerID === providerID && row.id === id);
-    const p = providers.data.find((row:any)=>row.id === providerID);
+    const {byModel,providers,credentials}=snapshotData ?? await snapshot();
+    const m = byModel.get(JSON.stringify([providerID,id]));
+    const p = providers.find((row:any)=>row.id === providerID);
     if (!m || !p || !id) throw Error('Route unavailable');
     const settings = p.settings ?? p.options ?? {};
-    const connection = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
-    const resolved = connection ? await ctx.integration.connection.resolve(connection) : undefined;
-    const key = connection ? (resolved?.type === 'key' ? resolved.key : undefined) : resolveProviderSecret(settings.apiKey);
+    if (!credentials.has(providerID)) credentials.set(providerID,(async()=>{
+      const connection = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
+      const resolved = connection ? await ctx.integration.connection.resolve(connection) : undefined;
+      const key = connection ? (resolved?.type === 'key' ? resolved.key : undefined) : resolveProviderSecret(settings.apiKey);
+      return {connection,key};
+    })());
+    const {connection,key}=await credentials.get(providerID)!;
     const pkg = m.package ?? p.package;
     const protocol = packageProtocol(pkg);
     const base = settings.baseURL;
@@ -99,6 +122,24 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
   }
   async function route(target:Target) {
     try { return (await resolve(target)).info; } catch {return {ok:false as const,message:'Selected provider route unavailable. Refresh the catalog.'};}
+  }
+  async function reviewRoutes(records:Record<string,VerificationRecord>) {
+    const reviewed={...records};
+    let catalog:ReturnType<typeof snapshot>|undefined;
+    for (const [ref,record] of Object.entries(records)) {
+      const savedRoute=record.provenance?.routeFingerprint ?? record.provenance?.route;
+      if (!savedRoute) continue;
+      let routeStale=true;
+      if (record.provenance?.host==='opencode' && ref===JSON.stringify([record.providerID,record.modelID])) {
+        try {
+          catalog ??= snapshot();
+          const current=await resolve({providerID:record.providerID,modelID:record.modelID,variant:record.variant},await catalog);
+          routeStale=current.info.routeFingerprint!==savedRoute;
+        } catch { /* Keep unavailable routes historical. */ }
+      }
+      reviewed[ref]={...record,routeStale};
+    }
+    return reviewed;
   }
   async function dispatch(input:Request, signal:AbortSignal) {
     const {model:target,verification:binding,prompt} = input;
@@ -175,5 +216,5 @@ export function verificationTransport(ctx:any, lifetime:AbortSignal) {
     tails.set(provider,tail);
     return job;
   }
-  return {route,generate,cancel:(id:string)=>{pending.get(id)?.abort();return {ok:true};}};
+  return {route,reviewRoutes,generate,cancel:(id:string)=>{pending.get(id)?.abort();return {ok:true};}};
 }

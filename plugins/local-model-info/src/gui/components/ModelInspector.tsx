@@ -252,7 +252,7 @@ export function ModelInspector(props: {
       );
       if (rec) {
         const verdict = verificationVerdict(rec);
-        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : 'success',title:verdict.label,
+        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : verdict.tone === 'warn' ? 'info' : 'success',title:verdict.label,
           description:rec.errorMessage ?? `Saved check for ${props.model.providerID}/${props.model.id}.`});
       }
     } catch (error: any) {
@@ -513,6 +513,9 @@ export function ModelInspector(props: {
           </div>
           <Show when={endpoint()?.supportsCli}>
             <div class="ms-muted">Codex routes send Responses traffic directly to the selected provider. Codex ACP also supports OpenCode tool handoff and common image attachments; it starts a fresh provider session for each model call. Claude Code routes currently accept text only.</div>
+            <Show when={(endpoint()?.effective === "codex-cli" || endpoint()?.effective === "codex-acp") && !endpoint()?.codexResponsesAdvertised}>
+              <div class="ms-alert ms-alert-warn">The provider's Responses compatibility is unknown. The selected native Codex route will be tried directly; unsupported routes fail without translation or fallback.</div>
+            </Show>
             <For each={["codex-cli", "codex-acp", "claude-cli"] as const}>{(mode) => {
               const status = () => endpoint()?.cli?.[mode]?.status;
                return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? mode === "codex-cli" || mode === "codex-acp" ? "Ready for direct provider routing" : "Ready" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Proxy/provider credential unavailable" : "Availability unknown"}</div>;
@@ -528,14 +531,14 @@ export function ModelInspector(props: {
             <VerificationBadge
               record={verification()}
               progress={progress()}
-              currentRouteFingerprint={managedProvider()?.routeFingerprint}
+              currentRouteFingerprint={verification()?.provenance?.host==='hermes' ? managedProvider()?.routeFingerprint : undefined}
               compact
             />
           </div>
 
-          <Show when={Boolean(verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
+          <Show when={verification()?.routeStale || (verification()?.provenance?.host==='hermes' && verification()?.provenance?.routeFingerprint && managedProvider()?.routeFingerprint && verification()!.provenance!.routeFingerprint !== managedProvider()!.routeFingerprint)}>
             <div class="ms-alert ms-alert-warn">
-              <strong>Stale route:</strong> Provider endpoint, active API key, or protocol changed since this model was last verified. Run a fresh check to confirm identity.
+              <strong>Historical evidence:</strong> The original route changed or could not be confirmed. Run a fresh check on the current route.
             </div>
           </Show>
 

@@ -2,6 +2,22 @@
 
 Changes are listed by date. Source publication and installation are separate steps; a source entry does not imply every installation has updated.
 
+## 1.2.3 — 2027-01-01
+
+- Allow explicit Codex CLI and ACP selection for OpenAI-compatible providers whose automatic default is Chat Completions. Codex still sends native Responses requests to the selected provider and fails closed when the route is unsupported.
+- Warn in both Studio interfaces when Responses compatibility is not advertised.
+
+## 1.2.2 — 2027-01-01
+
+- Fix Dubias challenge preparation in embedded browsers without `crypto.randomUUID()`.
+- Identify checks that stopped before sending a provider request, including older failed checks in the inspector.
+
+## 1.2.1 — 2027-01-01
+
+- Recheck saved routes, compare recent strong predictions on the same route and detector bank, and stop monitoring when evidence conflicts.
+- Add progressive context recall and per-probe timing, usage and stream diagnostics. Require confirmation before sending verification probes.
+- Preserve legacy fingerprints for resume and rescoring and show inconclusive capability results separately from failures.
+
 ## 1.2.0 — 2026-12-31
 
 - Verify Dubias reference updates against the upstream manifest and mark fallback data. Distinguish strong exact matches from family similarity, missing references and insufficient evidence.

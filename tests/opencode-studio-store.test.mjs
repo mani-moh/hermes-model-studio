@@ -83,3 +83,20 @@ test('inspector receives an actionable, sanitized log without changing the simpl
   assert.match(result.failures[0].facts.join(' '), /InvalidRequest/);
   assert.match(result.failures[0].facts.join(' '), /422/);
 });
+
+test('audits without a confirmation surface cannot send probes',async t=>{
+  let calls=0;
+  const store=await fixture(t,{verificationRoute:async()=>({ok:true,routeFingerprint:'b'.repeat(64),diagnostics:true}),generateText:async()=>{calls++;return {ok:true,text:'OK'}},verificationSave:async({entry})=>({ok:true,record:entry})});
+  await assert.rejects(store.verifyModel(models[0],'manual','quick'),/confirmation/i);
+  assert.equal(calls,0);
+});
+
+test('changing active credentials refreshes verification status and new fingerprints allow offline rescore preflight',async t=>{
+  let stale=false;
+  const store=await fixture(t,{verificationRoute:async()=>{throw Error('no live lookup')},providerKeySelect:async()=>{stale=true;return {ok:true}},providersList:async()=>({providers:[]}),
+    verificationList:async()=>({records:{[ref]:{ref,providerID:'p',modelID:'a',provenance:{host:'opencode',routeFingerprint:'c'.repeat(64)},routeStale:stale}}})});
+  await store.loadVerifications();
+  await store.selectProviderKey({providerID:'p',keyId:'other'});
+  assert.equal(store.verifications[ref].routeStale,true);
+  await assert.rejects(store.verifyModel(models[0],'manual','rescore'),/saved samples/i);
+});

@@ -21,9 +21,10 @@ export interface ModelEndpointInfo {
   readonly source: "manual" | "configured" | "metadata" | "provider";
   readonly editable: boolean;
   readonly supportsCli?: boolean;
-  /** Codex CLI is only offered when the selected provider natively accepts Responses traffic. */
+  /** Codex may route through either OpenAI-compatible package; upstream Responses support can be unknown. */
   readonly supportsCodexCli?: boolean;
   readonly supportsCodexAcp?: boolean;
+  readonly codexResponsesAdvertised?: boolean;
   readonly cli?: Partial<Record<CliEndpointMode, CliEndpointStatus>>;
   readonly supportsAnthropic?: boolean;
 }

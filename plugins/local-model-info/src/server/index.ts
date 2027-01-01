@@ -464,13 +464,14 @@ const plugin = {
         return result;
       },
       async verificationList() {
-        return { records: await store.listVerifications() };
+        return { records: await checks.reviewRoutes(await store.listVerifications()) };
       },
       async verificationSave(input: { ref: string; entry: Partial<VerificationRecord> }) {
         const entry = { ...input.entry };
-        if (entry.provenance?.host === 'opencode' && entry.provenance.route && !entry.evidence?.rescored) {
+        const routeFingerprint = entry.provenance?.routeFingerprint ?? entry.provenance?.route;
+        if (entry.provenance?.host === 'opencode' && routeFingerprint && !entry.evidence?.rescored) {
           const route = await checks.route({providerID:entry.providerID!,modelID:entry.modelID,variant:entry.variant});
-          if (!route.ok || route.routeFingerprint !== entry.provenance.route || input.ref !== JSON.stringify([entry.providerID,entry.modelID])) {
+          if (!route.ok || route.routeFingerprint !== routeFingerprint || input.ref !== JSON.stringify([entry.providerID,entry.modelID])) {
             return {ok:false,message:'Verification route changed before save. Run a new check.'};
           }
         }

@@ -336,7 +336,12 @@ export function createProviderService(
     const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
     const supportsCli = cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
       (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text"));
-    const supportsCodexCli = supportsCli && packageProtocol(providerPackage) === "responses";
+    // The native Codex client always sends Responses traffic. Permit it through
+    // any selected OpenAI-compatible provider package; the provider's normal
+    // Chat Completions default does not prove that its gateway rejects Responses.
+    // CLI requests fail closed on upstream errors and never translate protocols.
+    const providerProtocol = packageProtocol(providerPackage);
+    const supportsCodexCli = supportsCli && (providerProtocol === "responses" || providerProtocol === "chat-completions");
     return {
       mode,
       effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
@@ -344,6 +349,7 @@ export function createProviderService(
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
       editable: packageProtocol(providerPackage) !== undefined && packageProtocol(originalPackage) !== undefined,
       supportsCli, supportsCodexCli, supportsCodexAcp: supportsCodexCli,
+      codexResponsesAdvertised: providerProtocol === "responses" || detected === "responses",
     };
   }
 
@@ -389,7 +395,7 @@ export function createProviderService(
         return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
       }
       if ((input.mode === "codex-cli" || input.mode === "codex-acp") && !(input.mode === "codex-cli" ? info?.supportsCodexCli : info?.supportsCodexAcp)) {
-        return { ok: false, message: "Codex routes require a provider configured for the OpenAI Responses API. Chat Completions providers are rejected to prevent protocol translation and provider-client mismatches." };
+        return { ok: false, message: "Codex routes require a text model on an OpenAI-compatible provider. Codex sends native Responses requests directly; unsupported upstream routes fail without protocol translation or fallback." };
       }
       const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
       if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {

@@ -922,6 +922,18 @@ test('endpoint preference saves only the inspected model and refreshes metadata 
   assert.equal(h.selections.length, 0, 'endpoint save must not select or generate with the model');
 });
 
+test('Codex route warns when the selected provider does not advertise Responses compatibility', async t => {
+  const h = studio(t, { rpc: { endpointResolve: async () => ({
+    mode:'codex-cli', effective:'codex-cli', detected:'chat-completions', source:'manual', editable:true,
+    supportsCli:true, supportsCodexCli:true, supportsCodexAcp:true, codexResponsesAdvertised:false,
+    cli:{'codex-cli':{available:true,authenticated:true,status:'ready'},'codex-acp':{available:true,authenticated:true,status:'ready'}},
+  }) } });
+  await h.open();
+  const drawer = await inspect(h);
+  assert.match(drawer.textContent, /Responses compatibility is unknown/i);
+  assert.match(drawer.textContent, /fail without translation or fallback/i);
+});
+
 test('endpoint failure is visible and allows retry through provider default and automatic modes', async t => {
   const h = studio(t); await h.open();
   const drawer = await inspect(h), endpoint = field(drawer, 'API endpoint for <script>model</script>');
