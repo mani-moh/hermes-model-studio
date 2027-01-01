@@ -240,11 +240,15 @@ test('select, persist and restore a model-specific CLI endpoint through server R
   assert.equal(event.sdk.languageModel('second-model').modelId, 'second-model', 'direct calls keep the upstream model ID');
   assert.equal((await event.sdk.languageModel().doGenerate(opts)).content.at(-1).text, 'OK');
   provider.package = CHAT_PACKAGE;
+  const chatRoute = await rpc.endpointResolve(input);
+  assert.equal(chatRoute.supportsCodexCli, true);
+  assert.equal(chatRoute.codexResponsesAdvertised, false);
   assert.equal((await rpc.modelEndpointSet({ ...input, mode: 'codex-cli' })).ok, true, 'Codex may send native Responses traffic through an OpenAI-compatible provider even when its automatic default is Chat Completions');
   assert.equal(models[0].package, CODEX_CLI_PACKAGE);
   assert.equal((await rpc.modelEndpointSet({ ...input, mode: 'codex-acp' })).ok, true, 'ACP uses the same native Responses route');
   assert.equal(models[0].package, 'aisdk:@hermes-model-studio/codex-acp');
   provider.package = RESPONSES_PACKAGE;
+  assert.equal((await rpc.endpointResolve(input)).codexResponsesAdvertised, true);
   assert.equal((await rpc.modelEndpointSet({ ...input, mode: 'codex-acp' })).ok, true);
   assert.equal(models[0].package, 'aisdk:@hermes-model-studio/codex-acp');
   const acp = { model: models[0], package: models[0].package };

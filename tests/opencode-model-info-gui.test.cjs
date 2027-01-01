@@ -925,7 +925,7 @@ test('endpoint preference saves only the inspected model and refreshes metadata 
 test('Codex route warns when the selected provider does not advertise Responses compatibility', async t => {
   const h = studio(t, { rpc: { endpointResolve: async () => ({
     mode:'codex-cli', effective:'codex-cli', detected:'chat-completions', source:'manual', editable:true,
-    supportsCli:true, supportsCodexCli:true, supportsCodexAcp:true,
+    supportsCli:true, supportsCodexCli:true, supportsCodexAcp:true, codexResponsesAdvertised:false,
     cli:{'codex-cli':{available:true,authenticated:true,status:'ready'},'codex-acp':{available:true,authenticated:true,status:'ready'}},
   }) } });
   await h.open();
